@@ -145,7 +145,7 @@ export function Agents({
                     <AgentGlyph agentId={agent.id} name={agent.name} />
                     <strong>{agent.name}</strong>
                     <span className="chip">{t(`v33.word.${agent.statusWord}`)}</span>
-                    <small>{agent.statusWord === "unsupported" ? agentUnsupportedReason(agent.unsupportedReason) : t("v33.notInstalledReason")}</small>
+                    <small>{agent.statusWord === "unsupported" ? agentUnsupportedReason(agent.unsupportedReason) : agent.takeover ? t("v33.uninstalledResumes") : t("v33.notInstalledReason")}</small>
                     {(() => {
                       const leftovers = delivery.targets.filter(target => target.agentId === agent.id && target.status === "orphan").length;
                       return leftovers > 0 ? (

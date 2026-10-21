@@ -2469,6 +2469,13 @@ pub(crate) fn build_state(
             if !takeover_on && !disk.is_ours() {
                 continue;
             }
+            // An AI tool that was uninstalled is simply not there any more: its pairs drop
+            // out of the state (no red icon on every skill, no wall of problems). Takeover
+            // stays on, so a reinstall resumes delivery by itself. Entries SkillHub left in
+            // its folder still show, as orphans to clean up.
+            if !installed && !disk.is_ours() {
+                continue;
+            }
             let desired = match row {
                 Some(row) => row.enabled,
                 None => takeover_on && pair_desired(unit, None),
@@ -2649,7 +2656,9 @@ pub(crate) fn build_agents(
                 inputs.detected_unsupported.contains(spec.id)
             };
             let takeover_on = can_deliver && takeover_enabled(takeover, spec.id);
-            let status_word = if takeover_on {
+            // An uninstalled tool reads as not installed even with takeover on; the
+            // takeover flag stays so the page can say delivery resumes on reinstall.
+            let status_word = if takeover_on && installed {
                 "taken-over"
             } else if can_deliver && installed {
                 "available"
@@ -2695,7 +2704,9 @@ pub(crate) fn build_agents(
             let failed = last_result
                 .as_ref()
                 .is_some_and(|result| result.outcome == "failed");
-            let health = if !takeover_on {
+            let health = if !takeover_on || (!installed && problems == 0) {
+                // Uninstalled while taken over: dormant, not a problem (see build_state),
+                // unless SkillHub entries were left behind in its folder (orphans).
                 "off"
             } else if busy {
                 "busy"
@@ -3707,6 +3718,67 @@ mod tests {
             .code,
             "AGENT_NOT_INSTALLED"
         );
+    }
+
+    #[test]
+    fn an_uninstalled_tool_drops_out_of_the_skill_state_and_resumes_on_reinstall() {
+        let mut connection = memory_db();
+        add_source(&connection, "pack", true);
+        add_skill(&connection, "s1", "pack");
+        let installed = evidence(false);
+        apply_takeover(&mut connection, "workbuddy", true, true, "user", &installed).unwrap();
+        let units = vec![unit("pack", "pack-entry", true)];
+        let none = BTreeSet::new();
+        let verdicts = BTreeMap::new();
+        let counts = BTreeMap::new();
+        let state_with = |evidence: &Evidence| {
+            build_state(
+                &connection,
+                &StateInputs {
+                    units: &units,
+                    evidence,
+                    detected_unsupported: &none,
+                    doctor_verdicts: &verdicts,
+                    personal_counts: &counts,
+                    job_active: false,
+                    job_agents: &none,
+                },
+                None,
+            )
+            .unwrap()
+        };
+        // Uninstalled (WorkBuddy removed): no icon on any skill, no problem, a dormant card.
+        let mut gone = installed.clone();
+        gone.installed.insert("workbuddy", false);
+        let state = state_with(&gone);
+        assert!(!state
+            .targets
+            .iter()
+            .any(|target| target.agent_id == "workbuddy"));
+        assert!(!state
+            .problems
+            .iter()
+            .any(|problem| problem.agent_id.as_deref() == Some("workbuddy")));
+        let card = state
+            .agents
+            .iter()
+            .find(|agent| agent.id == "workbuddy")
+            .unwrap();
+        assert_eq!(card.status_word, "not-installed");
+        assert!(card.takeover, "takeover is kept for a reinstall");
+        assert_eq!(card.health, "off");
+        // Installed again: the pairs come back by themselves.
+        let state = state_with(&installed);
+        assert!(state
+            .targets
+            .iter()
+            .any(|target| target.agent_id == "workbuddy"));
+        let card = state
+            .agents
+            .iter()
+            .find(|agent| agent.id == "workbuddy")
+            .unwrap();
+        assert_eq!(card.status_word, "taken-over");
     }
 
     #[test]
