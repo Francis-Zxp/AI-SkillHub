@@ -2,6 +2,15 @@
 
 All notable changes to AI SkillHub are documented here.
 
+## 3.3.1 — Uninstalled tools stay quiet, honest call names, safer re-adds and updates (local candidate, 2026-10-22)
+
+- An AI tool uninstalled while taken over no longer turns every skill red; it drops out until reinstalled, and leftover entries can actually be removed (only SkillHub's own links). The shared Codex/Coze folder no longer strips one tool's skills when the other is uninstalled.
+- 复制调用名 copies exactly the names AI tools list; imports no longer save the automatic summary as the user's note; /blob/ file links import their skill.
+- Re-adding a pack never replaces its security record or skips 待确认安全; source updates are re-scanned and held for review when needed; version rollback keeps the real remote and branch (broken ones are repaired); same-name local imports, deletes and failed copies no longer damage other packs.
+- MCP: retry keeps the intended state, missing-key cells open the key editor, Codex env_vars and CODEX_HOME are honoured, inline Codex tables are editable, keys in URLs are masked, and failure reasons follow the UI language.
+- Toasts show above drawers and dialogs with distinct tones; 归纳 home and full screen behave; 发现 asks before taking over a tool.
+- 51 findings from a multi-agent sweep with 3-way verification; see docs/reviews/v3.3.1-fixes.md.
+
 ## 3.3.0 — Per-tool sync, MCP matrix, island climates, lower memory (2026-10-15)
 
 - New shell: sidebar with text labels and per-tool sub-items, a top bar with working Ctrl/⌘+K search, "+ 添加" from anywhere (paste a GitHub address, owner/repo, /tree/ path, local folder or .zip — or an MCP config), "更新 (N)" and one sync status dot. Plain-language terms throughout (技能 / 技能包 / MCP / AI 工具); the fake "真实写入授权" pill and the Workspaces page are gone.
