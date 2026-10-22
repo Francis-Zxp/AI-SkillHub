@@ -1269,6 +1269,81 @@ pub(crate) fn record_security_scan(
     Ok(())
 }
 
+/// One pack's stored scan, kept aside while an update is checked. When the
+/// update does not land, the old files stay and so does their record (I-5:
+/// the record describes the files on disk).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SecurityRecord {
+    scan_status: String,
+    risk_level: String,
+    scanned_files: i64,
+    high_findings: i64,
+    medium_findings: i64,
+    checked_at: String,
+    review_confirmed_at: String,
+}
+
+pub(crate) fn read_security_record(
+    connection: &Connection,
+    source_id: &str,
+) -> Result<Option<SecurityRecord>, String> {
+    ensure_schema(connection)?;
+    connection
+        .query_row(
+            "SELECT scan_status, risk_level, scanned_files, high_findings,
+                    medium_findings, checked_at, review_confirmed_at
+             FROM source_security_state WHERE source_id = ?1",
+            params![source_id],
+            |row| {
+                Ok(SecurityRecord {
+                    scan_status: row.get(0)?,
+                    risk_level: row.get(1)?,
+                    scanned_files: row.get(2)?,
+                    high_findings: row.get(3)?,
+                    medium_findings: row.get(4)?,
+                    checked_at: row.get(5)?,
+                    review_confirmed_at: row.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|error| format!("Cannot read source security evidence: {error}"))
+}
+
+/// Puts back what `read_security_record` returned (none: no record at all).
+pub(crate) fn restore_security_record(
+    connection: &Connection,
+    source_id: &str,
+    record: Option<&SecurityRecord>,
+) -> Result<(), String> {
+    ensure_schema(connection)?;
+    let result = match record {
+        None => connection.execute(
+            "DELETE FROM source_security_state WHERE source_id = ?1",
+            params![source_id],
+        ),
+        Some(record) => connection.execute(
+            "INSERT OR REPLACE INTO source_security_state (
+                source_id, scan_status, risk_level, scanned_files, high_findings,
+                medium_findings, checked_at, review_confirmed_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                source_id,
+                record.scan_status,
+                record.risk_level,
+                record.scanned_files,
+                record.high_findings,
+                record.medium_findings,
+                record.checked_at,
+                record.review_confirmed_at
+            ],
+        ),
+    };
+    result
+        .map(|_| ())
+        .map_err(|error| format!("Cannot restore source security evidence: {error}"))
+}
+
 pub(crate) fn remove_source_state(
     root: &Path,
     connection: &Connection,
@@ -1900,6 +1975,30 @@ mod tests {
         // New findings clear it, so enabling asks again.
         record_security_scan(&connection, "pack", "review", 12, 1, 2).unwrap();
         assert_eq!(confirmed(&connection), "");
+    }
+
+    #[test]
+    fn an_update_that_does_not_land_puts_the_old_record_back() {
+        let connection = Connection::open_in_memory().expect("database should open");
+        record_security_scan(&connection, "pack", "review", 10, 0, 2).unwrap();
+        connection
+            .execute(
+                "UPDATE source_security_state SET review_confirmed_at = 'user:1' WHERE source_id = 'pack'",
+                [],
+            )
+            .unwrap();
+        let before = read_security_record(&connection, "pack").unwrap();
+        assert!(before.is_some());
+        // The candidate's result replaces it (and clears the confirmation)…
+        record_security_scan(&connection, "pack", "review", 11, 1, 2).unwrap();
+        assert_ne!(read_security_record(&connection, "pack").unwrap(), before);
+        // …until the update is held: the old files keep their own record.
+        restore_security_record(&connection, "pack", before.as_ref()).unwrap();
+        assert_eq!(read_security_record(&connection, "pack").unwrap(), before);
+        // A pack that had no record goes back to having none.
+        record_security_scan(&connection, "fresh", "review", 1, 1, 0).unwrap();
+        restore_security_record(&connection, "fresh", None).unwrap();
+        assert_eq!(read_security_record(&connection, "fresh").unwrap(), None);
     }
 
     #[test]

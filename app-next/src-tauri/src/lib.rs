@@ -2556,6 +2556,12 @@ fn run_skillhub_script_gated(root: &Path, pending: &Path) -> Result<(), String> 
     )
 }
 
+/// The link run took every flagged pack out of every AI tool: it ran, and no
+/// tool reported a failure (a tool that failed may still hold the old link).
+fn withdrawn_from_every_tool(run: Result<DeliveryRun, String>) -> bool {
+    matches!(&run, Ok(run @ DeliveryRun::Completed { .. }) if run.failed_agents().is_empty())
+}
+
 /// A gated update whose branch did not move this sync.
 struct GateNotApplied {
     name: String,
@@ -2611,37 +2617,29 @@ fn gate_pending_fast_forwards(
             .iter()
             .find(|(_, path)| same_folder(&item.path, path))
             .map(|(id, _)| id.clone());
-        let status = match update_gate::scan_delta(&item.path, &item.from, &item.to, &staging) {
-            Ok(report) => {
-                let status = skill_source::probe_security(
-                    &report.status,
-                    report.scanned_files,
-                    &report.findings,
-                    &report.blocking_reasons,
-                )
-                .status;
-                if status != "review" && status != "blocked" {
-                    clean.push(item);
-                    continue;
-                }
-                if let Some(source_id) = &source_id {
-                    record_scan_report(connection, source_id, &report)?;
-                }
-                status
-            }
-            Err(_) => {
-                if let Some(source_id) = &source_id {
-                    source_governance::record_security_scan(
-                        connection, source_id, "review", 0, 0, 0,
-                    )?;
-                }
-                "review".to_string()
-            }
+        // A check that cannot run holds the update; it is never a result the
+        // user could confirm.
+        let Ok(report) = update_gate::scan_delta(&item.path, &item.from, &item.to, &staging) else {
+            outcome.not_applied.push(GateNotApplied {
+                name: item.name.clone(),
+                outcome: "failed",
+                detail: "无法检查这次更新的新内容；已保留原版本，下次同步再试。",
+            });
+            continue;
         };
+        let status = skill_source::probe_security(
+            &report.status,
+            report.scanned_files,
+            &report.findings,
+            &report.blocking_reasons,
+        )
+        .status;
+        if status == "passed" {
+            clean.push(item);
+            continue;
+        }
         // A repository SkillHub cannot map to a pack keeps its old revision.
-        if source_id.is_some() {
-            held.push(item);
-        } else {
+        let Some(source_id) = source_id else {
             let _ = write_audit_event(
                 connection,
                 "source_update_held",
@@ -2653,35 +2651,52 @@ fn gate_pending_fast_forwards(
                 outcome: "failed",
                 detail: "更新需要安全复核，但找不到对应的技能包；已保留原版本。",
             });
-        }
+            continue;
+        };
+        let previous = source_governance::read_security_record(connection, &source_id)?;
+        record_scan_report(connection, &source_id, &report)?;
+        held.push((item, source_id, previous));
     }
     let move_branch = |item: &update_gate::PendingFastForward, outcome: &mut GateOutcome| {
-        match update_gate::fast_forward(&item.path, &item.to) {
-            Ok(()) => outcome.applied += 1,
-            Err(_) => outcome.not_applied.push(GateNotApplied {
-                name: item.name.clone(),
-                outcome: "failed",
-                detail: "已检查新内容，但无法快进到新版本（本地文件可能有改动）；已保留原版本。",
-            }),
+        match update_gate::fast_forward(&item.path, &item.from, &item.to) {
+            Ok(()) => {
+                outcome.applied += 1;
+                true
+            }
+            Err(_) => {
+                outcome.not_applied.push(GateNotApplied {
+                    name: item.name.clone(),
+                    outcome: "failed",
+                    detail:
+                        "已检查新内容，但无法快进到新版本（本地文件可能有改动）；已保留原版本。",
+                });
+                false
+            }
         }
     };
     for item in &clean {
         move_branch(item, &mut outcome);
     }
     if !held.is_empty() {
-        let withdrawn = matches!(
-            run_agent_link_script(root, connection),
-            Ok(DeliveryRun::Completed { .. })
-        );
-        for item in &held {
-            if withdrawn {
-                move_branch(item, &mut outcome);
+        let withdrawn = withdrawn_from_every_tool(run_agent_link_script(root, connection));
+        for (item, source_id, previous) in &held {
+            let moved = if withdrawn {
+                move_branch(item, &mut outcome)
             } else {
                 outcome.not_applied.push(GateNotApplied {
                     name: item.name.clone(),
                     outcome: "deferred",
                     detail: "新内容需要安全复核，这次没能先从 AI 工具中撤下该技能包；已保留原版本，下次同步再试。",
                 });
+                false
+            };
+            if !moved {
+                // The old files stay, and so does their record.
+                source_governance::restore_security_record(
+                    connection,
+                    source_id,
+                    previous.as_ref(),
+                )?;
             }
         }
     }
@@ -13452,12 +13467,19 @@ fn refresh_single_snapshot_source(
     .status
         != "passed";
     if needs_review {
-        let withdrawn = record_scan_report(connection, source_id, &security_report).is_ok()
-            && matches!(
-                run_agent_link_script(root, connection),
-                Ok(DeliveryRun::Completed { .. })
-            );
+        let previous = source_governance::read_security_record(connection, source_id);
+        let withdrawn = previous.is_ok()
+            && record_scan_report(connection, source_id, &security_report).is_ok()
+            && withdrawn_from_every_tool(run_agent_link_script(root, connection));
         if !withdrawn {
+            // The old copy stays, and so does its record.
+            if let Ok(previous) = &previous {
+                let _ = source_governance::restore_security_record(
+                    connection,
+                    source_id,
+                    previous.as_ref(),
+                );
+            }
             let _ = fs::remove_dir_all(&staged_path);
             return Ok((
                 "deferred".to_string(),

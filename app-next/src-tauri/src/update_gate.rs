@@ -17,8 +17,9 @@ use std::process::Command;
 use std::time::Duration;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
-/// Paths per `checkout-index` call (keeps the Windows command line short).
-const PATHS_PER_CALL: usize = 150;
+/// More changed files than an import may hold cannot be checked in one sync;
+/// such an update is held rather than partly scanned.
+const MAX_CHANGED_FILES: usize = 20_000;
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub(crate) struct PendingFastForward {
@@ -53,13 +54,27 @@ fn is_revision(value: &str) -> bool {
 }
 
 fn git(repo: &Path, args: &[&str], index: Option<&Path>) -> Result<Vec<u8>, String> {
+    git_with_input(repo, args, index, None)
+}
+
+fn git_with_input(
+    repo: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    input: Option<Vec<u8>>,
+) -> Result<Vec<u8>, String> {
     let mut command = Command::new("git");
     command.arg("-C").arg(repo).args(args);
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
     }
-    let output =
-        super::command_output_with_timeout(&mut command, GIT_TIMEOUT, "Git 更新检查超时。")?;
+    let output = super::command_output_with_input_timeout_and_cancel(
+        &mut command,
+        input,
+        GIT_TIMEOUT,
+        "Git 更新检查超时。",
+        None,
+    )?;
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
@@ -80,6 +95,8 @@ fn safe_relative(path: &str) -> bool {
 
 /// Scans the files that change (added, copied, modified, renamed, type-changed)
 /// between `from` and `to`, as they are at `to`. Deleted files need no scan.
+/// A path that cannot be read back exactly, or more files than an import may
+/// hold, fails the check: nothing is ever scanned in part and called clean.
 pub(crate) fn scan_delta(
     repo: &Path,
     from: &str,
@@ -102,12 +119,19 @@ pub(crate) fn scan_delta(
         ],
         None,
     )?;
-    let changed = listing
+    let mut changed = Vec::new();
+    for part in listing
         .split(|byte| *byte == 0)
         .filter(|part| !part.is_empty())
-        .map(|part| String::from_utf8_lossy(part).to_string())
-        .filter(|path| safe_relative(path))
-        .collect::<Vec<_>>();
+    {
+        match std::str::from_utf8(part) {
+            Ok(path) if safe_relative(path) => changed.push(path.to_string()),
+            _ => return Err("更新里有无法检查的文件路径。".to_string()),
+        }
+    }
+    if changed.len() > MAX_CHANGED_FILES {
+        return Err("这次更新改动的文件太多，无法在一次同步里检查。".to_string());
+    }
     let work = staging_root.join(format!("update-scan-{}", uuid::Uuid::new_v4().simple()));
     let tree = work.join("tree");
     fs::create_dir_all(&tree).map_err(|error| format!("无法创建扫描暂存目录：{error}"))?;
@@ -115,15 +139,19 @@ pub(crate) fn scan_delta(
         if !changed.is_empty() {
             let index = work.join("index");
             git(repo, &["read-tree", to], Some(&index))?;
-            let prefix = format!("{}{}", tree.display(), std::path::MAIN_SEPARATOR);
-            for chunk in changed.chunks(PATHS_PER_CALL) {
-                let mut args = vec!["checkout-index", "-f"];
-                let prefix_arg = format!("--prefix={prefix}");
-                args.push(&prefix_arg);
-                args.push("--");
-                args.extend(chunk.iter().map(String::as_str));
-                git(repo, &args, Some(&index))?;
+            let prefix = format!("--prefix={}{}", tree.display(), std::path::MAIN_SEPARATOR);
+            // Paths go through stdin, so no Windows command-line limit applies.
+            let mut paths = Vec::new();
+            for path in &changed {
+                paths.extend_from_slice(path.as_bytes());
+                paths.push(0);
             }
+            git_with_input(
+                repo,
+                &["checkout-index", "-f", &prefix, "-z", "--stdin"],
+                Some(&index),
+                Some(paths),
+            )?;
         }
         security_scan::scan_source_tree(&tree)
     })();
@@ -131,12 +159,38 @@ pub(crate) fn scan_delta(
     result
 }
 
-/// Moves the branch forward to `to`; refuses anything but a fast-forward.
-pub(crate) fn fast_forward(repo: &Path, to: &str) -> Result<(), String> {
-    if !is_revision(to) {
+fn head(repo: &Path) -> Result<String, String> {
+    let output = git(repo, &["rev-parse", "--verify", "HEAD"], None)?;
+    Ok(String::from_utf8_lossy(&output).trim().to_lowercase())
+}
+
+/// Moves the branch from `from` to exactly `to`, the revision that was scanned.
+/// Refuses when the branch is no longer at `from`, anything but a fast-forward,
+/// and a move that would overwrite an ignored local file; reads HEAD back.
+pub(crate) fn fast_forward(repo: &Path, from: &str, to: &str) -> Result<(), String> {
+    if !is_revision(from) || !is_revision(to) {
         return Err("Git 版本号无效。".to_string());
     }
-    git(repo, &["merge", "--ff-only", "--quiet", to], None).map(|_| ())
+    if head(repo)? != from.to_lowercase() {
+        return Err("本地版本在检查之后变了，这次不更新。".to_string());
+    }
+    git(
+        repo,
+        &[
+            "-c",
+            "merge.autoStash=false",
+            "merge",
+            "--ff-only",
+            "--no-overwrite-ignore",
+            "--quiet",
+            to,
+        ],
+        None,
+    )?;
+    if head(repo)? != to.to_lowercase() {
+        return Err("更新后的版本与检查过的版本不一致。".to_string());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -218,13 +272,36 @@ mod tests {
                 == 0
         );
 
-        // A clean change scans clean, and fast-forward then applies it.
-        let pending_report = scan_delta(&clone, &first, &first, &staging).unwrap();
-        assert_eq!(pending_report.status, "passed");
-        fast_forward(&clone, &second).unwrap();
+        // The move only starts from the revision that was checked.
+        assert!(fast_forward(&clone, &second, &second).is_err());
+        assert!(fast_forward(&clone, &first, "not-a-revision").is_err());
+        fast_forward(&clone, &first, &second).unwrap();
         assert_eq!(run(&clone, &["rev-parse", "HEAD"]), second);
         assert!(clone.join("skill/install.sh").exists());
-        assert!(fast_forward(&clone, "not-a-revision").is_err());
+
+        // A clean change scans clean, and exactly that change is applied.
+        fs::write(
+            upstream.join("skill/SKILL.md"),
+            "---\nname: s\ndescription: d\n---\nclearer wording\n",
+        )
+        .unwrap();
+        let third = commit_all(&upstream, "three");
+        run(&clone, &["fetch", "-q"]);
+        let clean = scan_delta(&clone, &second, &third, &staging).unwrap();
+        assert_eq!(clean.status, "passed", "{clean:?}");
+        assert_eq!(clean.scanned_files, 1);
+        fast_forward(&clone, &second, &third).unwrap();
+        assert_eq!(run(&clone, &["rev-parse", "HEAD"]), third);
+
+        // An ignored local file is never overwritten by an update.
+        fs::write(clone.join(".git/info/exclude"), "notes.txt\n").unwrap();
+        fs::write(clone.join("notes.txt"), "mine").unwrap();
+        fs::write(upstream.join("notes.txt"), "theirs").unwrap();
+        let fourth = commit_all(&upstream, "four");
+        run(&clone, &["fetch", "-q"]);
+        assert!(fast_forward(&clone, &third, &fourth).is_err());
+        assert_eq!(fs::read_to_string(clone.join("notes.txt")).unwrap(), "mine");
+        assert_eq!(run(&clone, &["rev-parse", "HEAD"]), third);
         let _ = fs::remove_dir_all(&base);
     }
 
