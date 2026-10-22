@@ -101,6 +101,8 @@ type PreviewEngine = {
   timer: number | null;
   nextError: SkillHubErrorCode | null;
   probes: Map<string, SkillSourceProbe>;
+  /** ?uninstalled=coze,workbuddy: tools that were taken over and then uninstalled (takeover kept). */
+  uninstalled: Set<AgentId>;
 };
 
 type PreviewWindow = Window & { __skillhubPreview?: { jobs: DeliveryJobStatus[]; clientWrites: Array<{ agentId: string; unitId: string; action: string }> } };
@@ -163,7 +165,8 @@ function state(): PreviewEngine {
     running: false,
     timer: null,
     nextError: (urlFlag("previewError") as SkillHubErrorCode | null) || null,
-    probes: new Map()
+    probes: new Map(),
+    uninstalled: new Set((urlFlag("uninstalled") ?? "").split(",").filter(id => AGENT_SEEDS.some(seed => seed.id === id)) as AgentId[])
   };
   if (engine.onboarding === "pending") {
     for (const seed of AGENT_SEEDS) takeover.set(seed.id, false);
@@ -366,9 +369,25 @@ function seedOf(agentId: string) {
   return AGENT_SEEDS.find(seed => seed.id === agentId);
 }
 
+function isInstalled(seed: AgentSeed) {
+  return seed.installed && !state().uninstalled.has(seed.id);
+}
+
+/**
+ * Same rule as the backend's shared_partner_installed (I-9): Codex and Coze share
+ * ~/.agents/skills, so while one of them is installed what an uninstalled member finds
+ * there are its partner's live entries, not leftovers of its own.
+ */
+function sharedPartnerInstalled(seed: AgentSeed) {
+  return (seed.linked ?? []).some(id => {
+    const partner = seedOf(id);
+    return Boolean(partner && isInstalled(partner));
+  });
+}
+
 function statusWord(seed: AgentSeed, takeover: boolean): AgentStatusWord {
-  if (!seed.canDeliver) return seed.installed ? "unsupported" : "not-installed";
-  if (!seed.installed) return "not-installed";
+  if (!seed.canDeliver) return isInstalled(seed) ? "unsupported" : "not-installed";
+  if (!isInstalled(seed)) return "not-installed";
   return takeover ? "taken-over" : "available";
 }
 
@@ -380,10 +399,10 @@ function readBack(current: PreviewEngine, unit: DeliveryUnit, seed: AgentSeed, r
   if (!unit.libraryEnabled && unit.libraryOnlyReason === "security-review") return "blocked";
   if (onDisk === "conflict") return "conflict";
   if (row?.error && desired) return "error";
-  if (!seed.installed && onDisk === "ours") {
+  if (!isInstalled(seed) && onDisk === "ours") {
     return row && row.updatedAt > row.verifiedAt && (current.pending || current.running) ? "removing" : "orphan";
   }
-  const wantOnDisk = desired && takeover && unit.libraryEnabled && seed.installed;
+  const wantOnDisk = desired && takeover && unit.libraryEnabled && isInstalled(seed);
   const isOnDisk = onDisk === "ours";
   if (wantOnDisk === isOnDisk) {
     if (desired && !unit.libraryEnabled) return "blocked";
@@ -404,6 +423,11 @@ function buildTargets(current: PreviewEngine, units: DeliveryUnit[]): SkillTarge
       const row = current.targets.get(key(unit.unitId, seed.id));
       const takeover = current.takeover.get(seed.id) ?? false;
       if (!takeover && row?.onDisk !== "ours") continue;
+      // Same as the backend's build_state: an uninstalled tool drops out of the skill state (no
+      // icon on every skill, no wall of problems) unless SkillHub entries are still in its
+      // folder, which show as orphans. In the shared Codex/Coze folder those entries belong to
+      // the partner while it is installed, so they are not this member's orphans.
+      if (!isInstalled(seed) && (row?.onDisk !== "ours" || sharedPartnerInstalled(seed))) continue;
       const status = readBack(current, unit, seed, row);
       targets.push({
         unitId: unit.unitId,
@@ -462,18 +486,20 @@ function buildDeliveryState(library: LegacySnapshot): SkillDeliveryState {
     const synced = mine.filter(target => target.status === "synced");
     const problemCount = mine.filter(target => target.status === "error" || target.status === "conflict" || target.status === "orphan").length;
     const doctor = library.agentDoctors?.find(item => item.adapterId === seed.id);
+    const installed = isInstalled(seed);
     return {
       id: seed.id,
       name: seed.name,
       vendor: seed.vendor,
-      installed: seed.installed,
+      installed,
       canDeliver: seed.canDeliver,
       experimental: seed.experimental,
       experimentalReason: seed.experimental ? `SkillHub 能写入并读回，但还没在真实的 ${seed.name} 里确认能调用` : "",
       unsupportedReason: seed.unsupportedReason ?? "",
       takeover,
       statusWord: statusWord(seed, takeover),
-      health: !takeover ? "off" : busy && mine.some(target => target.status === "pending" || target.status === "removing") ? "busy" : problemCount > 0 ? "problem" : "ok",
+      // Uninstalled while taken over: dormant, not a problem, unless entries were left behind.
+      health: !takeover || (!installed && problemCount === 0) ? "off" : busy && mine.some(target => target.status === "pending" || target.status === "removing") ? "busy" : problemCount > 0 ? "problem" : "ok",
       skillsPath: seed.skillsPath,
       linkedAgentIds: seed.linked ?? [],
       sharedFolderNote: seed.sharedFolderNote ?? "",
@@ -486,7 +512,7 @@ function buildDeliveryState(library: LegacySnapshot): SkillDeliveryState {
         personal: current.personal.get(seed.id) ?? null
       },
       lastResult: current.lastResults.get(seed.id) ?? null,
-      doctorVerdict: doctor?.verdict ?? (seed.installed ? "ready" : "not-detected")
+      doctorVerdict: doctor?.verdict ?? (installed ? "ready" : "not-detected")
     };
   });
   const order: Record<AgentStatusWord, number> = { "taken-over": 0, available: 1, unsupported: 2, "not-installed": 3 };
@@ -590,7 +616,7 @@ function finishBatch(jobId: number, batch: QueueBatch, startedAt: string) {
         const row = current.targets.get(rowKey);
         if (!row || row.onDisk === "conflict") continue;
         const takeover = current.takeover.get(seed.id) ?? false;
-        const want = row.desired && takeover && unit.libraryEnabled && seed.installed && !row.error;
+        const want = row.desired && takeover && unit.libraryEnabled && isInstalled(seed) && !row.error;
         const has = row.onDisk === "ours";
         const result = perAgent.get(seed.id) ?? { agentId: seed.id, outcome: "ok", linked: 0, removed: 0, unchanged: 0, conflicts: 0, errors: 0, error: null, finishedAt: stamp };
         if (want && !has) {
@@ -598,7 +624,7 @@ function finishBatch(jobId: number, batch: QueueBatch, startedAt: string) {
           result.linked += 1;
           changed.push({ unitId: unit.unitId, agentId: seed.id });
           previewGlobals().clientWrites.push({ agentId: seed.id, unitId: unit.unitId, action: "link" });
-        } else if (!want && has && (seed.installed || row.updatedAt > row.verifiedAt)) {
+        } else if (!want && has && (isInstalled(seed) || row.updatedAt > row.verifiedAt)) {
           // An entry left behind by an uninstalled tool (orphan) is only removed after the user asks.
           if (!takeover || !row.desired || !unit.libraryEnabled) {
             row.onDisk = "none";
@@ -683,6 +709,12 @@ function setTargets(changes: TargetChange[]): TargetMutationResult {
       rejected.push({ unitId: change.unitId, agentId: change.agentId, error: makeError("AGENT_UNSUPPORTED", "这个 AI 工具还不支持同步技能。") });
       continue;
     }
+    // The group write below would also change the installed partner's row: removing "leftovers"
+    // through an uninstalled Coze would strip the pack from the Codex that is still installed.
+    if (!isInstalled(seed) && sharedPartnerInstalled(seed)) {
+      rejected.push({ unitId: change.unitId, agentId: change.agentId, error: makeError("AGENT_NOT_INSTALLED", `没在这台电脑上找到 ${seed.name}。`, { agentId: change.agentId }) });
+      continue;
+    }
     if (change.enabled && !(current.takeover.get(change.agentId) ?? false)) {
       rejected.push({ unitId: change.unitId, agentId: change.agentId, error: makeError("AGENT_NOT_TAKEN_OVER", `${seed.name} 还没有接管。`, { agentId: change.agentId, action: { kind: "takeover-agent", payload: { agentId: change.agentId } } }) });
       continue;
@@ -701,7 +733,8 @@ function setTargets(changes: TargetChange[]): TargetMutationResult {
     for (const agentId of groupOf(change.agentId)) {
       const rowKey = key(change.unitId, agentId);
       const row = current.targets.get(rowKey) ?? { desired: false, onDisk: "none" as const, error: null, conflictSame: false, updatedAt: "", verifiedAt: "" };
-      const orphanRemoval = !change.enabled && row.onDisk === "ours" && !(seedOf(agentId)?.installed ?? true);
+      const member = seedOf(agentId);
+      const orphanRemoval = !change.enabled && row.onDisk === "ours" && !(member ? isInstalled(member) : true);
       if (row.desired === change.enabled && row.onDisk !== "conflict" && !orphanRemoval) {
         unchanged += agentId === change.agentId ? 1 : 0;
         continue;
@@ -725,7 +758,7 @@ function setTakeover(agentId: AgentId, enabled: boolean, fillTargets: boolean | 
   const seed = seedOf(agentId);
   if (!seed) throw makeError("AGENT_UNKNOWN", "不认识这个 AI 工具。");
   if (!seed.canDeliver) throw makeError("AGENT_UNSUPPORTED", "这个 AI 工具还不支持同步技能。", { agentId });
-  if (enabled && !seed.installed) throw makeError("AGENT_NOT_INSTALLED", `没在这台电脑上找到 ${seed.name}。`, { agentId });
+  if (enabled && !isInstalled(seed)) throw makeError("AGENT_NOT_INSTALLED", `没在这台电脑上找到 ${seed.name}。`, { agentId });
   if (enabled && current.onboarding === "pending") throw makeError("ONBOARDING_REQUIRED", "请先完成首次设置。");
   const group = groupOf(agentId);
   let created = 0;
@@ -855,12 +888,14 @@ function node(path: string, name: string, description: string, extra: Partial<Pr
   return { path, name, description, valid: true, invalidReason: "", inLibrary: false, ...extra };
 }
 
-function chipsFor(securityPassed: boolean) {
+/** A pack already in the library (existingUnitId) starts from its real targets, as in the backend. */
+function chipsFor(securityPassed: boolean, existingUnitId = "") {
   const current = state();
-  return AGENT_SEEDS.filter(seed => seed.canDeliver && seed.installed).map(seed => ({
+  return AGENT_SEEDS.filter(seed => seed.canDeliver && isInstalled(seed)).map(seed => ({
     agentId: seed.id,
     name: seed.name,
-    preselected: (current.takeover.get(seed.id) ?? false) && !seed.experimental,
+    preselected: (securityPassed && existingUnitId ? current.targets.get(key(existingUnitId, seed.id))?.desired : undefined)
+      ?? ((current.takeover.get(seed.id) ?? false) && !seed.experimental),
     disabled: !securityPassed,
     disabledReason: securityPassed ? "" : "需要先查看风险",
     experimental: seed.experimental
@@ -913,6 +948,7 @@ async function probe(input: string, operationId: string): Promise<SkillSourcePro
       skillGroups: [{ groupId: "existing", title: existing.name, parent: null, children: callable.map(skill => node(skill.relativePath, skill.name, skill.description, { inLibrary: true })) }],
       skillCount: callable.length,
       duplicate: { sourceId: existing.id, name: existing.name, relation: "same" },
+      agentChips: chipsFor(true, existing.id),
       downloadMethod: "index",
       security: { ...base.security, scannedFiles: 0, plainSummary: "已在技能库中" }
     };
@@ -1199,8 +1235,8 @@ function onboardingState(): OnboardingState {
       statusWord: statusWord(seed, false),
       canDeliver: seed.canDeliver,
       experimental: seed.experimental,
-      preselected: seed.installed && seed.canDeliver && !seed.experimental,
-      reason: !seed.canDeliver ? (seed.unsupportedReason || "还不支持同步技能") : !seed.installed ? "没在这台电脑上找到" : seed.experimental ? "实验性" : ""
+      preselected: isInstalled(seed) && seed.canDeliver && !seed.experimental,
+      reason: !seed.canDeliver ? (seed.unsupportedReason || "还不支持同步技能") : !isInstalled(seed) ? "没在这台电脑上找到" : seed.experimental ? "实验性" : ""
     })),
     existingSkills: { importable: preview.importable + 17, alreadyManaged: preview.alreadyManaged, duplicates: preview.duplicates, byAgent: [{ agentId: "claude", count: 20 }, { agentId: "codex", count: 17 }] }
   };
@@ -1213,7 +1249,7 @@ async function completeOnboarding(agentIds: AgentId[], adoptExisting: boolean) {
   for (const agentId of agentIds) {
     const seed = seedOf(agentId);
     if (!seed?.canDeliver) throw makeError("AGENT_UNSUPPORTED", "这个 AI 工具还不支持同步技能。");
-    if (!seed.installed) throw makeError("AGENT_NOT_INSTALLED", `没在这台电脑上找到 ${seed.name}。`);
+    if (!isInstalled(seed)) throw makeError("AGENT_NOT_INSTALLED", `没在这台电脑上找到 ${seed.name}。`);
     for (const member of groupOf(agentId)) current.takeover.set(member, true);
   }
   const units = currentLibrary().skillDelivery?.units ?? [];

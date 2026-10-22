@@ -121,6 +121,25 @@ export function normalizeSkillHubError(error: unknown): SkillHubError {
   };
 }
 
+/** Codes whose backend detail says what went wrong in this case (which folder, which field). */
+const EXPLAINED_CODES = new Set<string>(["DUPLICATE_SOURCE", "INPUT_TOO_LONG"]);
+const MAX_SHOWN_DETAIL = 200;
+
+/**
+ * The backend's own explanation, shown under the generic err.<CODE> line of the + 添加 sheet:
+ * a same-named folder, a /tree/ folder the installed pack does not contain, a name that is too
+ * long. It is screen text, so it is cleaned again here: no token, no user:password@ in an
+ * address, one line, at most 200 characters. "" for every other code.
+ */
+export function explainedErrorDetail(error: Pick<SkillHubError, "code" | "detail">): string {
+  if (!EXPLAINED_CODES.has(error.code) || typeof error.detail !== "string") return "";
+  const text = redactSecrets(error.detail)
+    .replace(/\/\/[^/\s@]+@/g, "//")
+    .replace(/\s+/g, " ")
+    .trim();
+  return clip(text, MAX_SHOWN_DETAIL);
+}
+
 /** Message the UI should show: the localized t(`err.${code}`) when it exists, else the backend text. */
 export function skillHubErrorText(error: SkillHubError, translate: (key: string, vars?: Record<string, string | number>) => string): string {
   const key = `err.${error.code}`;

@@ -17,7 +17,8 @@ import {
   readSkillSourceProbeFile,
   type ImportProgress
 } from "../skillApi";
-import { normalizeSkillHubError, redactSecrets, skillHubErrorText } from "../skillErrors";
+import { explainedErrorDetail, normalizeSkillHubError, redactSecrets, skillHubErrorText } from "../skillErrors";
+import { pendingSyncAgents } from "../deliveryView";
 import type { LibraryRow } from "../skillCounts";
 import type {
   AgentId,
@@ -27,7 +28,8 @@ import type {
   SkillAgent,
   SkillFolderCard,
   SkillHubError,
-  SkillSourceProbe
+  SkillSourceProbe,
+  SkillTarget
 } from "../types";
 import { CATEGORY_IDS, displayCategoryName, parseTagInput } from "../appShared";
 import { useFocusTrap } from "../components/ui";
@@ -81,6 +83,11 @@ function writeDraft(value: string) {
   } catch {
     // The draft is a convenience only.
   }
+}
+
+/** The AI tools the library shows for one pack ([] when it is not in the library). */
+function rowTargets(rows: LibraryRow[], unitId: string): SkillTarget[] {
+  return rows.find(row => row.key === unitId)?.targets ?? [];
 }
 
 function stageLabel(stage: string) {
@@ -327,9 +334,14 @@ export function ImportSheet({
       installedRef.current = true;
       probeIdRef.current = "";
       writeDraft("");
+      // A pack that was already in the library only gained the tools it was not synced to yet
+      // (`rows` is still the library from before this install).
+      const synced = result.outcome === "updated-existing"
+        ? pendingSyncAgents(agentIds, rowTargets(rows, result.source.id), result.source.id).length
+        : agentIds.length;
       onInstalled(result);
       if (result.snapshotStale) void onReloadLibrary();
-      setPhase({ kind: "done", probe, result, agents: agentIds.length });
+      setPhase({ kind: "done", probe, result, agents: synced });
     } catch (error) {
       const normalized = normalizeSkillHubError(error);
       if (normalized.code === "PROBE_EXPIRED" || normalized.code === "PROBE_STALE") {
@@ -440,7 +452,12 @@ export function ImportSheet({
         {(phase.kind === "invalid" || phase.kind === "failed") && (
           <section className="import-notice error" data-testid="import-error" data-code={phase.error.code} role="alert">
             <Icon name="alert" />
-            <span>{skillHubErrorText(phase.error, t)}</span>
+            <span>
+              {skillHubErrorText(phase.error, t)}
+              {explainedErrorDetail(phase.error) && (
+                <small className="import-notice-detail" data-testid="import-error-detail">{explainedErrorDetail(phase.error)}</small>
+              )}
+            </span>
             {phase.kind === "failed" && phase.error.code !== "SECURITY_BLOCKED" && (
               <button className="ghost-action small" onClick={() => scheduleCheck(input, 0, true)} type="button">{t("err.action.retry")}</button>
             )}
@@ -451,6 +468,7 @@ export function ImportSheet({
           <ProbePreview
             category={category}
             chips={chips}
+            existingTargets={phase.probe.duplicate ? rowTargets(rows, phase.probe.duplicate.sourceId) : []}
             folderId={folderId}
             folders={folders}
             installing={phase.kind === "installing"}
@@ -501,9 +519,12 @@ export function ImportSheet({
                   ? t("v33.doneLibraryOnly")
                   : phase.result.outcome === "prompt-library"
                     ? t("v33.donePrompt")
-                    : phase.agents > 0
-                      ? t("v33.doneSyncing", { n: phase.agents })
-                      : t("v33.doneLibrary")}
+                    : phase.result.outcome === "updated-existing"
+                      // The pack was already in the library: say it was updated, not added.
+                      ? phase.agents > 0 ? t("v33.doneUpdatedSyncing", { n: phase.agents }) : t("v33.doneUpdated")
+                      : phase.agents > 0
+                        ? t("v33.doneSyncing", { n: phase.agents })
+                        : t("v33.doneLibrary")}
               </strong>
               {phase.result.disabledSkills.length > 0 && <span>{t("v33.doneDisabledSkills", { n: phase.result.disabledSkills.length })}</span>}
             </div>
@@ -536,6 +557,7 @@ export function ImportSheet({
 function ProbePreview({
   category,
   chips,
+  existingTargets,
   folderId,
   folders,
   installing,
@@ -565,6 +587,8 @@ function ProbePreview({
 }: {
   category: string;
   chips: ReadonlySet<AgentId>;
+  /** The library's AI tools for the pack this one duplicates ([] for a new pack). */
+  existingTargets: SkillTarget[];
   folderId: string;
   folders: SkillFolderCard[];
   installing: boolean;
@@ -603,17 +627,20 @@ function ProbePreview({
   const chosen = chipsLocked ? 0 : chips.size;
   const categories = CATEGORY_IDS.includes(category as (typeof CATEGORY_IDS)[number]) || !category ? CATEGORY_IDS : [...CATEGORY_IDS, category];
   const nothingSelected = probe.skillCount > 0 && selectedPaths.size === 0;
-  // The same pack is already in the library: the button only adds AI tools, so with no tool
-  // chosen there is nothing to do (the backend would answer DUPLICATE_SOURCE).
+  // The same pack is already in the library: the button only adds AI tools, so it counts the
+  // ticked tools the pack is not synced to yet (its chips start ticked for the ones it is). With
+  // none of those there is nothing to do (the backend would answer DUPLICATE_SOURCE or change
+  // nothing).
   const sameAsExisting = duplicate?.relation === "same";
-  const nothingToDo = sameAsExisting && chosen === 0;
+  const adding = sameAsExisting && !chipsLocked ? pendingSyncAgents(chips, existingTargets, duplicate.sourceId).length : 0;
+  const nothingToDo = sameAsExisting && adding === 0;
 
   let submitLabel: string;
   if (blocked) submitLabel = t("v33.submitBlocked");
   else if (nothingToDo) submitLabel = t("v33.inLibrary");
   else if (review) submitLabel = t("v33.submitLibraryOnly");
   else if (promptOnly) submitLabel = t("v33.submitPrompt");
-  else if (sameAsExisting) submitLabel = t("v33.submitSyncExisting", { n: chosen });
+  else if (sameAsExisting) submitLabel = t("v33.submitSyncExisting", { n: adding });
   else if (managedCount === 0 || chosen === 0) submitLabel = t("v33.submitLibrary");
   else submitLabel = t("v33.submitInstall", { n: chosen });
 

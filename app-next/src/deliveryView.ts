@@ -102,6 +102,20 @@ export function drawerTargetControl(status: SkillTargetStatus): "switch" | "acti
   return status === "error" || status === "orphan" || status === "blocked" || status === "paused" ? "action" : "switch";
 }
 
+/**
+ * The ticked tools that adding a pack again would actually change: a pack already in the library
+ * only gains tools (the backend's add_install_targets), so a tool it is already synced to
+ * (desired) changes nothing and is not counted in 「同步到 N 个 AI 工具」.
+ */
+export function pendingSyncAgents(
+  chosen: Iterable<AgentId>,
+  targets: readonly Pick<SkillTarget, "unitId" | "agentId" | "desired">[],
+  unitId: string
+): AgentId[] {
+  const synced = new Set(targets.filter(target => target.unitId === unitId && target.desired).map(target => target.agentId));
+  return [...chosen].filter(agentId => !synced.has(agentId));
+}
+
 /** Codex and Coze render adjacent with a link glyph while they share ~/.agents/skills (I-9). */
 export function orderTargetsForRow(targets: readonly SkillTarget[], agents: readonly SkillAgent[]): SkillTarget[] {
   const order = new Map(agents.map((agent, index) => [agent.id, index]));

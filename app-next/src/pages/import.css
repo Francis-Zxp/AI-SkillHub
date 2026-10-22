@@ -38,6 +38,7 @@
 .import-progress .link-action { margin-left: auto; }
 .import-notice { display: flex; align-items: center; gap: 10px; margin: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-soft); font-size: 13px; }
 .import-notice > span { flex: 1 1 auto; }
+.import-notice-detail { display: block; margin-top: 2px; color: var(--text-soft); font-size: 12px; overflow-wrap: anywhere; }
 .import-notice.error { border-color: color-mix(in srgb, var(--danger) 50%, transparent); background: var(--danger-soft); }
 .import-notice.subtle { padding: 6px 10px; }
 .import-preview { display: grid; gap: 12px; }
