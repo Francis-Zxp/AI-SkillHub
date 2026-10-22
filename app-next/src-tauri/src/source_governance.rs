@@ -1310,6 +1310,20 @@ pub(crate) fn read_security_record(
         .map_err(|error| format!("Cannot read source security evidence: {error}"))
 }
 
+/// New content that needs a review is never covered by an earlier
+/// confirmation, even when it has as many findings as before (an update may
+/// swap one risky file for another).
+pub(crate) fn require_fresh_review(connection: &Connection, source_id: &str) -> Result<(), String> {
+    ensure_schema(connection)?;
+    connection
+        .execute(
+            "UPDATE source_security_state SET review_confirmed_at = '' WHERE source_id = ?1",
+            params![source_id],
+        )
+        .map(|_| ())
+        .map_err(|error| format!("Cannot reset security review: {error}"))
+}
+
 /// Puts back what `read_security_record` returned (none: no record at all).
 pub(crate) fn restore_security_record(
     connection: &Connection,
@@ -1999,6 +2013,24 @@ mod tests {
         record_security_scan(&connection, "fresh", "review", 1, 1, 0).unwrap();
         restore_security_record(&connection, "fresh", None).unwrap();
         assert_eq!(read_security_record(&connection, "fresh").unwrap(), None);
+        // Flagged new content always asks again, even with equal counts.
+        record_security_scan(&connection, "pack", "review", 10, 0, 2).unwrap();
+        connection
+            .execute(
+                "UPDATE source_security_state SET review_confirmed_at = 'user:2' WHERE source_id = 'pack'",
+                [],
+            )
+            .unwrap();
+        record_security_scan(&connection, "pack", "review", 10, 0, 2).unwrap();
+        require_fresh_review(&connection, "pack").unwrap();
+        let confirmed: String = connection
+            .query_row(
+                "SELECT review_confirmed_at FROM source_security_state WHERE source_id = 'pack'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(confirmed, "");
     }
 
     #[test]

@@ -2653,8 +2653,31 @@ fn gate_pending_fast_forwards(
             });
             continue;
         };
-        let previous = source_governance::read_security_record(connection, &source_id)?;
-        record_scan_report(connection, &source_id, &report)?;
+        // Never leave the loop early: records written for earlier items must
+        // still be settled below.
+        let Ok(previous) = source_governance::read_security_record(connection, &source_id) else {
+            outcome.not_applied.push(GateNotApplied {
+                name: item.name.clone(),
+                outcome: "failed",
+                detail: "无法读取这个技能包的安全记录；已保留原版本。",
+            });
+            continue;
+        };
+        let recorded = record_scan_report(connection, &source_id, &report)
+            .and_then(|_| source_governance::require_fresh_review(connection, &source_id));
+        if recorded.is_err() {
+            let _ = source_governance::restore_security_record(
+                connection,
+                &source_id,
+                previous.as_ref(),
+            );
+            outcome.not_applied.push(GateNotApplied {
+                name: item.name.clone(),
+                outcome: "failed",
+                detail: "无法记录这次更新的安全检查结果；已保留原版本。",
+            });
+            continue;
+        }
         held.push((item, source_id, previous));
     }
     let move_branch = |item: &update_gate::PendingFastForward, outcome: &mut GateOutcome| {
@@ -2679,8 +2702,10 @@ fn gate_pending_fast_forwards(
     }
     if !held.is_empty() {
         let withdrawn = withdrawn_from_every_tool(run_agent_link_script(root, connection));
+        // The run left out exactly the packs that now wait for a review.
+        let waiting = sources_waiting_for_review(connection).unwrap_or_default();
         for (item, source_id, previous) in &held {
-            let moved = if withdrawn {
+            let moved = if withdrawn && waiting.contains(source_id) {
                 move_branch(item, &mut outcome)
             } else {
                 outcome.not_applied.push(GateNotApplied {
@@ -2690,8 +2715,10 @@ fn gate_pending_fast_forwards(
                 });
                 false
             };
-            if !moved {
-                // The old files stay, and so does their record.
+            // The old files stay, and so does their record; when the branch is
+            // no longer provably at the old revision the review stays required
+            // (the full rescan after this sync records what is really there).
+            if !moved && update_gate::is_at(&item.path, &item.from) {
                 source_governance::restore_security_record(
                     connection,
                     source_id,
@@ -13470,7 +13497,10 @@ fn refresh_single_snapshot_source(
         let previous = source_governance::read_security_record(connection, source_id);
         let withdrawn = previous.is_ok()
             && record_scan_report(connection, source_id, &security_report).is_ok()
-            && withdrawn_from_every_tool(run_agent_link_script(root, connection));
+            && source_governance::require_fresh_review(connection, source_id).is_ok()
+            && withdrawn_from_every_tool(run_agent_link_script(root, connection))
+            && sources_waiting_for_review(connection)
+                .is_ok_and(|waiting| waiting.contains(source_id));
         if !withdrawn {
             // The old copy stays, and so does its record.
             if let Ok(previous) = &previous {

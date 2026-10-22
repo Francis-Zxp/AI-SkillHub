@@ -3756,7 +3756,14 @@ pub(crate) fn import_from_clients(
                 }
             }
             let matches_file = |spec: &McpServerSpec| {
-                project(ctx, &servers[server_index].name, spec, source.client).map(|projected| {
+                project_at(
+                    ctx,
+                    &servers[server_index].name,
+                    spec,
+                    source.client,
+                    source.scope,
+                )
+                .map(|projected| {
                     let wanted = projected_node(source.client, &projected, Some(&source.entry));
                     entry_hash(&key, source.client, &wanted)
                         == entry_hash(&key, source.client, &source.entry)
