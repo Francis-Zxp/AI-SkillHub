@@ -1707,31 +1707,7 @@ pub(crate) fn is_sensitive_argument_key(value: &str) -> bool {
     )
 }
 
-pub(crate) fn has_common_secret_prefix(value: &str) -> bool {
-    let candidate = value.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
-    let prefixes = [
-        "sk-",
-        "sk_",
-        "rk-",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "github_pat_",
-        "glpat-",
-        "xoxb-",
-        "xoxp-",
-        "xapp-",
-    ];
-    let credential = candidate
-        .split_once('=')
-        .map(|(_, value)| value)
-        .unwrap_or(candidate.as_str());
-    prefixes.iter().any(|prefix| credential.starts_with(prefix))
-        || ((credential.starts_with("akia") || credential.starts_with("asia"))
-            && credential.len() >= 16)
-        || (credential.starts_with("eyj") && credential.matches('.').count() == 2)
-}
+pub(crate) use crate::mcp_secrets::has_common_secret_prefix;
 
 pub(crate) fn validate_safe_url(value: &str) -> Result<(), String> {
     validate_plain_field(value, 2048, "URL")?;

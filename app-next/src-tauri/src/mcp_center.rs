@@ -1385,25 +1385,31 @@ fn user_or_machine_env_present(_name: &str) -> bool {
     false
 }
 
+/// The same parts the library masks (`mcp_library::masked_url`): an account
+/// part, a query or fragment, and a path segment that looks like a key. Each is
+/// an inline value already in the file, not a key the user still has to add.
 fn collect_url_secret_requirements(url: &str, requirements: &mut Vec<RawSecretRequirement>) {
-    if url.contains('?') {
-        requirements.push(RawSecretRequirement {
-            key_name: "URL query".to_string(),
-            use_kind: "url-query-inline".to_string(),
-            presence_state: "inline-value-present".to_string(),
-        });
+    let inline = |key_name: &str, use_kind: &str| RawSecretRequirement {
+        key_name: key_name.to_string(),
+        use_kind: use_kind.to_string(),
+        presence_state: "inline-value-present".to_string(),
+    };
+    if url.contains('?') || url.contains('#') {
+        requirements.push(inline("URL query", "url-query-inline"));
     }
     if let Some(scheme_index) = url.find("://") {
-        let authority = url[scheme_index + 3..]
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or_default();
+        let rest = &url[scheme_index + 3..];
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, after) = rest.split_at(authority_end);
         if authority.contains('@') {
-            requirements.push(RawSecretRequirement {
-                key_name: "URL credentials".to_string(),
-                use_kind: "url-credentials-inline".to_string(),
-                presence_state: "inline-value-present".to_string(),
-            });
+            requirements.push(inline("URL credentials", "url-credentials-inline"));
+        }
+        let path = &after[..after.find(['?', '#']).unwrap_or(after.len())];
+        if path
+            .split('/')
+            .any(crate::mcp_secrets::has_common_secret_prefix)
+        {
+            requirements.push(inline("URL path", "url-path-inline"));
         }
     }
 }
@@ -1889,6 +1895,43 @@ url = "https://example.test/PATH_TOKEN_MUST_NOT_LEAK?token=QUERY_TOKEN_MUST_NOT_
                 "leaked {sensitive_value}"
             );
         }
+    }
+
+    #[test]
+    fn url_secrets_follow_the_library_masking_rule() {
+        let kinds = |url: &str| {
+            let mut requirements = Vec::new();
+            collect_url_secret_requirements(url, &mut requirements);
+            assert!(requirements
+                .iter()
+                .all(|requirement| requirement.presence_state == "inline-value-present"));
+            requirements
+                .into_iter()
+                .map(|requirement| requirement.use_kind)
+                .collect::<Vec<_>>()
+        };
+        assert!(kinds("https://example.test/mcp").is_empty());
+        assert_eq!(
+            kinds("https://example.test/mcp/sk-abcdefghijklmnop/sse"),
+            ["url-path-inline"]
+        );
+        assert_eq!(
+            kinds("https://example.test/mcp#token"),
+            ["url-query-inline"]
+        );
+        assert_eq!(
+            kinds("https://u:p@example.test/mcp?key=1"),
+            ["url-query-inline", "url-credentials-inline"]
+        );
+        // A key-like value in the query is reported once, as the query.
+        assert_eq!(
+            kinds("https://example.test/mcp?k=sk-abcdefghijklmnop"),
+            ["url-query-inline"]
+        );
+        assert_eq!(
+            kinds("https://example.test/mcp/ghp_abcdefghijklmnopqrstuvwxyz0123/sse"),
+            ["url-path-inline"]
+        );
     }
 
     #[test]
