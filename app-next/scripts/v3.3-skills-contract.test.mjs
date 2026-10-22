@@ -154,6 +154,37 @@ test("10. the sync indicator has five tones in priority order; every target stat
   }
 });
 
+test("10b. a blocked icon names its real cause: an incomplete SKILL.md is not 'turned off'", async () => {
+  const blocked = reason => view.targetIconView({ status: "blocked", conflict: null }, reason);
+  assert.deepEqual(blocked("invalid-manifest"), { look: "blocked", tooltipKey: "target.blockedInvalid", action: "open-drawer", disabled: false });
+  assert.equal(blocked("disabled-by-user").tooltipKey, "target.blockedOff");
+  assert.equal(blocked("no-enabled-skills").tooltipKey, "target.blockedNoSkills");
+  assert.equal(blocked("security-review").tooltipKey, "target.blocked");
+  for (const key of ["target.blockedInvalid", "v33.invalidManifestBody"]) {
+    for (const block of ["export const v33en", "export const v33zh", "export const v33ko"]) {
+      const start = i18nV33.indexOf(block);
+      assert.ok(i18nV33.slice(start, i18nV33.indexOf("\n};", start)).includes(`"${key}":`), `${key} in ${block}`);
+    }
+  }
+  // The drawer it opens explains the cause, labels the target rows by it and keeps the pack's switch on.
+  const drawer = await read("../src/pages/SkillDrawer.tsx");
+  assert.match(drawer, /reason === "invalid-manifest" && \([\s\S]*?t\("v33\.invalidManifestBody"\)/);
+  assert.match(drawer, /const invalidManifest = target\.status === "blocked" && reason === "invalid-manifest";/);
+  assert.match(drawer, /\{invalidManifest \? null : /);
+  assert.match(drawer, /reason === "no-enabled-skills" \|\| reason === "invalid-manifest"/);
+});
+
+test("10c. 检测 AI 工具 re-probes install evidence before it returns the snapshot", { skip: backendSkip }, () => {
+  const start = lib.indexOf("fn refresh_agent_detection_blocking(");
+  assert.ok(start >= 0);
+  const body = lib.slice(start, lib.indexOf("\n}\n", start));
+  const persist = body.indexOf("persist_agent_detection_refresh(");
+  const probe = body.indexOf("delivery_recipient_states(&connection)");
+  const snapshot = body.indexOf("read_snapshot_from_database(");
+  // After the agents table is rewritten (the probe reads it), before the snapshot reads the cache.
+  assert.ok(persist >= 0 && probe > persist && snapshot > probe, "persist → re-probe → snapshot");
+});
+
 test("11. normalizeSkillHubError never renders [object Object] and classifies every legacy pattern", () => {
   const samples = {
     "另一项刷新或写入任务正在运行": "WRITE_BUSY",

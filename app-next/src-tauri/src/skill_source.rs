@@ -993,7 +993,10 @@ pub(crate) fn agent_chips(
         })
         .filter_map(|agent| skill_delivery::agent_spec(agent))
         .map(|spec| {
-            let taken_over = skill_delivery::takeover_enabled(takeover, spec.id);
+            let taken_over = skill_delivery::takeover_enabled(
+                takeover,
+                skill_delivery::group_row_agent(spec.id, evidence.real_shared),
+            );
             let (disabled, reason) = if !can_sync {
                 (true, "需要先查看风险")
             } else if !taken_over {

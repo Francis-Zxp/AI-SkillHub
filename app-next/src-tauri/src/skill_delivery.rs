@@ -226,6 +226,28 @@ pub(crate) fn linked_agent_ids(agent_id: &str, real_shared: bool) -> Vec<String>
         .collect()
 }
 
+/// The agent whose takeover and target rows decide for `agent_id`. In shared
+/// mode the shared plan reads Codex's rows for the whole group (I-9), so Coze
+/// reads them too: a Coze row written before shared mode began (Coze installed
+/// after Codex was taken over) can never disagree with the shared folder.
+pub(crate) fn group_row_agent(agent_id: &'static str, real_shared: bool) -> &'static str {
+    if real_shared && agent_id == "coze" {
+        "codex"
+    } else {
+        agent_id
+    }
+}
+
+/// Shared mode with another group member installed: that member owns the
+/// shared folder, so what `agent_id` finds there are its live entries, not
+/// leftovers of `agent_id`.
+pub(crate) fn shared_partner_installed(evidence: &Evidence, agent_id: &str) -> bool {
+    evidence.real_shared
+        && agent_group(agent_id, true)
+            .iter()
+            .any(|member| *member != agent_id && evidence.installed(member))
+}
+
 // ---------------------------------------------------------------------------
 // Schema and preferences
 // ---------------------------------------------------------------------------
@@ -491,6 +513,25 @@ pub(crate) fn materialize_defaults(connection: &Connection) -> Result<usize, Str
     connection
         .execute(&sql, params![now])
         .map_err(|error| format!("Cannot materialize default targets: {error}"))
+}
+
+/// Shared mode (I-9): Coze's target rows become a copy of Codex's, so a Coze
+/// that joins an already taken-over Codex keeps the packs chosen for Codex.
+fn mirror_codex_targets_to_coze(connection: &Connection) -> Result<usize, String> {
+    connection
+        .execute(
+            "INSERT INTO agent_skill_targets
+                (source_id, agent_id, enabled, origin, status, updated_at)
+             SELECT source_id, 'coze', enabled, origin, 'pending', ?1
+             FROM agent_skill_targets WHERE agent_id = 'codex'
+             ON CONFLICT(source_id, agent_id) DO UPDATE SET
+                enabled = excluded.enabled,
+                origin = excluded.origin,
+                updated_at = excluded.updated_at
+             WHERE agent_skill_targets.enabled <> excluded.enabled",
+            params![unix_timestamp_string()],
+        )
+        .map_err(|error| format!("Cannot copy Codex targets to Coze: {error}"))
 }
 
 /// Fill rows for a tool whose takeover just went from 0 to 1 (§2.4).
@@ -2492,15 +2533,23 @@ pub(crate) fn build_state(
         if !evidence.can_deliver(agent) {
             continue;
         }
-        let agent_takeover = takeover.get(*agent);
+        let installed = evidence.installed(agent);
+        // Shared mode, this member uninstalled but its partner still installed: the
+        // entries in the shared folder are the partner's, not this member's leftovers.
+        // Its pairs drop out like those of any uninstalled tool; as orphans, removing
+        // them would strip the packs from the installed partner.
+        if !installed && shared_partner_installed(evidence, agent) {
+            continue;
+        }
+        let row_agent = group_row_agent(agent, evidence.real_shared);
+        let agent_takeover = takeover.get(row_agent);
         let takeover_on = agent_takeover.is_some_and(|row| row.enabled);
         let takeover_changed = agent_takeover
             .map(|row| row.updated_at.as_str())
             .unwrap_or("");
-        let installed = evidence.installed(agent);
         // A prompt-only pack has no entry and therefore no icon row.
         for unit in inputs.units.iter().filter(|unit| !unit.entries.is_empty()) {
-            let key = (unit.unit_id.clone(), agent.to_string());
+            let key = (unit.unit_id.clone(), row_agent.to_string());
             let row = targets_db.get(&key);
             let cached = cached_pair(&unit.unit_id, agent);
             let disk = match (&cached, row) {
@@ -2697,7 +2746,8 @@ pub(crate) fn build_agents(
             } else {
                 inputs.detected_unsupported.contains(spec.id)
             };
-            let takeover_on = can_deliver && takeover_enabled(takeover, spec.id);
+            let takeover_on = can_deliver
+                && takeover_enabled(takeover, group_row_agent(spec.id, evidence.real_shared));
             // An uninstalled tool reads as not installed even with takeover on; the
             // takeover flag stays so the page can say delivery resumes on reinstall.
             let status_word = if takeover_on && installed {
@@ -2913,6 +2963,16 @@ pub(crate) fn apply_target_change(
         );
         return Ok(());
     }
+    // The group write below would also change the installed partner's row, and a
+    // removal through an uninstalled member (a stale orphan icon, 移除残留入口)
+    // would strip the pack from the tool that is still installed.
+    if !evidence.installed(spec.id) && shared_partner_installed(evidence, spec.id) {
+        reject(
+            mutation,
+            SkillHubError::code("AGENT_NOT_INSTALLED").with_agent(spec.id),
+        );
+        return Ok(());
+    }
     if !unit_exists(connection, &change.unit_id)? {
         reject(
             mutation,
@@ -2921,7 +2981,7 @@ pub(crate) fn apply_target_change(
         return Ok(());
     }
     if change.enabled {
-        if !takeover_enabled(takeover, spec.id) {
+        if !takeover_enabled(takeover, group_row_agent(spec.id, evidence.real_shared)) {
             reject(
                 mutation,
                 SkillHubError::code("AGENT_NOT_TAKEN_OVER")
@@ -2994,7 +3054,21 @@ pub(crate) fn apply_takeover(
         }
     }
     let created = if enabled && fill_targets && !switched_on.is_empty() {
-        fill_targets_for_agents(&transaction, &switched_on).map_err(SkillHubError::from)?
+        // Shared mode: Coze takes Codex's rows instead of a default fill, which would
+        // turn on packs the user turned off for Codex and that the shared plan
+        // (Codex's rows) never delivers.
+        let mirror = evidence.real_shared && switched_on.contains(&"coze");
+        let fill = switched_on
+            .iter()
+            .copied()
+            .filter(|agent| !(mirror && *agent == "coze"))
+            .collect::<Vec<_>>();
+        let mut created =
+            fill_targets_for_agents(&transaction, &fill).map_err(SkillHubError::from)?;
+        if mirror {
+            created += mirror_codex_targets_to_coze(&transaction).map_err(SkillHubError::from)?;
+        }
+        created
     } else {
         0
     };
@@ -3871,6 +3945,213 @@ mod tests {
             .find(|agent| agent.id == "workbuddy")
             .unwrap();
         assert_eq!(card.status_word, "taken-over");
+    }
+
+    #[test]
+    fn an_uninstalled_shared_member_leaves_the_installed_partner_alone() {
+        let mut connection = memory_db();
+        add_source(&connection, "shared-gone-pack", true);
+        add_skill(&connection, "sg1", "shared-gone-pack");
+        let shared = evidence(true);
+        apply_takeover(&mut connection, "codex", true, true, "user", &shared).unwrap();
+        // The pack sits in the shared folder (read back as SkillHub's entry).
+        connection
+            .execute(
+                "UPDATE agent_skill_targets SET status = 'synced', mode = 'shared-real'
+                 WHERE source_id = 'shared-gone-pack'",
+                [],
+            )
+            .unwrap();
+        let units = vec![unit("shared-gone-pack", "shared-gone-entry", true)];
+        let none = BTreeSet::new();
+        let verdicts = BTreeMap::new();
+        let counts = BTreeMap::new();
+        let state_with = |evidence: &Evidence| {
+            build_state(
+                &connection,
+                &StateInputs {
+                    units: &units,
+                    evidence,
+                    detected_unsupported: &none,
+                    doctor_verdicts: &verdicts,
+                    personal_counts: &counts,
+                    job_active: false,
+                    job_agents: &none,
+                },
+                None,
+            )
+            .unwrap()
+        };
+        for (gone, kept) in [("coze", "codex"), ("codex", "coze")] {
+            let mut partial = shared.clone();
+            partial.installed.insert(gone, false);
+            let state = state_with(&partial);
+            // The entries are the installed partner's: no orphan, no problem, a dormant card.
+            assert!(
+                !state.targets.iter().any(|target| target.agent_id == gone),
+                "{gone}"
+            );
+            assert!(!state
+                .problems
+                .iter()
+                .any(|problem| problem.agent_id.as_deref() == Some(gone)));
+            let card = state.agents.iter().find(|agent| agent.id == gone).unwrap();
+            assert_eq!(card.health, "off", "{gone}");
+            let kept_target = state
+                .targets
+                .iter()
+                .find(|target| target.agent_id == kept)
+                .unwrap();
+            assert_eq!(kept_target.status, "synced", "{kept}");
+            // A stale removal through the uninstalled member never reaches the partner.
+            let takeover = read_takeover(&connection).unwrap();
+            let mut mutation = TargetMutation::default();
+            apply_target_change(
+                &connection,
+                &TargetChangeInput {
+                    unit_id: "shared-gone-pack".to_string(),
+                    agent_id: gone.to_string(),
+                    enabled: false,
+                },
+                &partial,
+                &takeover,
+                &mut mutation,
+            )
+            .unwrap();
+            assert_eq!(mutation.rejected[0].error.code, "AGENT_NOT_INSTALLED");
+            assert_eq!(mutation.changed, 0);
+            let targets = read_targets(&connection).unwrap();
+            for agent in ["codex", "coze"] {
+                assert!(targets[&("shared-gone-pack".to_string(), agent.to_string())].enabled);
+            }
+        }
+        // Both members gone: the entries really are leftovers of both.
+        let mut both = shared.clone();
+        both.installed.insert("codex", false);
+        both.installed.insert("coze", false);
+        let state = state_with(&both);
+        for agent in ["codex", "coze"] {
+            let target = state
+                .targets
+                .iter()
+                .find(|target| target.agent_id == agent)
+                .unwrap();
+            assert_eq!(target.status, "orphan", "{agent}");
+        }
+    }
+
+    #[test]
+    fn coze_installed_after_codex_follows_the_codex_rows() {
+        let mut connection = memory_db();
+        for (pack, skill) in [
+            ("late-coze-kept", "lk1"),
+            ("late-coze-dropped", "ld1"),
+            ("late-coze-third", "lt1"),
+        ] {
+            add_source(&connection, pack, true);
+            add_skill(&connection, skill, pack);
+        }
+        // Codex taken over before Coze was installed: only Codex's rows are on.
+        apply_takeover(
+            &mut connection,
+            "codex",
+            true,
+            true,
+            "user",
+            &evidence(false),
+        )
+        .unwrap();
+        upsert_target(&connection, "late-coze-dropped", "codex", false, "user").unwrap();
+        let takeover = read_takeover(&connection).unwrap();
+        assert!(!takeover_enabled(&takeover, "coze"));
+        // Coze is installed now: the read-back finds Codex's entry for both members.
+        let verified_at = unix_timestamp_string();
+        for agent in ["codex", "coze"] {
+            readback_cache().lock().unwrap().insert(
+                ("late-coze-kept".to_string(), agent.to_string()),
+                PairDisk {
+                    disk: DiskState::Ours {
+                        manifest_ok: true,
+                        hash: "h".into(),
+                        target: PathBuf::from("t"),
+                    },
+                    entry_name: "late-coze-kept-entry".to_string(),
+                    mode: "shared-real",
+                    verified_at: verified_at.clone(),
+                },
+            );
+        }
+        let shared = evidence(true);
+        let units = vec![
+            unit("late-coze-kept", "late-coze-kept-entry", true),
+            unit("late-coze-dropped", "late-coze-dropped-entry", true),
+            unit("late-coze-third", "late-coze-third-entry", true),
+        ];
+        let none = BTreeSet::new();
+        let verdicts = BTreeMap::new();
+        let counts = BTreeMap::new();
+        let state = build_state(
+            &connection,
+            &StateInputs {
+                units: &units,
+                evidence: &shared,
+                detected_unsupported: &none,
+                doctor_verdicts: &verdicts,
+                personal_counts: &counts,
+                job_active: false,
+                job_agents: &none,
+            },
+            None,
+        )
+        .unwrap();
+        let coze = |unit: &str| {
+            state
+                .targets
+                .iter()
+                .find(|target| target.agent_id == "coze" && target.unit_id == unit)
+                .map(|target| (target.status.clone(), target.desired))
+        };
+        // Coze shows exactly what the shared plan (Codex's rows) delivers.
+        assert_eq!(coze("late-coze-kept"), Some(("synced".to_string(), true)));
+        assert_eq!(coze("late-coze-dropped"), Some(("off".to_string(), false)));
+        assert!(!state
+            .problems
+            .iter()
+            .any(|problem| problem.agent_id.as_deref() == Some("coze")));
+        let card = state
+            .agents
+            .iter()
+            .find(|agent| agent.id == "coze")
+            .unwrap();
+        assert!(card.takeover);
+        assert_eq!(card.status_word, "taken-over");
+
+        // Turning a pack on through Coze is not refused as "not taken over".
+        upsert_target(&connection, "late-coze-third", "codex", false, "user").unwrap();
+        let mut mutation = TargetMutation::default();
+        apply_target_change(
+            &connection,
+            &TargetChangeInput {
+                unit_id: "late-coze-third".to_string(),
+                agent_id: "coze".to_string(),
+                enabled: true,
+            },
+            &shared,
+            &takeover,
+            &mut mutation,
+        )
+        .unwrap();
+        assert!(mutation.rejected.is_empty());
+        assert_eq!(mutation.changed, 1);
+
+        // Taking over Coze copies Codex's choices instead of a default fill.
+        apply_takeover(&mut connection, "coze", true, true, "user", &shared).unwrap();
+        let targets = read_targets(&connection).unwrap();
+        for unit in ["late-coze-kept", "late-coze-dropped", "late-coze-third"] {
+            let pair = |agent: &str| targets[&(unit.to_string(), agent.to_string())].enabled;
+            assert_eq!(pair("coze"), pair("codex"), "{unit}");
+        }
+        assert!(!targets[&("late-coze-dropped".to_string(), "coze".to_string())].enabled);
     }
 
     #[test]

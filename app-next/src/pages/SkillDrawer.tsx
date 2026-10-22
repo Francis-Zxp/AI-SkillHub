@@ -235,7 +235,7 @@ export function SkillDrawer({
               if (draft.rating !== (source.rating ?? 0) && !(await onSetSourceRating(source, draft.rating))) failed.push(t("v33.rating"));
               if (draft.folderId !== (source.userFolderId ?? "") && !(await onMoveSourceToFolder(source.id, draft.folderId))) failed.push(t("v33.partFolder"));
               const enabled = !draft.disabled;
-              if (enabled !== (row.unit ? row.unit.libraryEnabled || row.unit.libraryOnlyReason === "no-enabled-skills" : source.enabled)) {
+              if (enabled !== packSwitchOn(row, source)) {
                 const ok = await onSetLibraryEnabled(source, enabled, false);
                 if (!ok) failed.push(t("v33.partEnabled"));
               }
@@ -350,6 +350,12 @@ function OverviewTab({
           )}
         </section>
       )}
+      {reason === "invalid-manifest" && (
+        <section className="drawer-notice warn" data-testid="drawer-invalid-manifest">
+          <Icon name="alert" />
+          <span>{t("v33.invalidManifestBody")}</span>
+        </section>
+      )}
       {conflicts.map(target => {
         const agent = agents.find(item => item.id === target.agentId);
         return (
@@ -380,13 +386,15 @@ function OverviewTab({
               const agent = agents.find(item => item.id === target.agentId);
               const view = targetIconView(target, reason);
               const busy = target.status === "pending" || target.status === "removing";
-              const statusLabel = t(`v33.status.${target.status}`);
+              // An incomplete SKILL.md is not "turned off", and the notice above already explains it.
+              const invalidManifest = target.status === "blocked" && reason === "invalid-manifest";
+              const statusLabel = invalidManifest ? t("v33.adoptState.invalid-manifest") : t(`v33.status.${target.status}`);
               return (
                 <li key={target.agentId} data-testid={`drawer-target-${target.agentId}`} data-status={target.status}>
                   <AgentGlyph agentId={target.agentId} name={agent?.name} size="sm" />
                   <span className="drawer-target-name">{agent?.name ?? target.agentId}</span>
                   <span className={`drawer-target-status look-${view.look}`}>{statusLabel}</span>
-                  {target.status === "error" || target.status === "conflict" || target.status === "orphan" || target.status === "blocked" || target.status === "paused" ? (
+                  {invalidManifest ? null : target.status === "error" || target.status === "conflict" || target.status === "orphan" || target.status === "blocked" || target.status === "paused" ? (
                     <button className="ghost-action small" onClick={() => onTargetClick(target)} type="button">{t(`v33.targetAction.${view.action}`)}</button>
                   ) : (
                     <ToggleSwitch
@@ -555,10 +563,17 @@ type SettingsDraft = {
   disabled: boolean;
 };
 
+/** The pack's own on/off switch. A pack with no enabled skill or an incomplete SKILL.md is still on. */
+function packSwitchOn(row: LibraryRow, source: SourceCard): boolean {
+  if (!row.unit) return source.enabled;
+  const reason = row.unit.libraryOnlyReason;
+  return row.unit.libraryEnabled || reason === "no-enabled-skills" || reason === "invalid-manifest";
+}
+
 function initialDraft(row: LibraryRow): SettingsDraft {
   if (row.source) {
     const source = row.source;
-    const enabled = row.unit ? row.unit.libraryEnabled || row.unit.libraryOnlyReason === "no-enabled-skills" : source.enabled;
+    const enabled = packSwitchOn(row, source);
     return {
       name: source.name,
       category: source.categoryId,

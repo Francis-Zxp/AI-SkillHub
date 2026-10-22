@@ -2194,6 +2194,12 @@ fn refresh_agent_detection_blocking() -> Result<LegacySnapshot, String> {
     let diagnostics_json = read_json(&diagnostics_file(&root));
     let mut connection = open_index_database(&root)?;
     persist_agent_detection_refresh(&root, &mut connection, diagnostics_json.as_ref())?;
+    // 检测 AI 工具 asks for fresh install evidence: re-probe it now instead of reusing
+    // the cached evidence for up to RECIPIENT_CACHE_TTL. After the agents table is
+    // rewritten (the probe reads agents.detected) and before the snapshot is built
+    // (snapshot_delivery_evidence reads the cache), so the AI-tool cards and the skill
+    // icons follow an install or uninstall at once.
+    delivery_recipient_states(&connection)?;
     read_snapshot_from_database(&root, &connection)
 }
 

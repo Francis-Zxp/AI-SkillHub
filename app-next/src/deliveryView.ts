@@ -84,9 +84,10 @@ export function targetIconView(target: Pick<SkillTarget, "status" | "conflict">,
     return { ...view, tooltipKey: "target.conflictSame" };
   }
   if (target.status === "blocked") {
-    return libraryOnlyReason === "security-review"
-      ? view
-      : { ...view, tooltipKey: libraryOnlyReason === "no-enabled-skills" ? "target.blockedNoSkills" : "target.blockedOff", action: "none", disabled: true };
+    if (libraryOnlyReason === "security-review") return view;
+    // The pack is on, but its SKILL.md is incomplete: say so and open the details.
+    if (libraryOnlyReason === "invalid-manifest") return { ...view, tooltipKey: "target.blockedInvalid", action: "open-drawer", disabled: false };
+    return { ...view, tooltipKey: libraryOnlyReason === "no-enabled-skills" ? "target.blockedNoSkills" : "target.blockedOff", action: "none", disabled: true };
   }
   return view;
 }
