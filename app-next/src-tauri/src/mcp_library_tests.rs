@@ -928,10 +928,73 @@ fn per_client_failure_is_isolated() {
         .unwrap()
         .contains("[mcp_servers.memory]"));
     assert_eq!(fixture.cell("memory", ClientId::Codex).state, "on");
-    assert_eq!(fixture.cell("memory", ClientId::Cursor).state, "error");
+    let cursor = fixture.cell("memory", ClientId::Cursor);
+    assert_eq!(cursor.state, "error");
+    // The file still holds another entry, yet the library wants it on: a
+    // retry must re-apply "on" (never turn it off), and the failure keeps
+    // its code so the page can say it in the UI language.
+    assert!(cursor.present_in_file && !cursor.disabled_in_file);
+    assert!(cursor.desired_enabled);
+    assert_eq!(cursor.error_code.as_deref(), Some("config-changed"));
+    let json = serde_json::to_value(&cursor).unwrap();
+    assert_eq!(json["desiredEnabled"], true);
+    assert_eq!(json["errorCode"], "config-changed");
+    assert!(fixture.cell("memory", ClientId::Codex).desired_enabled);
+    assert!(fixture.cell("memory", ClientId::Codex).error_code.is_none());
     if let McpWriteOutcome::Done { summary, .. } = &outcome {
         assert_eq!(summary.failed_client_ids, [ClientId::Cursor]);
     }
+}
+
+/// A cell click that cannot be written because the key has no value says so
+/// ("missing-secret"), so the page opens the key editor instead of a silent
+/// no-op; this also covers the inline-consent dialog followed by a missing key.
+#[test]
+fn set_cell_names_a_missing_key_instead_of_a_silent_noop() {
+    let fixture = Fixture::new("missing-key");
+    fixture.import();
+    let mut input = stdio_input("keyed", "npx", &["-y", "keyed-mcp"]);
+    input.secrets = Some(vec![McpSecretInput {
+        kind: "env".to_string(),
+        name: "KEYED_TOKEN".to_string(),
+        env_var: None,
+        header_template: None,
+        value: None,
+        paste_value_handle: None,
+        mode: "user_env".to_string(),
+        inline_clients: None,
+        required: Some(true),
+    }]);
+    done(&add(&fixture, input, &[ClientId::Codex]));
+    let id = fixture.server_id("keyed");
+    assert!(
+        !fixture
+            .cell("keyed", ClientId::ClaudeDesktop)
+            .desired_enabled
+    );
+    let outcome = fixture.write_op(set_cell(
+        &fixture.ctx,
+        McpSetCellRequest {
+            server_id: id,
+            client_id: ClientId::ClaudeDesktop,
+            enabled: true,
+            allow_inline: Some(true),
+            confirm_token: None,
+        },
+    ));
+    match outcome {
+        McpWriteOutcome::Noop { reason } => assert_eq!(reason, "missing-secret"),
+        other => panic!(
+            "expected a missing-secret noop, got {}",
+            serde_json::to_string(&other).unwrap()
+        ),
+    }
+    assert!(
+        !fixture.desktop().exists()
+            || !fs::read_to_string(fixture.desktop())
+                .unwrap()
+                .contains("keyed")
+    );
 }
 
 /// R15: removal always asks first; the token is bound to content, so an

@@ -84,8 +84,11 @@ type MockCell = {
   state: McpCellState;
   reason?: McpCellReason;
   errorMessage?: string;
+  errorCode?: McpErrorCode;
   presentInFile: boolean;
   disabledInFile: boolean;
+  /** Set when a write failed; otherwise derived from the state as the backend's row.enabled would be. */
+  desiredEnabled?: boolean;
   outOfDate: boolean;
   windowsFixAvailable: boolean;
   projectCount: number;
@@ -250,7 +253,7 @@ function seed(): MockState {
       specRevision: 1,
       test: null,
       cells: cellsFor({
-        codex: cell("error", { reason: "write-failed", errorMessage: "Codex 的配置文件暂时被占用，没有写入。", failuresLeft: 1 }),
+        codex: cell("error", { reason: "write-failed", errorMessage: "Codex 的配置文件暂时被占用，没有写入。", errorCode: "config-changed", desiredEnabled: true, failuresLeft: 1 }),
         "claude-desktop": cell("on")
       }),
       projectBindings: [],
@@ -560,8 +563,10 @@ function toRow(server: MockServer): McpServerRow {
       state: value.state,
       reason: value.reason,
       errorMessage: value.errorMessage,
+      errorCode: value.errorCode,
       presentInFile: value.presentInFile,
       disabledInFile: value.disabledInFile,
+      desiredEnabled: value.desiredEnabled ?? (value.state === "on" || (value.state === "changed-outside" && value.reason !== "entry-added-outside")),
       outOfDate: value.outOfDate,
       windowsFixAvailable: value.windowsFixAvailable,
       projectCount: value.projectCount
@@ -773,6 +778,8 @@ function applyCell(server: MockServer, clientId: McpClientId, enabled: boolean, 
     value.state = "error";
     value.reason = "write-failed";
     value.errorMessage = "Codex 的配置文件暂时被占用，没有写入。";
+    value.errorCode = "config-changed";
+    value.desiredEnabled = enabled;
     return result(clientId, [server.id], "failed", {
       error: mcpError("config-changed", "Codex 正在改写自己的配置，稍后点按重试。", { clientId })
     });

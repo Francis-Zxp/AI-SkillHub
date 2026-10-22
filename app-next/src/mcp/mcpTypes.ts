@@ -77,9 +77,11 @@ export type McpCell = {
   state: McpCellState;
   reason?: McpCellReason;
   errorMessage?: string;                        // secret-free zh fallback for state "error"
+  errorCode?: McpErrorCode;                     // state "error": code of the failed write, shown in the UI language
   presentInFile: boolean;
   disabledInFile: boolean;                      // codex: entry present with enabled = false
-  outOfDate: boolean;                           // on, but file holds an older projection SkillHub wrote → silent resync offered
+  desiredEnabled: boolean;                      // the library's wanted state for this client; a retry re-applies it
+  outOfDate: boolean;                         // on, but file holds an older projection SkillHub wrote → silent resync offered
   windowsFixAvailable: boolean;                 // claude-*: npx-family entry written without cmd /c
   projectCount: number;                         // project/local bindings of this server in this client
 };
@@ -266,7 +268,7 @@ export type McpWriteOutcome =
   | { kind: "done"; operationId: string; undoToken: string | null; summary: McpOperationSummary;
       results: McpClientResult[]; generation: number }
   | { kind: "needs-confirmation"; confirmation: McpConfirmation }
-  | { kind: "noop"; reason: "already-in-state" | "nothing-selected" };
+  | { kind: "noop"; reason: "already-in-state" | "nothing-selected" | "missing-secret" }; // missing-secret: mcp_set_cell only
 
 // ---------- requests ----------
 export type McpEmptyRequest = Record<string, never>;
