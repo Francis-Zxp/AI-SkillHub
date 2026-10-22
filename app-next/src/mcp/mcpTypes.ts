@@ -365,7 +365,7 @@ export type McpHistoryEntry = {
   envVarNames: string[];
   partial: boolean;
   undoAvailable: boolean;
-  undoUnavailableReason?: "expired" | "already-undone" | "superseded" | "import-only" | "legacy-changed";
+  undoUnavailableReason?: "expired" | "already-undone" | "superseded" | "import-only" | "legacy-changed" | "name-reused";
   legacySnapshotId?: string;                    // pre-3.3 plan/apply snapshots
 };
 

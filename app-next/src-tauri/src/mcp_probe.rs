@@ -438,10 +438,15 @@ fn plan_run(ctx: &McpLibraryContext, target: &library::TestTarget) -> PlannedRun
             )
         }
         Transport::Http | Transport::Sse => {
-            let url = spec
-                .url
-                .as_deref()
-                .map(|url| url.split(['?', '#']).next().unwrap_or_default().to_string());
+            // Scheme, host and path only, with an account part or a key-like
+            // path segment masked like everywhere else.
+            let url = spec.url.as_deref().map(|url| {
+                library::masked_url(url)
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_string()
+            });
             let (_, missing) = library::test_headers(ctx, spec);
             ("http", None, url, None, None, missing)
         }

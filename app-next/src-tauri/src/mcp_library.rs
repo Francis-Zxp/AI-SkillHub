@@ -372,6 +372,17 @@ impl SpecEnv {
     fn variable(&self) -> &str {
         self.env_var.as_deref().unwrap_or(&self.name)
     }
+
+    /// A non-secret variable forwarded from the environment (a Codex
+    /// `env_vars` pass-through): it has no value of its own, so it is neither
+    /// an editable literal nor an API key.
+    fn is_passthrough(&self) -> bool {
+        !self.secret
+            && matches!(
+                self.storage,
+                SecretStorage::UserEnv | SecretStorage::External
+            )
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -935,17 +946,27 @@ fn load_servers(
         if deleted.is_some() && !include_deleted {
             continue;
         }
-        let Ok(spec) = unprotect_json::<McpServerSpec>(&protected) else {
+        let Ok(mut spec) = unprotect_json::<McpServerSpec>(&protected) else {
             // A row from another Windows profile cannot be read; skip it.
             continue;
         };
+        let source = serde_json::from_str(&source).unwrap_or(McpServerSource::Manual);
+        // Imported before a key in the URL path counted as a secret: the
+        // client the URL came from already holds it in its own file, which
+        // counts as consent for that client only (as at import).
+        if let McpServerSource::Import { client_id, .. } = &source {
+            if spec.secret_arg_clients.is_empty() && spec.url.as_deref().is_some_and(url_has_secret)
+            {
+                spec.secret_arg_clients.push(*client_id);
+            }
+        }
         servers.push(ServerRecord {
             id,
             name,
             display_name,
             spec,
             spec_revision: revision,
-            source: serde_json::from_str(&source).unwrap_or(McpServerSource::Manual),
+            source,
             meta: serde_json::from_str(&meta).unwrap_or_else(|_| json!({})),
             test: serde_json::from_str(&test).ok(),
             created_at: created,
@@ -1239,10 +1260,11 @@ fn mcp_mutation_secret(value: &str) -> bool {
     engine::has_common_secret_prefix(value) || engine::is_sensitive_assignment(value)
 }
 
-/// The URL with any account part and any query or fragment replaced by
-/// `SECRET_MASK`. Imported remote entries may carry a key there
-/// (`…/mcp?api_key=…`, `https://user:pass@…`); like the scanner, SkillHub
-/// treats both as inline secrets.
+/// The URL with any account part, any query or fragment, and any path
+/// segment that looks like a key replaced by `SECRET_MASK`. Imported remote
+/// entries may carry a key there (`…/mcp?api_key=…`, `https://user:pass@…`,
+/// `…/mcp/sk-…/sse`); like the add/edit check (`validate_safe_url`), SkillHub
+/// treats all of them as inline secrets.
 pub(crate) fn masked_url(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
@@ -1259,7 +1281,18 @@ pub(crate) fn masked_url(url: &str) -> String {
         None => out.push_str(authority),
     }
     let path_end = after.find(['?', '#']).unwrap_or(after.len());
-    out.push_str(&after[..path_end]);
+    let path = after[..path_end]
+        .split('/')
+        .map(|segment| {
+            if engine::has_common_secret_prefix(segment) {
+                SECRET_MASK
+            } else {
+                segment
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    out.push_str(&path);
     if path_end < after.len() {
         out.push('?');
         out.push_str(SECRET_MASK);
@@ -1267,7 +1300,8 @@ pub(crate) fn masked_url(url: &str) -> String {
     out
 }
 
-/// Whether a URL carries an account part, a query or a fragment.
+/// Whether a URL carries an account part, a query, a fragment or a
+/// key-like path segment.
 fn url_has_secret(url: &str) -> bool {
     masked_url(url) != url
 }
@@ -1469,7 +1503,17 @@ fn wrap_command(
         && engine::is_wrap_family(command)
         && !absolute_exe
     {
-        let mut wrapped = vec!["/c".to_string(), command.to_string()];
+        // The client quotes every argument with a space (or an empty one).
+        // With more than two quote characters after `/c`, cmd strips the first
+        // and the last one, so `"C:\Program Files\nodejs\npx.cmd" … "D:\My
+        // Files\x"` breaks at the first space. `call` keeps the line from
+        // starting with a quote, so cmd strips nothing.
+        let quoted = |value: &str| value.is_empty() || value.contains([' ', '\t']);
+        let mut wrapped = vec!["/c".to_string()];
+        if quoted(command) && args.iter().any(|arg| quoted(arg)) {
+            wrapped.push("call".to_string());
+        }
+        wrapped.push(command.to_string());
         wrapped.extend(args.iter().cloned());
         // `cmd` interprets & | < > ^ % " ( ) !: such arguments stay unwrapped
         // rather than being handed to the shell (§2.5).
@@ -1557,15 +1601,27 @@ fn project(
             let mut literal_env: Vec<(String, String)> = Vec::new();
             let mut referenced: Vec<String> = Vec::new();
             for item in &spec.env {
-                if !item.secret || item.storage == SecretStorage::Literal {
+                let by_reference = matches!(
+                    item.storage,
+                    SecretStorage::UserEnv | SecretStorage::External
+                );
+                // The storage decides, not the secret flag: a variable taken
+                // from the environment (a Codex `env_vars` pass-through such as
+                // CODEX_WINDOWS_REGISTERED_CORE or HTTPS_PROXY) has no value
+                // and must never become an empty literal.
+                if !by_reference && (!item.secret || item.storage == SecretStorage::Literal) {
                     literal_env.push((item.name.clone(), item.value.clone().unwrap_or_default()));
                     continue;
                 }
-                let reference_ok = matches!(
-                    item.storage,
-                    SecretStorage::UserEnv | SecretStorage::External
-                ) && client.supports_references()
+                let reference_ok = by_reference
+                    && client.supports_references()
                     && (client != ClientId::Codex || item.variable() == item.name);
+                if !reference_ok && !item.secret {
+                    // A non-secret pass-through on a client without references
+                    // (Claude Desktop): leave it out so the server inherits the
+                    // variable. It is not a key, so it never asks for consent.
+                    continue;
+                }
                 if reference_ok {
                     if client == ClientId::Codex {
                         referenced.push(item.name.clone());
@@ -2756,7 +2812,7 @@ fn client_detected(
     let home = ctx.home();
     match client {
         ClientId::Codex => {
-            is_directory(&home.join(".codex")) || adapter_detected(connection, "codex")
+            is_directory(&ctx.mutation.codex_dir()) || adapter_detected(connection, "codex")
         }
         ClientId::ClaudeCode => {
             let (path, _) = ctx.mutation.claude_user_config();
@@ -2775,7 +2831,7 @@ fn client_detected(
 
 fn default_path_display(ctx: &McpLibraryContext, client: ClientId) -> String {
     match client {
-        ClientId::Codex => "~/.codex/config.toml".to_string(),
+        ClientId::Codex => ctx.mutation.codex_user_config().1,
         ClientId::ClaudeCode => ctx.mutation.claude_user_config().1,
         ClientId::ClaudeDesktop => engine::redact_home_path(
             &ctx.mutation
@@ -4656,11 +4712,19 @@ fn execute_plan(
             delete_row(connection, key)?;
         }
         if let Some(restore) = &plan.undo_restore {
+            // Removals first: a record the undo brings back may reuse the
+            // unique name of one it removes.
             for (id, before) in &restore.servers_before {
-                match before {
-                    Some(server) => save_server(connection, server)?,
-                    None => delete_server_hard(connection, id)?,
+                if before.is_none() {
+                    delete_server_hard(connection, id)?;
                 }
+            }
+            for server in restore
+                .servers_before
+                .iter()
+                .filter_map(|(_, before)| before.as_ref())
+            {
+                save_server(connection, server)?;
             }
         }
         for target in &plan.targets {
@@ -4712,6 +4776,19 @@ fn execute_plan(
         Ok(()) => connection.execute_batch("COMMIT").map_err(db_error)?,
         Err(error) => {
             let _ = connection.execute_batch("ROLLBACK");
+            // The variables written in step 4 go back too: a failed write
+            // never leaves HKCU changed without the matching library state.
+            if !blob.env_before.is_empty() {
+                for before in &blob.env_before {
+                    let _ = match &before.value {
+                        Some(value) => ctx.env.set(&before.name, value),
+                        None => ctx.env.delete(&before.name),
+                    };
+                    let _ =
+                        set_env_var_record(connection, &before.name, before.created_by_skillhub);
+                }
+                let _ = ctx.env.broadcast();
+            }
             update_operation(connection, &operation_id, "failed", &summary, &[], None)?;
             return Err(error);
         }
@@ -5594,7 +5671,7 @@ fn spec_from_input(
                 (None, Some(old)) => old
                     .env
                     .iter()
-                    .filter(|item| !item.secret)
+                    .filter(|item| !item.secret && !item.is_passthrough())
                     .map(|item| McpNameValueInput {
                         name: item.name.clone(),
                         value: item.value.clone().unwrap_or_default(),
@@ -5885,6 +5962,22 @@ fn spec_from_input(
                 inline_clients,
                 required,
             });
+        }
+    }
+    if spec.transport == Transport::Stdio {
+        // Pass-throughs are neither literal rows nor secrets in the edit
+        // drawer: they stay as stored unless the edit now names the same
+        // variable explicitly (a literal row or a key).
+        if let Some(old) = old_stdio {
+            for item in old.env.iter().filter(|item| item.is_passthrough()) {
+                if !spec
+                    .env
+                    .iter()
+                    .any(|existing| existing.name.eq_ignore_ascii_case(&item.name))
+                {
+                    spec.env.push(item.clone());
+                }
+            }
         }
     }
     if input.secrets.is_none() {
@@ -6375,6 +6468,25 @@ fn reproject_cell(
     }
 }
 
+/// A team-shared `.mcp.json` is read-only in the drawer (§2.3), but an entry
+/// SkillHub itself wrote there (高级 in the add sheet) and nobody changed
+/// since is still SkillHub's to update and remove. Without this the entry
+/// would go stale on every edit and stay behind as an orphan on removal.
+fn written_by_skillhub(
+    key: &[u8; 32],
+    source: &ProjectSource,
+    name: &str,
+    row: Option<&ClientRow>,
+) -> bool {
+    source.readonly_reason == Some("team-shared-file")
+        && row.is_some_and(|row| {
+            !row.last_written_hash.is_empty()
+                && source.read.entry(name).is_some_and(|file| {
+                    entry_hash(key, source.client, file) == row.last_written_hash
+                })
+        })
+}
+
 /// Re-projects every enabled cell (user scope and registered workspaces).
 #[allow(clippy::too_many_arguments)]
 fn reproject_enabled(
@@ -6434,7 +6546,15 @@ fn reproject_enabled(
                 && source.scope == row.key.scope
                 && source.workspace_id.as_deref() == Some(row.key.workspace_id.as_str())
         }) {
-            if !source.writable {
+            if !source.writable && !written_by_skillhub(key, source, &new.name, Some(row)) {
+                // Never a silent `continue`: the result says the file kept
+                // the old entry.
+                plan.skip(
+                    source.client,
+                    source.scope,
+                    &new.id,
+                    source.readonly_reason.unwrap_or("config-unreadable"),
+                );
                 continue;
             }
             reproject_cell(
@@ -6578,7 +6698,7 @@ pub(crate) fn remove_server(
     ctx: &McpLibraryContext,
     request: McpRemoveRequest,
 ) -> Result<McpWriteOutcome, McpError> {
-    let (connection, _key, servers, rows) = load_state(ctx)?;
+    let (connection, key, servers, rows) = load_state(ctx)?;
     let server = find_server(&servers, &request.server_id)?;
     let mut plan = WritePlan::new("remove");
     plan.note_server(&server.name);
@@ -6607,14 +6727,28 @@ pub(crate) fn remove_server(
                         row_override: None,
                     });
             }
-            for source in project_sources(ctx)
-                .into_iter()
-                .filter(|source| source.writable)
-            {
+            for source in project_sources(ctx) {
                 if source.read.entry(&server.name).is_none() {
                     continue;
                 }
                 let workspace_id = source.workspace_id.clone().unwrap_or_default();
+                let row = rows.iter().find(|row| {
+                    row.key.server_id == server.id
+                        && row.key.client == source.client
+                        && row.key.scope == source.scope
+                        && row.key.workspace_id == workspace_id
+                });
+                if !source.writable && !written_by_skillhub(&key, &source, &server.name, row) {
+                    // The entry stays in that file: say so instead of
+                    // reporting a clean removal.
+                    plan.skip(
+                        source.client,
+                        source.scope,
+                        &server.id,
+                        source.readonly_reason.unwrap_or("config-unreadable"),
+                    );
+                    continue;
+                }
                 plan.target_mut(
                     source.client,
                     source.scope,
@@ -7218,6 +7352,58 @@ fn resolve_read(
     Some(engine::read_target_entries(&target))
 }
 
+/// The name of a server an undo would bring back while another record holds
+/// that name now: a removal soft-deletes, and a later import of the same name
+/// hard-deletes that row and saves a new one. Records the undo itself
+/// removes (its `(id, None)` entries) do not count. Names are unique.
+fn undo_name_reused(servers: &[ServerRecord], blob: &UndoBlob) -> Option<String> {
+    let dropped = blob
+        .servers_before
+        .iter()
+        .filter(|(_, before)| before.is_none())
+        .map(|(id, _)| id.as_str())
+        .collect::<HashSet<_>>();
+    blob.servers_before.iter().find_map(|(id, before)| {
+        let before = before.as_ref()?;
+        let exists = servers.iter().any(|server| &server.id == id);
+        let taken = servers.iter().any(|server| {
+            &server.id != id
+                && !dropped.contains(server.id.as_str())
+                && server.name.eq_ignore_ascii_case(&before.name)
+        });
+        (!exists && taken).then(|| before.name.clone())
+    })
+}
+
+/// Whether a chain of undos (newest first, as "回到这一步之前" runs them)
+/// would hit [`undo_name_reused`] at some step, given what the earlier steps
+/// restore. Reads only.
+fn chain_name_reused(
+    connection: &Connection,
+    servers: &[ServerRecord],
+    chain: &[String],
+    blobs: &mut HashMap<String, Option<UndoBlob>>,
+) -> Result<Option<String>, McpError> {
+    let mut library = servers.to_vec();
+    for id in chain {
+        if !blobs.contains_key(id) {
+            let blob = load_undo_blob(connection, id)?;
+            blobs.insert(id.clone(), blob);
+        }
+        let Some(blob) = blobs.get(id).and_then(Option::as_ref) else {
+            return Ok(None);
+        };
+        if let Some(name) = undo_name_reused(&library, blob) {
+            return Ok(Some(name));
+        }
+        for (id, before) in &blob.servers_before {
+            library.retain(|server| &server.id != id);
+            library.extend(before.clone());
+        }
+    }
+    Ok(None)
+}
+
 /// Builds the plan that undoes one operation: byte restore when the file is
 /// untouched since, otherwise entry-level restore of exactly the touched
 /// entries; anything changed after the operation is a per-client conflict.
@@ -7248,6 +7434,17 @@ fn build_undo_plan(
         !before.after_recorded || ctx.env.get(&before.name).ok().flatten() == before.after
     });
     let servers = load_servers(connection, true)?;
+    // Checked before any write: restoring a record whose name another record
+    // holds now would fail on the unique name with a generic database error,
+    // every time the (still offered) undo is retried.
+    if let Some(name) = undo_name_reused(&servers, &blob) {
+        return Err(McpError::new(
+            "undo-unavailable",
+            format!("{name} 之后又被导入或新建，这条记录不能再撤销。"),
+        )
+        .param("reason", "name-reused")
+        .param("server", name));
+    }
     let server_id_for = |name: &str| -> String {
         blob.servers_before
             .iter()
@@ -7549,6 +7746,17 @@ pub(crate) fn rollback(
         .map(|later| later.id.clone())
         .collect::<Vec<_>>();
     chain.push(operation_id.clone());
+    // Before the confirmation and any write: a step that would restore a
+    // name another record holds now would stop the chain halfway.
+    let servers = load_servers(&connection, true)?;
+    if let Some(name) = chain_name_reused(&connection, &servers, &chain, &mut HashMap::new())? {
+        return Err(McpError::new(
+            "undo-unavailable",
+            format!("{name} 之后又被导入或新建，这条记录不能再撤销。"),
+        )
+        .param("reason", "name-reused")
+        .param("server", name));
+    }
     let mut descriptor_items = Vec::new();
     let mut shas = Vec::new();
     for id in &chain {
@@ -7646,12 +7854,26 @@ pub(crate) fn history(
     let limit = request.limit.unwrap_or(50).clamp(1, MAX_HISTORY_ROWS);
     let connection = open_db(ctx)?;
     let operations = load_operations(&connection)?;
+    let servers = load_servers(&connection, true)?;
+    let mut blobs = HashMap::new();
     let now = now_ns();
     let mut entries = operations
         .iter()
         .filter(|operation| operation.state != "applying")
         .map(|operation| {
-            let reason = undo_unavailable_reason(&operations, operation, now);
+            let mut reason = undo_unavailable_reason(&operations, operation, now);
+            if matches!(reason, None | Some("superseded")) {
+                // Neither "undo" nor "回到这一步之前" is offered when it
+                // could only fail on a name a later import took over.
+                let mut chain = later_overlapping(&operations, operation)
+                    .into_iter()
+                    .map(|later| later.id.clone())
+                    .collect::<Vec<_>>();
+                chain.push(operation.id.clone());
+                if let Ok(Some(_)) = chain_name_reused(&connection, &servers, &chain, &mut blobs) {
+                    reason = Some("name-reused");
+                }
+            }
             (
                 operation.created_at,
                 McpHistoryEntry {
@@ -7751,13 +7973,15 @@ pub(crate) fn get_server(
         command: server.spec.command.clone(),
         args,
         cwd: server.spec.cwd.clone(),
-        // A key in an imported URL's query or account part stays hidden.
+        // A key in an imported URL's query, account part or path stays hidden.
         url: server.spec.url.as_deref().map(masked_url),
+        // Pass-throughs are not literal rows: shown as `""` they would be
+        // saved back as an empty value (spec_from_input keeps them as is).
         env: server
             .spec
             .env
             .iter()
-            .filter(|item| !item.secret)
+            .filter(|item| !item.secret && !item.is_passthrough())
             .map(|item| McpNameValue {
                 name: item.name.clone(),
                 value: item.value.clone().unwrap_or_default(),
@@ -7839,9 +8063,9 @@ pub(crate) fn export_json(
                 let mut env = ObjectMap::new();
                 let mut env_vars = Vec::new();
                 for item in &spec.env {
-                    let value = if !item.secret {
-                        item.value.clone().unwrap_or_default()
-                    } else if matches!(
+                    // Storage first: a pass-through (secret or not) is a
+                    // reference, never an empty value.
+                    let value = if matches!(
                         item.storage,
                         SecretStorage::UserEnv | SecretStorage::External
                     ) {
@@ -7850,6 +8074,8 @@ pub(crate) fn export_json(
                             continue;
                         }
                         format!("${{{}}}", item.variable())
+                    } else if !item.secret {
+                        item.value.clone().unwrap_or_default()
                     } else {
                         mask(&mut masked)
                     };

@@ -32,6 +32,10 @@ pub struct McpScanRequest {
     /// The Claude Desktop config directory resolved by the caller.
     #[serde(default)]
     pub claude_desktop_dir: Option<PathBuf>,
+    /// `CODEX_HOME` when set (Codex keeps `config.toml` there); `None` means
+    /// `~/.codex`.
+    #[serde(default)]
+    pub codex_home: Option<PathBuf>,
 }
 
 impl McpScanRequest {
@@ -45,6 +49,7 @@ impl McpScanRequest {
             platform: None,
             claude_config_dir: None,
             claude_desktop_dir: None,
+            codex_home: None,
         }
     }
 }
@@ -345,7 +350,11 @@ pub fn scan_read_only(request: &McpScanRequest) -> McpReadOnlySnapshot {
 }
 
 fn scan_codex(accumulator: &mut ScanAccumulator<'_>) {
-    let codex_home = accumulator.request.home_dir.join(".codex");
+    let codex_home = accumulator
+        .request
+        .codex_home
+        .clone()
+        .unwrap_or_else(|| accumulator.request.home_dir.join(".codex"));
     scan_codex_config(
         accumulator,
         &codex_home.join("config.toml"),

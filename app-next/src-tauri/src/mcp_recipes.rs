@@ -46,6 +46,10 @@ pub(crate) struct RecipeContext {
     pub home_dir: PathBuf,
     pub local_app_data: PathBuf,
     pub app_version: String,
+    /// The client config locations the MCP library writes (honours
+    /// `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and the Claude Desktop folder), so the
+    /// recipe checks the same files the "connect" step wrote.
+    pub mcp: crate::mcp_mutation::McpMutationContext,
 }
 
 impl RecipeContext {
@@ -427,81 +431,59 @@ fn binding_matches(command: Option<&str>, args: &[String], runtime: &Path) -> bo
         && args.iter().map(String::as_str).collect::<Vec<_>>() == ["-m", "origin_mcp"]
 }
 
-/// Reads only the `origin` entry of the user-level client configs to compare
-/// it with the runtime; no other server and no secret value is returned.
-pub(crate) fn client_bindings(home: &Path, runtime: &Path) -> Vec<ClientBinding> {
-    let mut bindings = Vec::new();
-    let codex = fs::read_to_string(home.join(".codex").join("config.toml"))
-        .ok()
-        .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok());
-    let codex_entry = codex.as_ref().and_then(|document| {
-        document
-            .get("mcp_servers")?
-            .as_table_like()?
-            .get(ORIGIN_SERVER_NAME)?
-            .as_table_like()
-            .map(|table| {
-                let command = table
-                    .get("command")
-                    .and_then(|item| item.as_str())
-                    .map(str::to_string);
-                let args = table
-                    .get("args")
-                    .and_then(|item| item.as_array())
-                    .map(|array| {
-                        array
-                            .iter()
-                            .filter_map(|value| value.as_str())
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                (command, args)
-            })
-    });
-    bindings.push(ClientBinding {
-        host_id: crate::mcp_mutation::HOST_CODEX.to_string(),
-        configured: codex_entry.is_some(),
-        matches_runtime: codex_entry.as_ref().is_some_and(
-            |(command, args): &(Option<String>, Vec<String>)| {
-                binding_matches(command.as_deref(), args, runtime)
-            },
-        ),
-    });
-    let claude = fs::read_to_string(home.join(".claude.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok());
-    let claude_entry = claude
-        .as_ref()
-        .and_then(|config| config.get("mcpServers")?.get(ORIGIN_SERVER_NAME))
-        .map(|entry| {
+/// Reads only the `origin` entry of every client's user config to compare it
+/// with the runtime; no other server and no secret value is returned. The
+/// files are the ones the MCP library writes (any client the recipe card can
+/// connect: Codex, Claude Code, Claude Desktop and Cursor).
+pub(crate) fn client_bindings(
+    mcp: &crate::mcp_mutation::McpMutationContext,
+    runtime: &Path,
+) -> Vec<ClientBinding> {
+    use crate::mcp_json_doc::Node;
+    use crate::mcp_mutation as engine;
+    [
+        engine::HOST_CODEX,
+        engine::HOST_CLAUDE_CODE,
+        engine::HOST_CLAUDE_DESKTOP,
+        engine::HOST_CURSOR,
+    ]
+    .into_iter()
+    .map(|host| {
+        // A client whose config folder does not exist has no entry.
+        let entry = engine::resolve_target(mcp, host, "user", None)
+            .ok()
+            .and_then(|target| {
+                engine::read_target_entries(&target)
+                    .entry(ORIGIN_SERVER_NAME)
+                    .cloned()
+            });
+        let binding = entry.map(|entry| {
             let command = entry
                 .get("command")
-                .and_then(Value::as_str)
+                .and_then(Node::as_str)
                 .map(str::to_string);
             let args = entry
                 .get("args")
-                .and_then(Value::as_array)
-                .map(|array| {
-                    array
+                .and_then(Node::as_array)
+                .map(|items| {
+                    items
                         .iter()
-                        .filter_map(Value::as_str)
+                        .filter_map(Node::as_str)
                         .map(str::to_string)
-                        .collect()
+                        .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
             (command, args)
         });
-    bindings.push(ClientBinding {
-        host_id: crate::mcp_mutation::HOST_CLAUDE_CODE.to_string(),
-        configured: claude_entry.is_some(),
-        matches_runtime: claude_entry.as_ref().is_some_and(
-            |(command, args): &(Option<String>, Vec<String>)| {
-                binding_matches(command.as_deref(), args, runtime)
-            },
-        ),
-    });
-    bindings
+        ClientBinding {
+            host_id: host.to_string(),
+            configured: binding.is_some(),
+            matches_runtime: binding
+                .as_ref()
+                .is_some_and(|(command, args)| binding_matches(command.as_deref(), args, runtime)),
+        }
+    })
+    .collect()
 }
 
 pub(crate) fn mkopx_commands(apps_dir: &Path) -> Vec<String> {
@@ -804,7 +786,7 @@ pub(crate) fn detect(context: &RecipeContext) -> RecipeStatus {
         )
     });
 
-    status.clients = client_bindings(&context.home_dir, &runtime);
+    status.clients = client_bindings(&context.mcp, &runtime);
     let connected = status
         .clients
         .iter()
@@ -1258,6 +1240,11 @@ mod tests {
             home_dir: PathBuf::from("home"),
             local_app_data: PathBuf::from("safe"),
             app_version: "test".to_string(),
+            mcp: crate::mcp_mutation::McpMutationContext::basic(
+                PathBuf::from("home"),
+                Vec::new(),
+                PathBuf::from("private"),
+            ),
         };
         assert!(origin_helper_command(&context, "run arbitrary script").is_err());
         for path in ["A\";exit", "A%", "A;exit", "A\nexit"] {
@@ -1330,7 +1317,12 @@ mod tests {
             r#"{"mcpServers":{"origin":{"command":"python","args":["-m","origin_mcp"]},"keep":{"command":"x"}}}"#,
         )
         .unwrap();
-        let bindings = client_bindings(&home, &runtime);
+        let context = crate::mcp_mutation::McpMutationContext::basic(
+            home.clone(),
+            Vec::new(),
+            home.join("p"),
+        );
+        let bindings = client_bindings(&context, &runtime);
         let codex = bindings
             .iter()
             .find(|binding| binding.host_id == crate::mcp_mutation::HOST_CODEX)
@@ -1347,6 +1339,88 @@ mod tests {
         let _ = fs::remove_dir_all(home);
     }
 
+    /// The recipe card can connect any detected stdio client. Its status must
+    /// read the files the MCP library wrote: Cursor and Claude Desktop, and
+    /// Claude Code / Codex under CLAUDE_CONFIG_DIR / CODEX_HOME. Otherwise
+    /// `connected` stays 0 and the card never leaves "connect".
+    #[test]
+    fn client_bindings_read_every_client_the_library_writes() {
+        let root = std::env::temp_dir().join(format!(
+            "skillhub-origin-clients-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let home = root.join("home");
+        let runtime = root.join("runtime").join("python.exe");
+        let entry = serde_json::json!({
+            "mcpServers": {
+                "origin": {"command": runtime.display().to_string(), "args": ["-m", "origin_mcp"]},
+                "keep": {"command": "x"}
+            }
+        })
+        .to_string();
+        let cursor_only = crate::mcp_mutation::McpMutationContext::basic(
+            home.clone(),
+            Vec::new(),
+            root.join("p"),
+        );
+        fs::create_dir_all(home.join(".cursor")).unwrap();
+        fs::write(home.join(".cursor").join("mcp.json"), &entry).unwrap();
+        let connected = |context: &crate::mcp_mutation::McpMutationContext| {
+            client_bindings(context, &runtime)
+                .into_iter()
+                .filter(|binding| binding.matches_runtime)
+                .map(|binding| binding.host_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            connected(&cursor_only),
+            [crate::mcp_mutation::HOST_CURSOR.to_string()]
+        );
+        // Claude Desktop, Claude Code under CLAUDE_CONFIG_DIR and Codex under
+        // CODEX_HOME; the stale ~/.codex and ~/.claude.json files are ignored.
+        fs::remove_file(home.join(".cursor").join("mcp.json")).unwrap();
+        let desktop = home.join("AppData").join("Roaming").join("Claude");
+        fs::create_dir_all(&desktop).unwrap();
+        fs::write(desktop.join("claude_desktop_config.json"), &entry).unwrap();
+        let claude_dir = root.join("claude-config");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(claude_dir.join(".claude.json"), &entry).unwrap();
+        fs::write(home.join(".claude.json"), r#"{"mcpServers":{}}"#).unwrap();
+        let codex_home = root.join("codex-home");
+        fs::create_dir_all(&codex_home).unwrap();
+        fs::write(
+            codex_home.join("config.toml"),
+            format!(
+                "[mcp_servers]\norigin = {{ command = '{}', args = [\"-m\", \"origin_mcp\"] }}\n",
+                runtime.display()
+            ),
+        )
+        .unwrap();
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::write(home.join(".codex").join("config.toml"), "").unwrap();
+        let configured = crate::mcp_mutation::McpMutationContext {
+            claude_config_dir: Some(claude_dir),
+            codex_home: Some(codex_home),
+            ..cursor_only.clone()
+        };
+        let mut hosts = connected(&configured);
+        hosts.sort();
+        let mut expected = vec![
+            crate::mcp_mutation::HOST_CODEX.to_string(),
+            crate::mcp_mutation::HOST_CLAUDE_CODE.to_string(),
+            crate::mcp_mutation::HOST_CLAUDE_DESKTOP.to_string(),
+        ];
+        expected.sort();
+        assert_eq!(hosts, expected);
+        // Without the overrides only Claude Desktop matches: the stale
+        // ~/.codex and ~/.claude.json files have no origin entry.
+        assert_eq!(
+            connected(&cursor_only),
+            [crate::mcp_mutation::HOST_CLAUDE_DESKTOP.to_string()]
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn stale_verification_never_reports_ready() {
         let root = std::env::temp_dir().join(format!(
@@ -1358,6 +1432,11 @@ mod tests {
             home_dir: root.join("home"),
             local_app_data: root.join("local"),
             app_version: "3.2.8".to_string(),
+            mcp: crate::mcp_mutation::McpMutationContext::basic(
+                root.join("home"),
+                Vec::new(),
+                root.join("private"),
+            ),
         };
         write_verification(
             &context,
