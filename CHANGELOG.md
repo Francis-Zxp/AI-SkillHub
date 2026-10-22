@@ -9,7 +9,9 @@ All notable changes to AI SkillHub are documented here.
 - Re-adding a pack never replaces its security record or skips 待确认安全; source updates are re-scanned and held for review when needed; version rollback keeps the real remote and branch (broken ones are repaired); same-name local imports, deletes and failed copies no longer damage other packs.
 - MCP: retry keeps the intended state, missing-key cells open the key editor, Codex env_vars and CODEX_HOME are honoured, inline Codex tables are editable, keys in URLs are masked, and failure reasons follow the UI language.
 - Toasts show above drawers and dialogs with distinct tones; 归纳 home and full screen behave; 发现 asks before taking over a tool.
-- 51 findings from a multi-agent sweep with 3-way verification; see docs/reviews/v3.3.1-fixes.md.
+- Second round (10-23): source updates are fetched, scanned and only then fast-forwarded to exactly the scanned revision (a flagged pack is withdrawn from every tool first; a check that cannot run holds the update; ignored local files are never overwritten); ZIP snapshot refreshes follow the same order; config clones are scanned before first delivery; held updates say why.
+- Codex's bundled MCP servers (node_repl) are read-only "Built-in" cells and never ask for keys; Claude Code's project `.mcp.json` is written without the `cmd /c` wrapper; key-like URL path segments count as inline secrets; the shared Codex/Coze folder is cleaned when both tools are uninstalled; the add sheet explains duplicate/too-long errors and counts only tools that change.
+- 51 findings from a multi-agent sweep with 3-way verification, then a review round with Codex; see docs/reviews/v3.3.1-fixes.md.
 
 ## 3.3.0 — Per-tool sync, MCP matrix, island climates, lower memory (2026-10-15)
 
