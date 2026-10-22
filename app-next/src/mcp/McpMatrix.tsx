@@ -93,7 +93,7 @@ function cellWord(cell: McpCell): string {
     case "unsupported":
       return t("mcp.cell.unsupportedShort");
     case "readonly":
-      return t("mcp.cell.readonlyShort");
+      return t(cell.reason === "codex-managed" ? "mcp.cell.codexManagedShort" : "mcp.cell.readonlyShort");
     case "blocked":
       return t(cell.reason === "missing-secret" ? "mcp.cell.needsKeyShort" : "mcp.cell.blockedShort");
     case "changed-outside":

@@ -2808,19 +2808,25 @@ fn codex_builtin_servers_stay_in_codex_and_passthrough_vars_are_not_keys() {
     assert!(!is_codex_builtin(
         &spec_from_entry(ClientId::Codex, &ordinary).unwrap()
     ));
-    // Projected back into Codex it is still a pass-through, never `env = {…""}`.
+    // Codex rewrites its own components (new runtime path on every update), so
+    // SkillHub never writes them: not into Codex, and not into any other tool.
     let ctx = Fixture::new("builtin-projection");
-    let codex = projected_node(
-        ClientId::Codex,
-        &project(&ctx.ctx, "node_repl", &spec, ClientId::Codex).unwrap(),
-        None,
-    )
-    .to_value();
-    assert_eq!(
-        codex["env_vars"],
-        json!(["CODEX_WINDOWS_REGISTERED_CORE", "DOCS_TOKEN"])
-    );
-    assert!(codex.get("env").is_none(), "{codex}");
+    assert!(matches!(
+        project(&ctx.ctx, "node_repl", &spec, ClientId::Codex),
+        Err(ProjectError::Unsupported("codex-managed"))
+    ));
+    assert!(matches!(
+        project(&ctx.ctx, "node_repl", &spec, ClientId::ClaudeCode),
+        Err(ProjectError::Unsupported("codex-builtin"))
+    ));
+    // An older import stored CODEX_WINDOWS_REGISTERED_CORE as a required key; a
+    // Codex component still never asks the user for one.
+    let mut legacy = spec.clone();
+    for item in legacy.env.iter_mut() {
+        item.secret = true;
+        item.required = true;
+    }
+    assert!(secret_statuses(&ctx.ctx, None, &legacy).is_empty());
 }
 
 fn library_server(fixture: &Fixture, name: &str) -> ServerRecord {
@@ -2848,7 +2854,11 @@ fn codex_passthrough_vars_are_projected_as_references_not_empty_values() {
     fs::write(fixture.codex(), codex_text).unwrap();
     let report = fixture.import();
     assert!(report.differing.is_empty(), "{:?}", report.differing.len());
-    assert_eq!(fixture.cell("node_repl", ClientId::Codex).state, "on");
+    let node_repl = fixture.cell("node_repl", ClientId::Codex);
+    assert_eq!(
+        (node_repl.state.as_str(), node_repl.reason.as_deref()),
+        ("readonly", Some("codex-managed"))
+    );
     assert_eq!(fixture.cell("proxied", ClientId::Codex).state, "on");
 
     let proxied = library_server(&fixture, "proxied");

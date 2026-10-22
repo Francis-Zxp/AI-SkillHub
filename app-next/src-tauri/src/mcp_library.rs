@@ -1564,8 +1564,14 @@ fn project(
     if !client.transports().contains(&spec.transport) {
         return Err(ProjectError::Unsupported("transport-unsupported"));
     }
-    if client != ClientId::Codex && is_codex_builtin(spec) {
-        return Err(ProjectError::Unsupported("codex-builtin"));
+    // Codex's own components (node_repl …) are rewritten by Codex on every update, with
+    // a new runtime path each time: SkillHub never writes them anywhere, Codex included.
+    if is_codex_builtin(spec) {
+        return Err(ProjectError::Unsupported(if client == ClientId::Codex {
+            "codex-managed"
+        } else {
+            "codex-builtin"
+        }));
     }
     let env_store = &*ctx.env;
     let literal_secret = |storage: SecretStorage,
@@ -3041,6 +3047,10 @@ fn compute_cell(ctx: &McpLibraryContext, key: &[u8; 32], input: CellInput<'_>) -
         );
         return cell;
     }
+    if client == ClientId::Codex && is_codex_builtin(&input.server.spec) {
+        set(&mut cell, "readonly", Some("codex-managed"));
+        return cell;
+    }
     if client == ClientId::Codex
         && input
             .state
@@ -3123,6 +3133,11 @@ fn secret_statuses(
         }
     };
     let mut statuses = Vec::new();
+    // Codex's own components take their variables from Codex itself; nothing for the
+    // user to fill in (an older import marked one of them as a required key).
+    if is_codex_builtin(spec) {
+        return statuses;
+    }
     for item in spec.env.iter().filter(|item| item.secret) {
         let variable = item.variable().to_string();
         let by_variable = matches!(
@@ -3689,6 +3704,28 @@ pub(crate) fn import_from_clients(
                 }
             };
             touched_names.insert(servers[server_index].name.clone());
+            // Codex's own components: the library mirrors what Codex has now (Codex
+            // rewrites the runtime path on every update). Nothing to compare, merge
+            // or write back, so no binding row either.
+            if source.client == ClientId::Codex {
+                if let Ok(current) = spec_from_entry(source.client, &source.entry) {
+                    if is_codex_builtin(&current) {
+                        if servers[server_index].spec != current {
+                            servers[server_index].spec = current;
+                            servers[server_index].spec_revision += 1;
+                            servers[server_index].updated_at = now.clone();
+                            save_server(&connection, &servers[server_index])?;
+                        }
+                        if existing_index.is_some() {
+                            merged
+                                .entry(servers[server_index].name.clone())
+                                .or_default()
+                                .insert(source.client);
+                        }
+                        continue;
+                    }
+                }
+            }
             let matches_file = |spec: &McpServerSpec| {
                 project(ctx, &servers[server_index].name, spec, source.client).map(|projected| {
                     let wanted = projected_node(source.client, &projected, Some(&source.entry));

@@ -506,6 +506,7 @@ export type McpCellState =
 export type McpCellReason =
   | McpReadonlyReason
   | "transport-unsupported" | "name-incompatible"
+  | "codex-builtin" | "codex-managed"                 // Codex's own components: elsewhere / in Codex
   | "needs-inline-consent" | "missing-secret"          // blocked
   | "write-failed" | "stuck-transaction"               // error
   | "entry-removed-outside" | "entry-edited-outside" | "entry-added-outside"; // changed-outside
