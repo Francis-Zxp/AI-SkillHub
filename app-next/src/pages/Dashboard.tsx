@@ -41,17 +41,6 @@ const SkillUniverse = lazy(() => import("../SkillUniverse").then(module => ({ de
 type HomeVisual = "islands" | "universe" | "summary";
 
 const ATLAS_INTRO_VISIBILITY_KEY = "ai-skillhub-atlas-intro-visible";
-const DISMISSED_AGENT_CARDS_KEY = "ai-skillhub-dismissed-agent-cards";
-
-function readDismissedAgents(): string[] {
-  try {
-    const raw = window.localStorage.getItem(DISMISSED_AGENT_CARDS_KEY);
-    const value = raw ? (JSON.parse(raw) as unknown) : [];
-    return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string").slice(0, 40) : [];
-  } catch {
-    return [];
-  }
-}
 
 /* =============================================================
    Home
@@ -60,6 +49,7 @@ function readDismissedAgents(): string[] {
 export function Dashboard({
   counts,
   delivery,
+  dismissedAgentIds,
   homeVisual,
   immersive,
   loading,
@@ -86,6 +76,8 @@ export function Dashboard({
 }: {
   counts: SkillCounts;
   delivery: SkillDeliveryState | null;
+  /** Tools the "发现 {tool}" tile no longer offers (不再提示, or takeover turned off on purpose). */
+  dismissedAgentIds: readonly string[];
   homeVisual: HomeVisual;
   immersive: boolean;
   loading: boolean;
@@ -103,6 +95,7 @@ export function Dashboard({
   onOpenSkill: (skill: SkillCard) => void;
   onOpenSource: (source: SourceCard) => void;
   onRefreshPopularity: () => void;
+  /** The "发现 {tool}" tile: App asks first (folder, experimental warning, 不再提示). */
   onTakeover: (agent: SkillAgent) => void;
   onToggleImmersive: () => void;
   popularityRefreshing: boolean;
@@ -119,8 +112,6 @@ export function Dashboard({
       return true;
     }
   });
-  // Tools dismissed from the old home card stay quiet here too.
-  const [dismissedAgents] = useState<string[]>(() => readDismissedAgents());
   const viewRef = useRef<HTMLDivElement | null>(null);
   const touchbarRef = useRef<HTMLElement | null>(null);
   useTouchbarReserve(viewRef, touchbarRef);
@@ -128,7 +119,7 @@ export function Dashboard({
   const installedDeliverable = agents.filter(agent => agent.installed && agent.canDeliver);
   const taken = installedDeliverable.filter(agent => agent.takeover).length;
   const problems = delivery?.problems.length ?? 0;
-  const discovered = agents.filter(agent => agent.statusWord === "available" && !dismissedAgents.includes(agent.id));
+  const discovered = agents.filter(agent => agent.statusWord === "available" && !dismissedAgentIds.includes(agent.id));
   const onboardingPending = delivery?.onboarding === "pending";
   const atlasMode = isAtlasTheme(theme);
   const atlasVisual = atlasThemeVisual(theme);

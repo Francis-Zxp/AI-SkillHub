@@ -5,6 +5,9 @@ import { Icon, type IconName } from "../icons";
 import { LANG_OPTIONS, type Lang, t } from "../i18n";
 import { THEME_OPTIONS, type ThemeName, themeLabel } from "../appShared";
 
+// The triggers let their click bubble: a click on the other picker's trigger is an outside click
+// for the open one, so the two menus are never open together. A click on a menu's own trigger
+// or list is ignored here (the trigger toggles it itself).
 function useOutsideClose(open: boolean, selector: string, close: () => void) {
   useEffect(() => {
     if (!open) return;
@@ -37,10 +40,7 @@ export function LanguageSwitcher({ current, onChange }: { current: Lang; onChang
         aria-label={currentOption.label}
         className="lang-trigger"
         data-testid="topbar-language"
-        onClick={event => {
-          event.stopPropagation();
-          setOpen(value => !value);
-        }}
+        onClick={() => setOpen(value => !value)}
         title={currentOption.label}
         type="button"
       >
@@ -88,10 +88,7 @@ export function ThemeSwitcher({ current, onChange }: { current: ThemeName; onCha
         aria-label={label}
         className="theme-trigger"
         data-testid="topbar-theme"
-        onClick={event => {
-          event.stopPropagation();
-          setOpen(value => !value);
-        }}
+        onClick={() => setOpen(value => !value)}
         title={label}
         type="button"
       >
