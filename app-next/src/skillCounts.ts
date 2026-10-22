@@ -310,3 +310,27 @@ export function countSkills(snapshot: SnapshotInput | null | undefined, scope: C
   }
   return counts;
 }
+
+/** The name an AI tool accepts for a skill: the backend's call name, else its folder. */
+function skillCallName(skill: SkillCard): string {
+  return skill.invocationName?.trim() || skill.folderName.trim() || skill.name.trim();
+}
+
+/**
+ * What "复制调用名" copies for a whole row, on the row and in the drawer alike: the entry the
+ * AI tools list. For a pack that is the delivered parent entry (`unit.entryName`, such as
+ * `cell-cns-figure-yrui-cmd-fcd6a858f2c9`), never the raw source folder or a child's name.
+ */
+export function rowCallName(row: Pick<LibraryRow, "skill" | "skills" | "ownedSkills" | "unit">): string {
+  if (row.skill) return skillCallName(row.skill);
+  const delivered = row.unit?.kind === "source" ? (row.unit.entryName ?? "").trim() : "";
+  if (delivered) return delivered;
+  const entry = row.ownedSkills.find(skill => isGeneratedRouterSkill(skill)) ?? row.skills[0];
+  return entry ? skillCallName(entry) : "";
+}
+
+/** The user's own note on a pack; "" when the note is only the automatic summary. */
+export function sourceManualNote(source: Pick<SourceCard, "note" | "manualNote" | "metadataOrigin">): string {
+  const manual = source.manualNote ?? (source.metadataOrigin ?? "").startsWith("manual");
+  return manual ? (source.note ?? "").trim() : "";
+}

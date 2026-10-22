@@ -2050,6 +2050,7 @@ mod tests {
             mode: "scan".to_string(),
             category_id: "general".to_string(),
             note: String::new(),
+            manual_note: false,
             local_path: String::new(),
             enabled: true,
             rating: 0,

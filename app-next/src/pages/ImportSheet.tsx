@@ -29,7 +29,7 @@ import type {
   SkillHubError,
   SkillSourceProbe
 } from "../types";
-import { CATEGORY_IDS, displayCategoryName, inferCategoryIds, parseTagInput } from "../appShared";
+import { CATEGORY_IDS, displayCategoryName, parseTagInput } from "../appShared";
 import { useFocusTrap } from "../components/ui";
 import { AgentGlyph } from "../components/shell";
 import { chipDisabledReason, invalidSkillReason } from "../agentText";
@@ -143,6 +143,8 @@ export function ImportSheet({
   const parseTimer = useRef<number | null>(null);
   const probeTimer = useRef<number | null>(null);
   const installedRef = useRef(false);
+  /** The address whose preview the 更多选项 fields belong to. */
+  const acceptedInputRef = useRef("");
 
   const managedAgents = agents.filter(agent => agent.takeover && agent.canDeliver);
 
@@ -246,7 +248,7 @@ export function ImportSheet({
       }
       operationRef.current = "";
       probeIdRef.current = result.probeId;
-      acceptProbe(result);
+      acceptProbe(result, value);
     } catch (error) {
       if (generation !== generationRef.current) return;
       operationRef.current = "";
@@ -257,13 +259,29 @@ export function ImportSheet({
     }
   }
 
-  function acceptProbe(result: SkillSourceProbe) {
+  /** 更多选项 describe one pack: name, folder, category, tags and note start empty for the next. */
+  function resetPackOptions() {
+    setName("");
+    setFolderId("");
+    setNewFolderName("");
+    // "" = 自动识别: only a category the user picks is sent, never a guess.
+    setCategory("");
+    setTags("");
+    setNote("");
+    setMoreOpen(false);
+  }
+
+  function acceptProbe(result: SkillSourceProbe, value: string) {
     const valid = result.skillGroups.flatMap(group => [...(group.parent ? [group.parent] : []), ...group.children]).filter(node => node.valid);
     setSelectedPaths(new Set(valid.map(node => node.path)));
     setChips(new Set(result.agentChips.filter(chip => chip.preselected && !chip.disabled).map(chip => chip.agentId)));
-    setName(result.displayName);
-    const descriptions = valid.slice(0, 12).map(node => `${node.name} ${node.description}`).join(" ");
-    setCategory(inferCategoryIds(`${result.displayName} ${descriptions}`)[0] ?? "general");
+    // A different address starts clean. Probing the same one again (an expired probe, 重试,
+    // Enter) keeps what the user already entered for it.
+    if (value.trim() !== acceptedInputRef.current) {
+      acceptedInputRef.current = value.trim();
+      resetPackOptions();
+      setName(result.displayName);
+    }
     setTab(result.skillCount > 0 ? "skills" : result.mcpConfigs.length > 0 ? "mcp" : "docs");
     setPhase({ kind: "preview", probe: result });
   }
@@ -283,6 +301,9 @@ export function ImportSheet({
     const review = probe.security.status === "review";
     const blocked = probe.security.status === "blocked" || !probe.security.canAddToLibrary;
     if (blocked) return;
+    // The click that got here already marked the sheet as touched; only what the user does
+    // from now on keeps it open after the install.
+    setTouched(false);
     setInstallStage("install");
     setPhase({ kind: "installing", probe });
     const operationId = probe.operationId || createOperationId("install");
@@ -491,6 +512,8 @@ export function ImportSheet({
               className="primary-action small"
               onClick={() => {
                 installedRef.current = false;
+                acceptedInputRef.current = "";
+                resetPackOptions();
                 setInput("");
                 setPhase({ kind: "idle" });
                 inputRef.current?.focus();
@@ -731,6 +754,7 @@ function ProbePreview({
           <label className="field">
             <span>{t("v33.fieldCategory")}</span>
             <select onChange={event => onCategory(event.target.value)} value={category}>
+              <option value="">{t("metadata.auto")}</option>
               {categories.map(id => <option key={id} value={id}>{displayCategoryName(id)}</option>)}
             </select>
           </label>

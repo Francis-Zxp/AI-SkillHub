@@ -213,17 +213,90 @@ fn parse_github_url(input: &str, rest: &str) -> ParsedSkillSource {
         Some("tree") if segments.len() >= 4 => {
             github_result(input, owner, repo, segments[3], &segments[4..].join("/"))
         }
-        Some("blob") if segments.len() >= 5 => {
-            let file = segments[segments.len() - 1];
-            let folder = if file.eq_ignore_ascii_case("SKILL.md") {
-                segments[4..segments.len() - 1].join("/")
-            } else {
-                segments[4..].join("/")
-            };
-            github_result(input, owner, repo, segments[3], &folder)
-        }
+        // A /blob/ link always names one file (GitHub sends folders to /tree/),
+        // so the import starts at the file's folder; the probe then widens it to
+        // the skill that contains the file (`skill_folder_for_file`).
+        Some("blob") if segments.len() >= 5 => github_result(
+            input,
+            owner,
+            repo,
+            segments[3],
+            &segments[4..segments.len() - 1].join("/"),
+        ),
         _ => github_result(input, owner, repo, "", ""),
     }
+}
+
+/// The part of a GitHub address after the host (`github.com/`, `git@github.com:`).
+fn github_rest(text: &str) -> Option<&str> {
+    let lower = text.to_ascii_lowercase();
+    for prefix in [
+        "https://github.com/",
+        "http://github.com/",
+        "https://www.github.com/",
+        "http://www.github.com/",
+        "github.com/",
+        "www.github.com/",
+        "ssh://git@github.com/",
+        "git://github.com/",
+    ] {
+        if lower.starts_with(prefix) {
+            return Some(&text[prefix.len()..]);
+        }
+    }
+    text.strip_prefix("git@github.com:")
+}
+
+/// The input is a `/blob/<ref>/<path>` link to one file in a repository.
+pub(crate) fn github_input_names_file(input: &str) -> bool {
+    github_rest(strip_quotes(input))
+        .is_some_and(|rest| github_segments(rest).get(2) == Some(&"blob"))
+}
+
+/// For a link to one file, the folder the import covers: the file's folder when
+/// it holds skills, else the nearest folder above it with its own SKILL.md (a
+/// file such as `scripts/x.py` inside a skill), else the whole repository.
+pub(crate) fn skill_folder_for_file(staged: &Path, folder: &str) -> String {
+    let folder = folder.trim_matches('/');
+    let scoped = staged.join(folder);
+    if folder.is_empty()
+        || (scoped.is_dir()
+            && path_is_inside(&scoped, staged)
+            && !enumerate_skill_dirs(&scoped).is_empty())
+    {
+        return folder.to_string();
+    }
+    let mut candidate = folder;
+    while let Some((parent, _)) = candidate.rsplit_once('/') {
+        let dir = staged.join(parent);
+        if dir.join("SKILL.md").is_file() && path_is_inside(&dir, staged) {
+            return parent.to_string();
+        }
+        candidate = parent;
+    }
+    String::new()
+}
+
+/// Points a parsed GitHub source at another folder of the same repository.
+pub(crate) fn rescope_github(parsed: &mut ParsedSkillSource, subpath: &str) {
+    let Some(github) = parsed.github.as_mut() else {
+        return;
+    };
+    github.subpath = subpath.to_string();
+    github.web_url = format!("https://github.com/{}/{}", github.owner, github.repo);
+    if !github.git_ref.is_empty() {
+        github
+            .web_url
+            .push_str(&format!("/tree/{}", github.git_ref));
+        if !subpath.is_empty() {
+            github.web_url.push_str(&format!("/{subpath}"));
+        }
+    }
+    parsed.display = if subpath.is_empty() {
+        format!("{}/{}", github.owner, github.repo)
+    } else {
+        format!("{}/{} · {subpath}", github.owner, github.repo)
+    };
 }
 
 fn is_windows_absolute(value: &str) -> bool {
@@ -342,24 +415,10 @@ pub(crate) fn parse_skill_source_input(raw: &str) -> ParsedSkillSource {
             ),
         };
     }
-    let lower = text.to_ascii_lowercase();
-    for prefix in [
-        "https://github.com/",
-        "http://github.com/",
-        "https://www.github.com/",
-        "http://www.github.com/",
-        "github.com/",
-        "www.github.com/",
-        "ssh://git@github.com/",
-        "git://github.com/",
-    ] {
-        if lower.starts_with(prefix) {
-            return parse_github_url(&input, &text[prefix.len()..]);
-        }
-    }
-    if let Some(rest) = text.strip_prefix("git@github.com:") {
+    if let Some(rest) = github_rest(text) {
         return parse_github_url(&input, rest);
     }
+    let lower = text.to_ascii_lowercase();
     if lower.starts_with("http://")
         || lower.starts_with("https://")
         || lower.contains("gitlab")
@@ -1743,6 +1802,31 @@ mod tests {
         );
         let root_blob = github("https://github.com/o/r/blob/main/SKILL.md");
         assert_eq!(root_blob.subpath, "");
+        // Any other file starts at its own folder, never at the file itself.
+        for (input, folder) in [
+            (
+                "https://github.com/o/r/blob/main/skills/pdf/README.md",
+                "skills/pdf",
+            ),
+            (
+                "https://github.com/o/r/blob/main/skills/pdf/scripts/x.py",
+                "skills/pdf/scripts",
+            ),
+            ("https://github.com/o/r/blob/main/README.md", ""),
+            ("github.com/o/r/blob/v1.2/docs/guide.md?plain=1#L3", "docs"),
+        ] {
+            let parsed = github(input);
+            assert_eq!(parsed.subpath, folder, "{input}");
+            assert!(github_input_names_file(input), "{input}");
+        }
+        for input in [
+            "https://github.com/o/r/tree/main/skills/pdf",
+            "https://github.com/o/r",
+            "o/r",
+            "C:\\skills\\blob\\x",
+        ] {
+            assert!(!github_input_names_file(input), "{input}");
+        }
 
         // Percent-encoded non-ASCII subpath decodes without a panic.
         let encoded = github("https://github.com/o/r/tree/main/%E6%8A%98%E6%89%A3/50%折");
@@ -1839,6 +1923,60 @@ mod tests {
         ]);
         assert_eq!(dropped.len(), 2);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_link_to_any_file_imports_the_skill_that_contains_it() {
+        let staged = std::env::temp_dir().join(format!("skillhub-blob-{}", uuid::Uuid::new_v4()));
+        let write = |relative: &str, text: &str| {
+            let path = staged.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("README.md", "repo");
+        write(
+            "skills/pdf/SKILL.md",
+            "---\nname: pdf\ndescription: d\n---\n",
+        );
+        write("skills/pdf/README.md", "pdf");
+        write("skills/pdf/scripts/x.py", "print(1)");
+        write(
+            "skills/other/SKILL.md",
+            "---\nname: other\ndescription: d\n---\n",
+        );
+        write("docs/guide.md", "guide");
+
+        // The file's folder is a skill, or holds skills.
+        assert_eq!(skill_folder_for_file(&staged, "skills/pdf"), "skills/pdf");
+        assert_eq!(skill_folder_for_file(&staged, "skills"), "skills");
+        // A file inside a skill's own subfolder means that skill.
+        assert_eq!(
+            skill_folder_for_file(&staged, "skills/pdf/scripts"),
+            "skills/pdf"
+        );
+        // A file outside every skill, or the repo root, means the repository.
+        assert_eq!(skill_folder_for_file(&staged, "docs"), "");
+        assert_eq!(skill_folder_for_file(&staged, ""), "");
+        assert_eq!(skill_folder_for_file(&staged, "not/downloaded"), "");
+
+        let mut parsed =
+            parse_skill_source_input("https://github.com/o/r/blob/main/skills/pdf/scripts/x.py");
+        rescope_github(&mut parsed, "skills/pdf");
+        let github = parsed.github.clone().unwrap();
+        assert_eq!(github.subpath, "skills/pdf");
+        assert_eq!(
+            github.web_url,
+            "https://github.com/o/r/tree/main/skills/pdf"
+        );
+        assert_eq!(parsed.display, "o/r · skills/pdf");
+        rescope_github(&mut parsed, "");
+        assert_eq!(
+            parsed.github.unwrap().web_url,
+            "https://github.com/o/r/tree/main"
+        );
+        assert_eq!(parsed.display, "o/r");
+
+        std::fs::remove_dir_all(staged).unwrap();
     }
 
     #[test]
