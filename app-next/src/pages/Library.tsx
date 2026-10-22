@@ -6,7 +6,7 @@ import { type CSSProperties, type PointerEvent as ReactPointerEvent, useEffect, 
 import { Icon } from "../icons";
 import { getLang, t } from "../i18n";
 import { localizedSkillDescription } from "../localizedDescriptions";
-import { countSkills, rowFilterState, rowInFolder, type LibraryRow, type SkillCounts } from "../skillCounts";
+import { countSkills, rowCallName, rowFilterState, rowInFolder, sourceManualNote, type LibraryRow, type SkillCounts } from "../skillCounts";
 import { orderTargetsForRow, targetIconView } from "../deliveryView";
 import type { AgentId, LegacySnapshot, SkillAgent, SkillCard, SkillFolderCard, SkillTarget, TargetChange, TargetMutationResult } from "../types";
 import { copyTextToClipboard, displayCategoryName, isRouterHubSkill, skillInvocationName, stableSkillClientId } from "../appShared";
@@ -415,7 +415,10 @@ export function Library({
                   key={item.key}
                   onCopy={onCopySkill}
                   onDragStart={startDrag}
-                  onEnable={() => item.row.source ? void onSetLibraryEnabled(item.row.source, true, false) : undefined}
+                  // A standalone skill has no pack: its own switch turns it back on.
+                  onEnable={() => item.row.source
+                    ? void onSetLibraryEnabled(item.row.source, true, false)
+                    : item.row.skill ? void onSetChildEnabled(item.row.skill, true) : undefined}
                   onMove={() => setFolderDialog({ mode: "move", row: item.row })}
                   onOpen={tab => onOpenDetail(item.row.key, tab)}
                   onRate={rating => item.row.source
@@ -592,18 +595,9 @@ export function rowName(row: LibraryRow) {
   return row.source?.name ?? row.skill?.name ?? row.key;
 }
 
-/** The skill whose invocation name the "复制调用名" action copies: the parent entry or the only skill. */
-export function rowEntrySkill(row: LibraryRow): SkillCard | null {
-  if (row.skill) return row.skill;
-  return row.ownedSkills.find(skill => isRouterHubSkill(skill)) ?? row.skills[0] ?? null;
-}
-
 /** The user's own note (not the auto summary): shown first so similar packs stay tell-apart-able. */
 export function rowNote(row: LibraryRow) {
-  if (row.source) {
-    const manual = (row.source.metadataOrigin ?? "").startsWith("manual");
-    return manual ? row.source.note.trim() : "";
-  }
+  if (row.source) return sourceManualNote(row.source);
   return row.skill?.note.trim() ?? "";
 }
 
@@ -644,9 +638,8 @@ function LibraryRowView({
 }) {
   const name = rowName(row);
   const state = rowFilterState(row);
-  const entry = rowEntrySkill(row);
   const note = rowNote(row);
-  const callName = entry ? skillInvocationName(entry) : "";
+  const callName = rowCallName(row);
   const targets = orderTargetsForRow(row.targets, agents);
   const shown = targets.slice(0, MAX_ICONS);
   const hidden = targets.length - shown.length;
@@ -746,7 +739,7 @@ function LibraryRowView({
             // 待确认安全 opens the risks first; 已停用 turns the pack back on here (the backend
             // scans a pack that has no recorded scan and asks for a review if it needs one).
             onClick={() => (row.unit?.libraryOnlyReason === "security-review" ? onOpen("overview") : onEnable())}
-            title={row.unit.libraryOnlyReason === "security-review" ? t("v33.reviewAndEnable") : t("v33.packOffHint")}
+            title={row.unit.libraryOnlyReason === "security-review" ? t("v33.reviewAndEnable") : t(row.source ? "v33.packOffHint" : "v33.skillOffHint")}
             type="button"
           >
             {row.unit.libraryOnlyReason === "security-review" ? t("v33.packNeedsReview") : t("v33.packOff")}

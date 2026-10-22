@@ -404,6 +404,11 @@ fn managed_source_aliases(sources: &[SourceCard]) -> HashSet<String> {
         if let Some((_owner, repo_name)) = parse_github_repo(&source.url) {
             aliases.insert(normalize_skill_lookup(&repo_name));
         }
+        // The generated parent's own (possibly hashed) name.
+        let parent = pack_entry_name(&source.local_path, &source.name);
+        if !parent.is_empty() {
+            aliases.insert(normalize_skill_lookup(&parent));
+        }
     }
     aliases
 }
@@ -584,6 +589,8 @@ struct SourceCard {
     mode: String,
     category_id: String,
     note: String,
+    /// `note` is the user's own text, not the automatic summary it falls back to.
+    manual_note: bool,
     local_path: String,
     enabled: bool,
     rating: u8,
@@ -9574,6 +9581,14 @@ fn persist_snapshot(root: &Path, snapshot: &LegacySnapshot) -> Result<IndexRepor
         if let Some((_owner, repo_name)) = parse_github_repo(&source.url) {
             insert_source_id_alias(&mut source_ids, &repo_name, &source_id);
         }
+        // A generated parent is named router_hub_skill_name(<folder>), which
+        // carries a hash for a folder like `cell_cns_figure--yrui-cmd`; it still
+        // belongs to this pack when no managed-links record says so.
+        insert_source_id_alias(
+            &mut source_ids,
+            &pack_entry_name(&source.local_path, &source.name),
+            &source_id,
+        );
         transaction
             .execute(
                 "INSERT INTO sources (
@@ -10005,8 +10020,10 @@ fn read_indexed_sources(connection: &Connection) -> Result<Vec<SourceCard>, Stri
                 sources.local_path,
                 sources.install_mode,
                 COALESCE(NULLIF(source_overrides.category_id, ''), sources.category_id) AS category_id,
-                CASE WHEN source_overrides.display_name <> '' OR source_overrides.source_type <> ''
-                    OR source_overrides.category_id <> '' OR source_overrides.note <> ''
+                -- A note the user wrote wins, and so does one they cleared in the settings
+                -- form (that form always saves the type; an install never does). An
+                -- override that only sets a name or category keeps the automatic summary.
+                CASE WHEN source_overrides.note <> '' OR source_overrides.source_type <> ''
                     THEN source_overrides.note ELSE sources.note END AS note,
                 COALESCE(source_overrides.enabled, sources.enabled) AS enabled,
                 COALESCE(source_overrides.rating, 0) AS rating,
@@ -10041,6 +10058,11 @@ fn read_indexed_sources(connection: &Connection) -> Result<Vec<SourceCard>, Stri
                 ,COALESCE(source_folder_memberships.folder_id, '') AS user_folder_id
                 ,COALESCE(skill_folders.name, '') AS user_folder_name
                 ,COALESCE(skill_folders.color, '') AS user_folder_color
+                -- A note equal to the automatic summary was copied from it (older
+                -- installs and settings saves did that), so it is not the user's own.
+                ,CASE WHEN COALESCE(source_overrides.note, '') <> ''
+                    AND source_overrides.note <> sources.note
+                    THEN 1 ELSE 0 END AS manual_note
             FROM sources
             LEFT JOIN skills ON skills.source_id = sources.id
             LEFT JOIN source_overrides ON source_overrides.source_id = sources.id
@@ -10062,6 +10084,7 @@ fn read_indexed_sources(connection: &Connection) -> Result<Vec<SourceCard>, Stri
                 mode: row.get(5)?,
                 category_id: row.get(6)?,
                 note: row.get(7)?,
+                manual_note: row.get::<_, i64>(19)? != 0,
                 enabled: row.get::<_, i64>(8)? != 0,
                 rating: row.get::<_, i64>(9)?.clamp(0, 5) as u8,
                 created_at: row.get(10)?,
@@ -10127,7 +10150,9 @@ fn read_indexed_skills(connection: &Connection) -> Result<Vec<SkillCard>, String
                 COALESCE(skill_folder_memberships.folder_id, source_folder_memberships.folder_id, '') AS user_folder_id,
                 COALESCE(skill_folders.name, '') AS user_folder_name,
                 COALESCE(skill_folders.color, '') AS user_folder_color,
-                COALESCE(sources.name, '') AS pack_entry_name
+                COALESCE(sources.name, '') AS pack_name,
+                COALESCE(sources.local_path, '') AS pack_path,
+                skills.name AS manifest_name
             FROM skills
             LEFT JOIN sources ON sources.id = skills.source_id
             LEFT JOIN source_overrides ON source_overrides.source_id = sources.id
@@ -10174,40 +10199,142 @@ fn read_indexed_skills(connection: &Connection) -> Result<Vec<SkillCard>, String
                     user_folder_name: row.get(17)?,
                     user_folder_color: row.get(18)?,
                 },
-                row.get::<_, String>(19)?,
+                CallNamePack {
+                    name: row.get(19)?,
+                    path: row.get(20)?,
+                    manifest_name: row.get(21)?,
+                },
             ))
         })
         .map_err(|error| format!("Cannot read indexed skills: {}", error))?;
 
     let mut skills = Vec::new();
     for row in rows {
-        let (skill_id, mut skill, pack_entry) =
+        let (skill_id, mut skill, pack) =
             row.map_err(|error| format!("Cannot decode indexed skill: {}", error))?;
         skill.tags = tag_map.remove(&skill_id).unwrap_or_default();
-        skill.invocation_name =
-            skill_call_name(&skill.folder_name, &pack_entry, skill.is_router_hub);
         // Brief §7 #18: generator markers are machine data. `is_router_hub`
         // comes from the scanned file, never from this editable text, so a
         // user edit can no longer flip the parent detection.
         skill.description = strip_generator_markers(&skill.description);
-        skills.push(skill);
+        skills.push((skill, pack));
     }
-    Ok(skills)
+    assign_skill_call_names(&mut skills);
+    Ok(skills.into_iter().map(|(skill, _)| skill).collect())
+}
+
+/// The pack facts a skill's call name is built from.
+struct CallNamePack {
+    /// `sources.name`; empty for a standalone skill.
+    name: String,
+    /// `sources.local_path`: the pack's folder under the managed sources.
+    path: String,
+    /// The skill's own `name:`, which is how the generated parent lists it
+    /// (never the user's display-name override or the `pack__child` index key).
+    manifest_name: String,
+}
+
+/// The parent entry the AI tools receive for a pack: the router generated for
+/// the pack's folder. Same rule as the generator and `read_delivery_units_at`,
+/// so `cell_cns_figure--yrui-cmd` is `cell-cns-figure-yrui-cmd-fcd6a858f2c9`,
+/// not the raw `sources.name`.
+fn pack_entry_name(pack_path: &str, pack_name: &str) -> String {
+    let folder = Path::new(pack_path.trim())
+        .file_name()
+        .and_then(|value| value.to_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(pack_name.trim());
+    if folder.is_empty() {
+        String::new()
+    } else {
+        router_hub_skill_name(folder)
+    }
+}
+
+/// A folder directly inside the active skills catalog (`skills\<name>`): an
+/// entry the AI tools receive under exactly that folder name.
+fn is_active_catalog_entry(relative_path: &str) -> bool {
+    let normalized = relative_path.trim().replace('\\', "/");
+    normalized
+        .strip_prefix("skills/")
+        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+}
+
+/// Sets every skill's `invocation_name` from what its pack actually delivers.
+fn assign_skill_call_names(skills: &mut [(SkillCard, CallNamePack)]) {
+    let mut children_per_pack: HashMap<String, usize> = HashMap::new();
+    let mut parents_per_pack: HashMap<String, Vec<String>> = HashMap::new();
+    for (skill, _) in skills.iter() {
+        if skill.source_id.is_empty() {
+            continue;
+        }
+        if !skill.is_router_hub {
+            *children_per_pack
+                .entry(skill.source_id.clone())
+                .or_insert(0) += 1;
+        } else if is_active_catalog_entry(&skill.relative_path) {
+            parents_per_pack
+                .entry(skill.source_id.clone())
+                .or_default()
+                .push(skill.folder_name.clone());
+        }
+    }
+    for (skill, pack) in skills.iter_mut() {
+        let generated = if skill.source_id.is_empty() {
+            String::new()
+        } else {
+            pack_entry_name(&pack.path, &pack.name)
+        };
+        let pack_entry = match parents_per_pack.get(&skill.source_id) {
+            // The parent in the catalog is what the tools list; prefer the one
+            // the generator would write when several are still there.
+            Some(parents) => parents
+                .iter()
+                .find(|name| name.eq_ignore_ascii_case(&generated))
+                .or_else(|| parents.first())
+                .cloned()
+                .unwrap_or(generated),
+            // No generated parent: a skill published straight into the catalog
+            // is called by its own folder name.
+            None if is_active_catalog_entry(&skill.relative_path) => String::new(),
+            None => generated,
+        };
+        let only_child = children_per_pack
+            .get(&skill.source_id)
+            .is_some_and(|count| *count == 1);
+        skill.invocation_name = skill_call_name(
+            &skill.folder_name,
+            &pack.manifest_name,
+            &pack_entry,
+            skill.is_router_hub,
+            only_child,
+        );
+    }
 }
 
 /// What a user types to call a skill in an AI tool. Tools only see one parent
-/// entry per pack (named after the pack); its router picks a child by the
-/// child's own name. Index keys like `pack__child` exist only inside SkillHub.
-fn skill_call_name(folder_name: &str, pack_entry: &str, is_router_hub: bool) -> String {
+/// entry per pack (`pack_entry`); its router lists each child by the child's
+/// manifest `name:`, so a child is called as `parent child`. A pack's only
+/// child is the parent itself. Index keys like `pack__child` or the `-2`
+/// collision suffix exist only inside SkillHub and are never part of it.
+fn skill_call_name(
+    folder_name: &str,
+    manifest_name: &str,
+    pack_entry: &str,
+    is_router_hub: bool,
+    only_child: bool,
+) -> String {
     let folder_name = folder_name.trim();
     let pack_entry = pack_entry.trim();
     if is_router_hub || pack_entry.is_empty() {
         return folder_name.to_string();
     }
-    let child = folder_name
-        .strip_prefix(&format!("{pack_entry}__"))
-        .unwrap_or(folder_name);
-    if child.is_empty() || child == pack_entry {
+    let child = manifest_name.trim();
+    if only_child
+        || child.is_empty()
+        || normalize_skill_lookup(child) == normalize_skill_lookup(pack_entry)
+    {
         pack_entry.to_string()
     } else {
         format!("{pack_entry} {child}")
@@ -11452,6 +11579,14 @@ fn stage_github_source_import_with_git_program_and_control(
     Ok(())
 }
 
+/// A skill folder an import scoped to `scope` downloads: one at or under the
+/// scope, or the skill folder the scope sits inside.
+fn skill_root_in_import_scope(root: &str, scope: &str) -> bool {
+    root == scope
+        || root.starts_with(&format!("{scope}/"))
+        || scope.starts_with(&format!("{root}/"))
+}
+
 fn complete_sparse_skill_checkout(
     git_program: &str,
     staged_path: &Path,
@@ -11469,12 +11604,12 @@ fn complete_sparse_skill_checkout(
     let tree = sparse_scope::HeadTree::from_ls_tree_z(&tree_output.stdout);
     let (_, scope_subpath) = import_scope();
     let mut skill_roots = tree.skill_roots();
-    // A `/tree/<ref>/<path>` probe only materializes Skills under that path.
+    // A `/tree/<ref>/<path>` probe only materializes Skills under that path,
+    // or the one Skill that contains it (a link to a file such as
+    // `skills/pdf/scripts/x.py`), instead of the whole repository.
     let root_skill = tree.has_root_skill() && scope_subpath.is_empty();
     if !scope_subpath.is_empty() {
-        skill_roots.retain(|root| {
-            root == &scope_subpath || root.starts_with(&format!("{scope_subpath}/"))
-        });
+        skill_roots.retain(|root| skill_root_in_import_scope(root, &scope_subpath));
     }
     let skill_scope = skill_roots.iter().cloned().collect::<BTreeSet<_>>();
     if !root_skill {
@@ -18718,6 +18853,7 @@ fn scan_sources(
                     .map(str::to_string)
                     .unwrap_or_else(|| inferred.category.clone()),
                 note: configured_note.map(str::to_string).unwrap_or(inferred_note),
+                manual_note: false,
                 local_path: entry.path().display().to_string(),
                 enabled: true,
                 rating: 0,
@@ -18897,13 +19033,21 @@ fn scan_source_tree_skills(
             // Only the generator's markers make it a router here; the same-name rule is
             // for SkillHub's own entries in the active skills folder.
             let is_router_hub = source_tree_skill_is_router(&description);
+            // Provisional: the index read settles packs with a single child.
+            let invocation_name = skill_call_name(
+                &folder_name,
+                &name,
+                &pack_entry_name(&source.local_path, &source.name),
+                is_router_hub,
+                false,
+            );
 
             known_identity_keys.insert(identity_key);
             skills.push(SkillCard {
                 id: stable_id("skill", &folder_name),
                 source_id: source.id.clone(),
                 name,
-                invocation_name: skill_call_name(&folder_name, &source.name, is_router_hub),
+                invocation_name,
                 folder_name,
                 category,
                 description,
@@ -21791,6 +21935,16 @@ fn probe_skill_source_blocking(
             },
         );
     }
+    let mut subpath = subpath;
+    if import_kind == "github" && skill_source::github_input_names_file(&parsed.input) {
+        // A link to one file (README.md, scripts/x.py) means the skill that
+        // contains it, or the repository when no skill does.
+        let folder = skill_source::skill_folder_for_file(&staged, &subpath);
+        if folder != subpath {
+            skill_source::rescope_github(&mut parsed, &folder);
+            subpath = folder;
+        }
+    }
     if !subpath.is_empty() {
         let scoped = staged.join(&subpath);
         if !scoped.is_dir() || !skill_source::path_is_inside(&scoped, &staged) {
@@ -22329,6 +22483,55 @@ fn record_explicit_skill_scope(
     })
 }
 
+/// Writes only the metadata fields an install provided; every other override
+/// field stays empty, so it keeps following the automatic value.
+fn set_install_metadata_overrides(
+    connection: &Connection,
+    source_id: &str,
+    display_name: Option<&str>,
+    category: Option<&str>,
+    note: Option<&str>,
+) -> Result<(), String> {
+    if display_name.is_none() && category.is_none() && note.is_none() {
+        return Ok(());
+    }
+    let display_name = display_name.map(compact_note);
+    let category = category.map(compact_note);
+    let note = note.map(compact_note);
+    if display_name.as_ref().is_some_and(|name| name.len() > 120) {
+        return Err("来源名称过长，请控制在 120 个字符以内。".to_string());
+    }
+    if category
+        .as_ref()
+        .is_some_and(|category| category.len() > 80)
+    {
+        return Err("来源分类过长，请控制在 80 个字符以内。".to_string());
+    }
+    if note.as_ref().is_some_and(|note| note.len() > 2000) {
+        return Err("来源备注过长，请控制在 2000 个字符以内。".to_string());
+    }
+    connection
+        .execute(
+            "INSERT INTO source_overrides (
+                source_id, display_name, source_type, category_id, note, enabled, updated_at
+            ) VALUES (?1, COALESCE(?2, ''), '', COALESCE(?3, ''), COALESCE(?4, ''), NULL, ?5)
+            ON CONFLICT(source_id) DO UPDATE SET
+                display_name = COALESCE(?2, source_overrides.display_name),
+                category_id = COALESCE(?3, source_overrides.category_id),
+                note = COALESCE(?4, source_overrides.note),
+                updated_at = excluded.updated_at",
+            params![
+                source_id,
+                display_name,
+                category,
+                note,
+                unix_timestamp_string()
+            ],
+        )
+        .map_err(|error| format!("Cannot save source metadata override: {}", error))?;
+    Ok(())
+}
+
 fn apply_install_metadata(
     connection: &Connection,
     source: &SourceCard,
@@ -22349,17 +22552,16 @@ fn apply_install_metadata(
         .as_deref()
         .map(str::trim)
         .filter(|note| !note.is_empty());
-    if display_name.is_some() || category.is_some() || note.is_some() {
-        set_source_metadata_override_in_connection(
-            connection,
-            &source.id,
-            display_name.as_deref().unwrap_or(&source.name),
-            &source.source_type,
-            category.unwrap_or(&source.category_id),
-            note.unwrap_or(&source.note),
-            source.enabled,
-        )?;
-    }
+    // Only what the user typed or picked becomes manual metadata. Copying the
+    // pack's own name or its automatic summary here froze them as "the user's
+    // note", and a later re-analysis could no longer correct them.
+    set_install_metadata_overrides(
+        connection,
+        &source.id,
+        display_name.as_deref(),
+        category,
+        note,
+    )?;
     if !request.tags.is_empty() {
         set_source_tags_in_connection(connection, &source.id, &request.tags)?;
     }
@@ -22667,32 +22869,404 @@ pub fn run() {
 mod tests {
     #[test]
     fn call_names_follow_the_parent_entry_tools_actually_see() {
-        use super::skill_call_name;
-        // Child stored under an index key: parent + child name.
+        use super::{pack_entry_name, skill_call_name};
+        // Child stored under an index key: parent + the child's own name.
         assert_eq!(
             skill_call_name(
                 "academic-humanizer--aiscientists-dev__academic-humanizer",
+                "academic-humanizer",
                 "academic-humanizer--aiscientists-dev",
+                false,
                 false
             ),
             "academic-humanizer--aiscientists-dev academic-humanizer"
         );
         // Child stored under its own folder name.
         assert_eq!(
-            skill_call_name("benchmark", "gstack--garrytan", false),
+            skill_call_name("benchmark", "benchmark", "gstack--garrytan", false, false),
             "gstack--garrytan benchmark"
+        );
+        // The router lists a child by its manifest name, not its folder.
+        assert_eq!(
+            skill_call_name(
+                "nature-proposal-writer",
+                "researchwrite",
+                "nature-skills--yuan1z0825",
+                false,
+                false
+            ),
+            "nature-skills--yuan1z0825 researchwrite"
         );
         // The parent entry itself, and a pack whose only skill is the pack.
         assert_eq!(
-            skill_call_name("gstack--garrytan", "gstack--garrytan", true),
+            skill_call_name(
+                "gstack--garrytan",
+                "gstack",
+                "gstack--garrytan",
+                true,
+                false
+            ),
             "gstack--garrytan"
         );
         assert_eq!(
-            skill_call_name("mineru--x", "mineru--x", false),
+            skill_call_name("mineru--x", "mineru--x", "mineru--x", false, false),
             "mineru--x"
         );
+        // A pack's only child is called by the parent alone.
+        assert_eq!(
+            skill_call_name(
+                "cell_cns_figure--yrui-cmd",
+                "cell_cns_figure",
+                "cell-cns-figure-yrui-cmd-fcd6a858f2c9",
+                false,
+                true
+            ),
+            "cell-cns-figure-yrui-cmd-fcd6a858f2c9"
+        );
         // Standalone skills have no pack.
-        assert_eq!(skill_call_name("my-skill", "", false), "my-skill");
+        assert_eq!(
+            skill_call_name("my-skill", "My Skill", "", false, false),
+            "my-skill"
+        );
+
+        // The parent is the router generated for the pack's folder, never the
+        // raw source name: lowercase, and hashed when the folder is not
+        // already a safe name.
+        let sources = Path::new(r"C:\Users\x\AppData\Local\AI SkillHub\UserData\sources");
+        let parent = |folder: &str, name: &str| {
+            pack_entry_name(&sources.join(folder).display().to_string(), name)
+        };
+        assert_eq!(
+            parent("nature-skills--yuan1z0825", "nature-skills--yuan1z0825"),
+            "nature-skills--yuan1z0825"
+        );
+        assert_eq!(
+            parent("cell_cns_figure--yrui-cmd", "cell_cns_figure--yrui-cmd"),
+            "cell-cns-figure-yrui-cmd-fcd6a858f2c9"
+        );
+        assert_eq!(
+            parent("research_writing_skill", "research_writing_skill"),
+            "research-writing-skill-3d303a602b99"
+        );
+        assert_eq!(parent("PaperSpine", "PaperSpine"), "paperspine");
+        // A configured display name never changes the folder's parent.
+        assert_eq!(
+            parent("cell_su7--yrui-cmd", "Cell SU7"),
+            "cell-su7-yrui-cmd-d15106a5a14f"
+        );
+        let chinese = parent("论文工具", "论文工具");
+        assert!(chinese.starts_with("skill-") && chinese.len() == "skill-".len() + 12);
+        // Without a folder the source name decides.
+        assert_eq!(pack_entry_name("", "PaperSpine"), "paperspine");
+        assert_eq!(pack_entry_name("", ""), "");
+    }
+
+    #[test]
+    fn copied_call_names_match_the_delivered_parent_for_non_canonical_packs() {
+        let root = std::env::temp_dir().join(format!(
+            "skillhub-call-names-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&root).expect("test root should be created");
+        let sources_dir = root.join("sources");
+        let routers = ROUTER_HUB_FOLDER;
+
+        // `cell_cns_figure--yrui-cmd`: one skill at the repo root plus the hashed
+        // parent that SkillHub generated (no managed-links record names it).
+        let cns_parent = router_hub_skill_name("cell_cns_figure--yrui-cmd");
+        assert_eq!(cns_parent, "cell-cns-figure-yrui-cmd-fcd6a858f2c9");
+        let cns = test_source_card(
+            "source-cns",
+            "cell_cns_figure--yrui-cmd",
+            &sources_dir.join("cell_cns_figure--yrui-cmd"),
+            "",
+        );
+        let mut cns_root = test_skill_card(
+            "cell_cns_figure",
+            "cell_cns_figure--yrui-cmd",
+            r"github_sources\cell_cns_figure--yrui-cmd",
+            false,
+        );
+        cns_root.folder_name = "cell_cns_figure--yrui-cmd".to_string();
+        let cns_router =
+            test_skill_card(&cns_parent, routers, &format!(r"skills\{cns_parent}"), true);
+
+        // `cell_su7--yrui-cmd`: two children; one collided and got the
+        // `pack__child` index key, so its folder is not what the router lists.
+        let su7_parent = router_hub_skill_name("cell_su7--yrui-cmd");
+        let su7 = test_source_card(
+            "source-su7",
+            "cell_su7--yrui-cmd",
+            &sources_dir.join("cell_su7--yrui-cmd"),
+            "",
+        );
+        let mut su7_collided = test_skill_card(
+            "cell_su7",
+            "cell_su7--yrui-cmd",
+            r"github_sources\cell_su7--yrui-cmd\plugins\cell_su7\skills\cell_su7",
+            false,
+        );
+        su7_collided.folder_name = "cell-su7--yrui-cmd__cell-su7".to_string();
+        let su7_other = test_skill_card(
+            "cell_no_ai",
+            "cell_su7--yrui-cmd",
+            r"github_sources\cell_su7--yrui-cmd\plugins\cell_su7\skills\cell_no_ai",
+            false,
+        );
+        let su7_router =
+            test_skill_card(&su7_parent, routers, &format!(r"skills\{su7_parent}"), true);
+
+        // `PaperSpine`: not installed through a parent yet (nothing in the
+        // catalog), with a renamed child folder and a `-2` collision suffix.
+        let spine = test_source_card(
+            "source-spine",
+            "PaperSpine",
+            &sources_dir.join("PaperSpine"),
+            "",
+        );
+        let mut spine_renamed = test_skill_card(
+            "researchwrite",
+            "PaperSpine",
+            r"github_sources\PaperSpine\skills\proposal-writer",
+            false,
+        );
+        spine_renamed.folder_name = "proposal-writer-2".to_string();
+        let spine_other = test_skill_card(
+            "review",
+            "PaperSpine",
+            r"github_sources\PaperSpine\skills\review",
+            false,
+        );
+
+        // A canonical pack keeps its plain name.
+        let nature = test_source_card(
+            "source-nature",
+            "nature-skills--yuan1z0825",
+            &sources_dir.join("nature-skills--yuan1z0825"),
+            "",
+        );
+        let nature_router = test_skill_card(
+            "nature-skills--yuan1z0825",
+            "nature-skills--yuan1z0825",
+            r"skills\nature-skills--yuan1z0825",
+            true,
+        );
+        let mut nature_child = test_skill_card(
+            "nature-data",
+            "nature-skills--yuan1z0825",
+            r"github_sources\nature-skills--yuan1z0825\skills\nature-data",
+            false,
+        );
+        nature_child.folder_name = "nature-skills--yuan1z0825__nature-data".to_string();
+        let nature_reader = test_skill_card(
+            "nature-reader",
+            "nature-skills--yuan1z0825",
+            r"github_sources\nature-skills--yuan1z0825\skills\nature-reader",
+            false,
+        );
+
+        let standalone = test_skill_card("my-own-skill", "local", r"skills\my-own-skill", false);
+
+        persist_snapshot(
+            &root,
+            &test_snapshot(
+                &root,
+                vec![cns, su7, spine, nature],
+                vec![
+                    cns_root,
+                    cns_router,
+                    su7_collided,
+                    su7_other,
+                    su7_router,
+                    spine_renamed,
+                    spine_other,
+                    nature_router,
+                    nature_child,
+                    nature_reader,
+                    standalone,
+                ],
+                Vec::new(),
+            ),
+        )
+        .expect("snapshot should persist");
+        let connection = open_index_database(&root).expect("index should open");
+        // A user's display name never changes what the tools list.
+        set_skill_metadata_override_in_connection(
+            &connection,
+            "nature-reader",
+            "我的阅读器",
+            "",
+            "",
+            "",
+        )
+        .expect("display name override should save");
+
+        let skills = read_indexed_skills(&connection).expect("skills should read");
+        let call = |folder: &str| {
+            skills
+                .iter()
+                .find(|skill| skill.folder_name == folder)
+                .map(|skill| skill.invocation_name.clone())
+                .unwrap_or_else(|| panic!("{folder} should be indexed"))
+        };
+        // The hashed parent belongs to its pack even without managed-links.
+        let cns_router_row = skills
+            .iter()
+            .find(|skill| skill.folder_name == cns_parent)
+            .expect("the hashed parent should be indexed");
+        assert_eq!(cns_router_row.source_id, "source-cns");
+        assert_eq!(call(&cns_parent), cns_parent);
+        // A single-child pack copies just the parent the tools list.
+        assert_eq!(call("cell_cns_figure--yrui-cmd"), cns_parent);
+        assert_eq!(
+            call("cell-su7--yrui-cmd__cell-su7"),
+            format!("{su7_parent} cell_su7")
+        );
+        assert_eq!(call("cell_no_ai"), format!("{su7_parent} cell_no_ai"));
+        assert_eq!(call("proposal-writer-2"), "paperspine researchwrite");
+        assert_eq!(call("review"), "paperspine review");
+        assert_eq!(
+            call("nature-skills--yuan1z0825"),
+            "nature-skills--yuan1z0825"
+        );
+        assert_eq!(
+            call("nature-skills--yuan1z0825__nature-data"),
+            "nature-skills--yuan1z0825 nature-data"
+        );
+        assert_eq!(
+            call("nature-reader"),
+            "nature-skills--yuan1z0825 nature-reader"
+        );
+        assert_eq!(call("my-own-skill"), "my-own-skill");
+        // The hashed parent is not hidden as an unowned internal router.
+        let sources = read_indexed_sources(&connection).expect("sources should read");
+        let mut visible = read_indexed_skills(&connection).expect("skills should reread");
+        retain_user_visible_skills(&mut visible, &sources);
+        assert!(visible.iter().any(|skill| skill.folder_name == cns_parent));
+
+        drop(connection);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn install_metadata_saves_only_what_the_user_entered() {
+        let root = std::env::temp_dir().join(format!(
+            "skillhub-install-metadata-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&root).expect("test root should be created");
+        let sources_dir = root.join("sources");
+        let mut sources = Vec::new();
+        for id in ["plain", "category", "noted", "legacy"] {
+            let mut source = test_source_card(
+                &format!("source-{id}"),
+                &format!("{id}-pack"),
+                &sources_dir.join(format!("{id}-pack")),
+                "",
+            );
+            source.note = format!("{id} automatic summary");
+            source.category_id = "browser-automation".to_string();
+            source.metadata_origin = "offline:readme".to_string();
+            sources.push(source);
+        }
+        persist_snapshot(
+            &root,
+            &test_snapshot(&root, sources, Vec::new(), Vec::new()),
+        )
+        .expect("snapshot should persist");
+        let connection = open_index_database(&root).expect("index should open");
+        let indexed = read_indexed_sources(&connection).expect("sources should read");
+        let source = |id: &str| {
+            indexed
+                .iter()
+                .find(|source| source.id == format!("source-{id}"))
+                .cloned()
+                .expect("source should be indexed")
+        };
+        let request = |value: serde_json::Value| {
+            serde_json::from_value::<InstallSkillSourceRequest>(value)
+                .expect("request should decode")
+        };
+
+        // 更多选项 left alone: nothing is written.
+        apply_install_metadata(
+            &connection,
+            &source("plain"),
+            &request(serde_json::json!({ "probeId": "p" })),
+        )
+        .expect("install metadata should apply");
+        // Only a category picked.
+        apply_install_metadata(
+            &connection,
+            &source("category"),
+            &request(serde_json::json!({ "probeId": "p", "categoryId": "ui-design" })),
+        )
+        .expect("install metadata should apply");
+        // A note typed by the user.
+        apply_install_metadata(
+            &connection,
+            &source("noted"),
+            &request(serde_json::json!({ "probeId": "p", "note": "  投稿前用  " })),
+        )
+        .expect("install metadata should apply");
+        // A row an older install wrote: the pack's own name and summary copied.
+        connection
+            .execute(
+                "INSERT INTO source_overrides (
+                    source_id, display_name, source_type, category_id, note, enabled, updated_at
+                ) VALUES ('source-legacy', 'legacy-pack', 'skill', 'ui-design',
+                    'legacy automatic summary', 1, '1')",
+                [],
+            )
+            .expect("legacy override should insert");
+
+        let overrides: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM source_overrides WHERE source_id = 'source-plain'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("override count should read");
+        assert_eq!(overrides, 0, "an untouched install writes no override");
+        let (name, note): (String, String) = connection
+            .query_row(
+                "SELECT display_name, note FROM source_overrides WHERE source_id = 'source-category'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("category override should read");
+        assert_eq!((name.as_str(), note.as_str()), ("", ""));
+
+        let indexed = read_indexed_sources(&connection).expect("sources should reread");
+        let read = |id: &str| {
+            indexed
+                .iter()
+                .find(|source| source.id == format!("source-{id}"))
+                .cloned()
+                .expect("source should be indexed")
+        };
+        let plain = read("plain");
+        assert_eq!(plain.note, "plain automatic summary");
+        assert!(!plain.manual_note);
+        assert!(!plain.metadata_origin.starts_with("manual"));
+        let category = read("category");
+        assert_eq!(category.category_id, "ui-design");
+        assert_eq!(category.name, "category-pack");
+        assert_eq!(category.note, "category automatic summary");
+        assert!(!category.manual_note, "the summary is not the user's note");
+        let noted = read("noted");
+        assert_eq!(noted.note, "投稿前用");
+        assert!(noted.manual_note);
+        assert_eq!(noted.category_id, "browser-automation");
+        let legacy = read("legacy");
+        assert_eq!(legacy.note, "legacy automatic summary");
+        assert!(
+            !legacy.manual_note,
+            "a copied summary is not shown as a note"
+        );
+
+        drop(connection);
+        let _ = fs::remove_dir_all(root);
     }
 
     use super::*;
@@ -23097,6 +23671,7 @@ mod tests {
             mode: "scan".to_string(),
             category_id: "test".to_string(),
             note: String::new(),
+            manual_note: false,
             local_path: local_path.display().to_string(),
             enabled: true,
             rating: 0,
@@ -24571,6 +25146,7 @@ mod tests {
             mode: "scan".to_string(),
             category_id: "academic-writing".to_string(),
             note: String::new(),
+            manual_note: false,
             local_path: source_dir.display().to_string(),
             enabled: true,
             rating: 0,
@@ -25399,6 +25975,7 @@ mod tests {
                 mode: "scan".to_string(),
                 category_id: "agent-tools".to_string(),
                 note: String::new(),
+                manual_note: false,
                 local_path: "app-next/data/github_sources/github-skill-pack".to_string(),
                 enabled: true,
                 rating: 0,
@@ -25421,6 +25998,7 @@ mod tests {
                 mode: "do-not-install".to_string(),
                 category_id: "prompt".to_string(),
                 note: String::new(),
+                manual_note: false,
                 local_path: "app-next/data/github_sources/prompt-library".to_string(),
                 enabled: true,
                 rating: 0,
@@ -25443,6 +26021,7 @@ mod tests {
                 mode: "manual".to_string(),
                 category_id: "ui-design".to_string(),
                 note: String::new(),
+                manual_note: false,
                 local_path: "D:\\Skills\\local-skill-pack".to_string(),
                 enabled: true,
                 rating: 0,
@@ -26382,6 +26961,7 @@ mod tests {
             mode: "scan".to_string(),
             category_id: "scientific-figures".to_string(),
             note: String::new(),
+            manual_note: false,
             local_path: "app-next/data/github_sources/paper-framework-figure-studio-pro"
                 .to_string(),
             enabled: true,
@@ -26764,6 +27344,89 @@ mod tests {
         assert_eq!(security.executable_files, 2);
 
         fs::remove_dir_all(root).expect("fixture should clean");
+    }
+
+    #[test]
+    fn a_scope_inside_a_skill_downloads_only_that_skill() {
+        assert!(skill_root_in_import_scope("skills/pdf", "skills/pdf"));
+        assert!(skill_root_in_import_scope("skills/pdf", "skills"));
+        assert!(skill_root_in_import_scope(
+            "skills/pdf",
+            "skills/pdf/scripts"
+        ));
+        assert!(!skill_root_in_import_scope(
+            "skills/pdf-tools",
+            "skills/pdf/scripts"
+        ));
+        assert!(!skill_root_in_import_scope(
+            "skills/other",
+            "skills/pdf/scripts"
+        ));
+        assert!(!skill_root_in_import_scope("skills/pdf", "skills/pd"));
+
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "skillhub-file-link-checkout-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let staged = root.join("staged");
+        let run_git = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&staged)
+                .args(args)
+                .output()
+                .expect("fixture git command should start");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        for (relative, text) in [
+            ("README.md", "repo"),
+            (
+                "skills/pdf/SKILL.md",
+                "---\nname: pdf\ndescription: d\n---\n",
+            ),
+            ("skills/pdf/scripts/x.py", "print(1)"),
+            (
+                "skills/other/SKILL.md",
+                "---\nname: other\ndescription: d\n---\n",
+            ),
+            ("tools/train.py", "print('train')"),
+        ] {
+            let path = staged.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).expect("fixture folder should create");
+            fs::write(path, text).expect("fixture file should write");
+        }
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "fixture@example.invalid"]);
+        run_git(&["config", "user.name", "AI SkillHub Fixture"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "fixture"]);
+
+        let control = SourceImportControl::detached("file-link-checkout-test");
+        let output = {
+            let _scope = ImportScopeGuard::set("", "skills/pdf/scripts");
+            complete_sparse_skill_checkout("git", &staged, &control, None)
+                .expect("checkout should complete")
+        };
+        assert!(
+            output.status.success(),
+            "checkout failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // The skill holding the linked file, not the whole repository.
+        assert!(staged.join("skills/pdf/SKILL.md").is_file());
+        assert!(staged.join("skills/pdf/scripts/x.py").is_file());
+        assert!(!staged.join("skills/other").exists());
+        assert!(!staged.join("tools/train.py").exists());
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -28056,6 +28719,7 @@ mod tests {
             mode: "scan".to_string(),
             category_id: "ui-design".to_string(),
             note: String::new(),
+            manual_note: false,
             local_path: "app-next/data/github_sources/impeccable".to_string(),
             enabled: true,
             rating: 0,

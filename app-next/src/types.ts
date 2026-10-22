@@ -267,7 +267,10 @@ export type SourceCard = {
   skillCount: number;
   mode: string;
   categoryId: string;
+  /** The user's note, or the automatic summary when they wrote none (see manualNote). */
   note: string;
+  /** `note` is the user's own text. Older snapshots omit it (then metadataOrigin decides). */
+  manualNote?: boolean;
   localPath: string;
   enabled: boolean;
   /** Personal 0–5 score for the whole parent/source collection. */

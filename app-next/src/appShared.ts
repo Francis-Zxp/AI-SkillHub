@@ -277,6 +277,8 @@ function textMatchesSearch(query: string, values: Array<string | string[] | unde
 export function skillMatchesSearch(skill: SkillCard, query: string) {
   return textMatchesSearch(query, [
     skill.name,
+    // The name the AI tools list (e.g. a hashed parent entry) finds the skill too.
+    skill.invocationName,
     skill.folderName,
     skill.category,
     displayCategoryName(skill.category),

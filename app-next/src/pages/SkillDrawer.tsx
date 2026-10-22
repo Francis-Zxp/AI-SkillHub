@@ -6,8 +6,8 @@ import { useEffect, useMemo, useState } from "react";
 import { Icon } from "../icons";
 import { getLang, t } from "../i18n";
 import { localizedSkillDescription } from "../localizedDescriptions";
-import { rowFilterState, type LibraryRow } from "../skillCounts";
-import { orderTargetsForRow, targetIconView } from "../deliveryView";
+import { rowCallName, rowFilterState, type LibraryRow } from "../skillCounts";
+import { drawerTargetControl, orderTargetsForRow, targetIconView } from "../deliveryView";
 import { readLibrarySkillDocument } from "../skillApi";
 import { normalizeSkillHubError, skillHubErrorText } from "../skillErrors";
 import type {
@@ -31,7 +31,6 @@ import {
   formatCompactNumber,
   isRouterHubSkill,
   showUiToast,
-  skillInvocationName,
   stableSkillClientId,
   copyTextToClipboard
 } from "../appShared";
@@ -48,6 +47,7 @@ function stripRouterMarker(text: string) {
   return text.replace(/\[ROUTER-HUB\]/gi, "").replace(/<!--[\s\S]*?-->/g, "").trim();
 }
 
+/** The skill whose SKILL.md the overview shows: the only skill, else the parent entry. */
 function entrySkillOf(row: LibraryRow): SkillCard | null {
   if (row.skill) return row.skill;
   if (row.skills.length === 1) return row.skills[0];
@@ -124,6 +124,8 @@ export function SkillDrawer({
   const [confirmNode, askConfirm] = useConfirm();
   const name = row.source?.name ?? row.skill?.name ?? row.key;
   const entry = entrySkillOf(row);
+  // The same text the library row copies: the entry the AI tools list.
+  const callName = rowCallName(row);
 
   async function requestClose() {
     if (dirty) {
@@ -148,11 +150,11 @@ export function SkillDrawer({
   return (
     <Drawer
       eyebrow={row.kind === "prompt" ? t("v33.promptKind") : row.kind === "standalone" ? t("v33.standaloneSkill") : t("v33.skillPack")}
-      headerExtra={entry ? (
+      headerExtra={callName ? (
         <button
           className="ghost-action small"
-          onClick={() => void copyTextToClipboard(skillInvocationName(entry), t("v33.invocationCopied"))}
-          title={t("v33.copyInvocation")}
+          onClick={() => void copyTextToClipboard(callName, t("v33.invocationCopied"))}
+          title={`${t("v33.copyInvocation")} · ${callName}`}
           type="button"
         >
           <Icon name="copy" /> {t("v33.copyInvocation")}
@@ -394,7 +396,7 @@ function OverviewTab({
                   <AgentGlyph agentId={target.agentId} name={agent?.name} size="sm" />
                   <span className="drawer-target-name">{agent?.name ?? target.agentId}</span>
                   <span className={`drawer-target-status look-${view.look}`}>{statusLabel}</span>
-                  {invalidManifest ? null : target.status === "error" || target.status === "conflict" || target.status === "orphan" || target.status === "blocked" || target.status === "paused" ? (
+                  {invalidManifest ? null : drawerTargetControl(target.status) === "action" ? (
                     <button className="ghost-action small" onClick={() => onTargetClick(target)} type="button">{t(`v33.targetAction.${view.action}`)}</button>
                   ) : (
                     <ToggleSwitch

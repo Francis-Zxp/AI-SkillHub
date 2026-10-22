@@ -92,6 +92,16 @@ export function targetIconView(target: Pick<SkillTarget, "status" | "conflict">,
   return view;
 }
 
+/**
+ * What a tool's line under 同步到 in the drawer offers: its switch, or the icon's click action.
+ * A conflict keeps the switch. Its icon action ("open-drawer") would only reopen the drawer
+ * that is already open; the conflict notice above already opens the tool's folder, and turning
+ * the switch off is the other way to clear it.
+ */
+export function drawerTargetControl(status: SkillTargetStatus): "switch" | "action" {
+  return status === "error" || status === "orphan" || status === "blocked" || status === "paused" ? "action" : "switch";
+}
+
 /** Codex and Coze render adjacent with a link glyph while they share ~/.agents/skills (I-9). */
 export function orderTargetsForRow(targets: readonly SkillTarget[], agents: readonly SkillAgent[]): SkillTarget[] {
   const order = new Map(agents.map((agent, index) => [agent.id, index]));

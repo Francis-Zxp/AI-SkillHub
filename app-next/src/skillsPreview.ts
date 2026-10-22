@@ -833,7 +833,8 @@ export function parseSourceInputMirror(raw: string): ParsedSkillSource {
   if (web) {
     const [, owner, repo, mode, ref = "", rest = ""] = web;
     let subpath = decodeURIComponent(rest).replace(/\/+$/, "");
-    if (mode === "blob") subpath = subpath.replace(/\/?SKILL\.md$/i, "");
+    // A /blob/ link names one file: the import starts at its folder, as in the backend.
+    if (mode?.toLowerCase() === "blob") subpath = subpath.includes("/") ? subpath.slice(0, subpath.lastIndexOf("/")) : "";
     if (subpath.split("/").some(part => part === ".." || part === ".")) return invalid("INPUT_UNRECOGNIZED", "地址里有不安全的路径。");
     return github(owner, repo, ref, subpath);
   }
