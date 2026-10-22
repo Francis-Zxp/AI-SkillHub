@@ -33,6 +33,7 @@ mod skillhub_error;
 mod source_governance;
 mod source_identity;
 mod sparse_scope;
+mod update_gate;
 mod update_run;
 
 // Cargo builds `#[cfg(test)]` for the library test harness, which is a separate
@@ -2012,7 +2013,14 @@ fn run_skillhub_sync_blocking(
     let snapshot_refresh = refresh_snapshot_github_sources(&root, &connection);
     write_snapshot_refresh_report(&root, &snapshot_refresh)?;
     write_disabled_child_skills(&root, &connection)?;
-    run_skillhub_script(&root)?;
+    let pending_path = private_state_dir(&root).join("pending-fast-forwards.json");
+    let _ = fs::remove_file(&pending_path);
+    run_skillhub_script_gated(&root, &pending_path)?;
+    // I-5 before exposure: AI tools read a pack's files from its source folder,
+    // so new upstream content is scanned before the branch moves (update_gate).
+    let pending = update_gate::read_pending(&pending_path);
+    let _ = fs::remove_file(&pending_path);
+    gate_pending_fast_forwards(&root, &connection, &pending)?;
     // `git pull` advances HEAD but never widens a sparse cone. Compare every
     // sparse clone with its new HEAD and materialize added Skills before the
     // index is rebuilt; HEAD equality alone does not prove the files arrived.
@@ -2515,17 +2523,133 @@ fn read_disabled_child_skills(root: &Path) -> HashSet<String> {
         .unwrap_or_default()
 }
 
-fn run_skillhub_script(root: &Path) -> Result<(), String> {
-    run_skillhub_script_with_options(root, false)
-}
-
 fn run_skillhub_script_no_pull(root: &Path) -> Result<(), String> {
     run_skillhub_script_with_options(root, true)
+}
+
+/// The full sync's script run: Git sources are fetched, not pulled, and the
+/// fast-forwards they could take are listed in `pending` for update_gate.
+fn run_skillhub_script_gated(root: &Path, pending: &Path) -> Result<(), String> {
+    run_skillhub_script_with_env(
+        root,
+        false,
+        &[
+            ("AI_SKILLHUB_GATED_UPDATES", "1".to_string()),
+            (
+                "AI_SKILLHUB_PENDING_FAST_FORWARDS",
+                pending.display().to_string(),
+            ),
+        ],
+    )
+}
+
+/// Scans what each pending fast-forward would bring in, then moves the branches.
+/// A clean change moves at once. A change that needs a review is recorded as
+/// such, the pack is taken out of every AI tool while its old files are still on
+/// disk, and only then does its branch move; when that withdrawal cannot run
+/// (paused, onboarding, error) the branch stays where it is for a later sync.
+fn gate_pending_fast_forwards(
+    root: &Path,
+    connection: &Connection,
+    pending: &[update_gate::PendingFastForward],
+) -> Result<(), String> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let staging = private_state_dir(root).join("staging");
+    let mut statement = connection
+        .prepare("SELECT id, COALESCE(local_path, '') FROM sources")
+        .map_err(|error| format!("Cannot prepare source query: {error}"))?;
+    let sources = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|error| format!("Cannot read sources: {error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Cannot decode sources: {error}"))?;
+    let same_folder = |a: &Path, b: &str| {
+        let normalize = |value: String| {
+            value
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_lowercase()
+        };
+        normalize(a.display().to_string()) == normalize(b.trim().to_string())
+    };
+    let mut clean = Vec::new();
+    let mut held = Vec::new();
+    for item in pending {
+        let source_id = sources
+            .iter()
+            .find(|(_, path)| same_folder(&item.path, path))
+            .map(|(id, _)| id.clone());
+        let status = match update_gate::scan_delta(&item.path, &item.from, &item.to, &staging) {
+            Ok(report) => {
+                let status = skill_source::probe_security(
+                    &report.status,
+                    report.scanned_files,
+                    &report.findings,
+                    &report.blocking_reasons,
+                )
+                .status;
+                if status != "review" && status != "blocked" {
+                    clean.push(item);
+                    continue;
+                }
+                if let Some(source_id) = &source_id {
+                    record_scan_report(connection, source_id, &report)?;
+                }
+                status
+            }
+            Err(_) => {
+                if let Some(source_id) = &source_id {
+                    source_governance::record_security_scan(
+                        connection, source_id, "review", 0, 0, 0,
+                    )?;
+                }
+                "review".to_string()
+            }
+        };
+        // A repository SkillHub cannot map to a pack keeps its old revision.
+        if source_id.is_some() {
+            held.push(item);
+        } else {
+            let _ = write_audit_event(
+                connection,
+                "source_update_held",
+                "一个来源的更新需要安全复核，但找不到对应的技能包，更新已暂缓",
+                serde_json::json!({ "name": item.name, "status": status }),
+            );
+        }
+    }
+    for item in &clean {
+        let _ = update_gate::fast_forward(&item.path, &item.to);
+    }
+    if !held.is_empty() {
+        let withdrawn = matches!(
+            run_agent_link_script(root, connection),
+            Ok(DeliveryRun::Completed { .. })
+        );
+        if withdrawn {
+            for item in &held {
+                let _ = update_gate::fast_forward(&item.path, &item.to);
+            }
+        }
+    }
+    Ok(())
 }
 
 const SKILLHUB_SCRIPT_FAILED_PREFIX: &str = "同步未完成，但本地来源和未提交内容均未删除。";
 
 fn run_skillhub_script_with_options(root: &Path, no_pull: bool) -> Result<(), String> {
+    run_skillhub_script_with_env(root, no_pull, &[])
+}
+
+fn run_skillhub_script_with_env(
+    root: &Path,
+    no_pull: bool,
+    env: &[(&str, String)],
+) -> Result<(), String> {
     let script = skillhub_script_file(root);
     if !script.exists() {
         return Err(format!("找不到同步脚本：{}", script.display()));
@@ -2538,6 +2662,9 @@ fn run_skillhub_script_with_options(root: &Path, no_pull: bool) -> Result<(), St
     configure_user_data_command(&mut command, root);
     if no_pull {
         command.arg("-NoPull");
+    }
+    for (key, value) in env {
+        command.env(key, value);
     }
     let output = command_output_with_timeout(
         &mut command,
@@ -2584,6 +2711,7 @@ fn run_agent_link_script(root: &Path, connection: &Connection) -> Result<Deliver
         return Err(format!("找不到 AI 工具链接脚本：{}", script.display()));
     }
 
+    scan_new_unscanned_sources(connection)?;
     skill_delivery::materialize_defaults(connection)?;
     let plan = build_agent_delivery_plan(root, connection)?;
     // Rule 1: an inconsistent plan fails closed before any recipient changes.
@@ -21471,6 +21599,30 @@ fn check_security_review(
                 .with_detail(summary)
                 .with_action("review-security", &[("sourceId", source_id)]));
         }
+    }
+    Ok(())
+}
+
+/// Packs that have never been delivered and have no recorded scan (a repository
+/// SkillHub.ps1 just cloned from the config) are scanned before their first
+/// delivery, so the review gate applies to them too (I-5). Packs already delivered
+/// before scans were recorded are left as they are (the 3.3 migration rule).
+fn scan_new_unscanned_sources(connection: &Connection) -> Result<(), String> {
+    source_governance::ensure_schema(connection)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT s.id FROM sources s
+             WHERE NOT EXISTS (SELECT 1 FROM source_security_state ss WHERE ss.source_id = s.id)
+               AND NOT EXISTS (SELECT 1 FROM agent_skill_targets t WHERE t.source_id = s.id)",
+        )
+        .map_err(|error| format!("Cannot prepare new source query: {error}"))?;
+    let ids = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|error| format!("Cannot read new sources: {error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Cannot decode new sources: {error}"))?;
+    for id in ids {
+        scan_unscanned_source(connection, &id).map_err(|error| error.to_string())?;
     }
     Ok(())
 }

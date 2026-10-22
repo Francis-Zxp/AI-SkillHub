@@ -198,6 +198,38 @@ function Stop-ProcessTreeQuietly([System.Diagnostics.Process]$Process) {
   try { $Process.WaitForExit(250) | Out-Null } catch {}
 }
 
+# Gated updates (SkillHub sets AI_SKILLHUB_GATED_UPDATES=1 for a full sync): fetch only and
+# leave the working tree alone. AI tools read a pack's files straight from its source
+# folder, so a pull would expose new upstream content before the security scan. SkillHub
+# scans what changed and fast-forwards afterwards (I-5); the list goes to
+# AI_SKILLHUB_PENDING_FAST_FORWARDS.
+$GatedUpdates = ([string]$env:AI_SKILLHUB_GATED_UPDATES) -eq '1'
+$PendingFastForwards = New-Object System.Collections.Generic.List[object]
+function New-GitResult([int]$ExitCode, [string]$Stdout, [string]$Stderr) {
+  return [PSCustomObject]@{ Label = ''; ExitCode = $ExitCode; TimedOut = $false; Stdout = $Stdout; Stderr = $Stderr }
+}
+function Invoke-SourceUpdate([string]$RepoPath, [string]$Label, [int]$TimeoutMilliseconds) {
+  if (-not $GatedUpdates) {
+    return Invoke-GitCommandWithTimeout @('-C', $RepoPath, 'pull', '--ff-only') $Label $TimeoutMilliseconds
+  }
+  $fetch = Invoke-GitCommandWithTimeout @('-C', $RepoPath, 'fetch', '--quiet') $Label $TimeoutMilliseconds
+  if ($fetch.ExitCode -ne 0) { return $fetch }
+  $head = Invoke-GitCommandWithTimeout @('-C', $RepoPath, 'rev-parse', '--verify', 'HEAD') $Label 15000
+  $upstream = Invoke-GitCommandWithTimeout @('-C', $RepoPath, 'rev-parse', '--verify', '@{upstream}') $Label 15000
+  if ($head.ExitCode -ne 0 -or $upstream.ExitCode -ne 0) {
+    return New-GitResult 1 '' 'No upstream branch to update from.'
+  }
+  $from = $head.Stdout.Trim()
+  $to = $upstream.Stdout.Trim()
+  if ($from -eq $to) { return New-GitResult 0 'Already up to date.' '' }
+  $ancestor = Invoke-GitCommandWithTimeout @('-C', $RepoPath, 'merge-base', '--is-ancestor', $from, $to) $Label 15000
+  if ($ancestor.ExitCode -ne 0) {
+    return New-GitResult 1 '' 'Not possible to fast-forward.'
+  }
+  $PendingFastForwards.Add([PSCustomObject]@{ name = $Label; path = $RepoPath; from = $from; to = $to }) | Out-Null
+  return New-GitResult 0 ("Fetched " + $to.Substring(0, [Math]::Min(8, $to.Length)) + '; applied after the security scan.') ''
+}
+
 function Invoke-GitCommandWithTimeout([string[]]$Arguments, [string]$Label, [int]$TimeoutMilliseconds) {
   $process = $null
   $stdoutTask = $null
@@ -1440,7 +1472,7 @@ foreach ($repo in $ConfiguredRepositoriesForUpdate) {
         Add-RepoUpdateLog ([string]$repo.name) 'pull' 'skipped' 'Git update budget exhausted; deferred by the persistent rotation.'
         continue
       }
-      $gitResult = Invoke-GitCommandWithTimeout @('-C', $target, 'pull', '--ff-only') ([string]$repo.name) $pullTimeout
+      $gitResult = Invoke-SourceUpdate $target ([string]$repo.name) $pullTimeout
       if ($gitResult.ExitCode -eq 0) {
         Add-RepoUpdateLog ([string]$repo.name) 'pull' 'ok' (($gitResult.Stdout + ' ' + $gitResult.Stderr).Trim())
       } elseif ($gitResult.TimedOut) {
@@ -1544,7 +1576,7 @@ if ($Config.autoDiscoverManualRepos -and -not $ReportOnly -and -not $NoPull) {
       Add-RepoUpdateLog $manualRepo.Name 'pull' 'skipped' 'Git update budget exhausted; deferred by the persistent rotation.'
       continue
     }
-    $gitResult = Invoke-GitCommandWithTimeout @('-C', $manualRepo.FullName, 'pull', '--ff-only') $manualRepo.Name $pullTimeout
+    $gitResult = Invoke-SourceUpdate $manualRepo.FullName $manualRepo.Name $pullTimeout
     if ($gitResult.ExitCode -eq 0) {
       Add-RepoUpdateLog $manualRepo.Name 'pull' 'ok' (($gitResult.Stdout + ' ' + $gitResult.Stderr).Trim())
     } elseif ($gitResult.TimedOut) {
@@ -1558,6 +1590,13 @@ if ($Config.autoDiscoverManualRepos -and -not $ReportOnly -and -not $NoPull) {
   if (-not [string]::IsNullOrWhiteSpace($ManualBudgetDeferred)) {
     $NextManualRepository = $ManualBudgetDeferred
   }
+}
+
+if ($GatedUpdates -and -not [string]::IsNullOrWhiteSpace([string]$env:AI_SKILLHUB_PENDING_FAST_FORWARDS)) {
+  Write-JsonUtf8 ([string]$env:AI_SKILLHUB_PENDING_FAST_FORWARDS) ([PSCustomObject]@{
+    version = 1
+    items = $PendingFastForwards.ToArray()
+  }) 4
 }
 
 if (-not $ReportOnly -and -not $NoPull) {
