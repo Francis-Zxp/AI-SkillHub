@@ -424,17 +424,21 @@ fn parse_codex_toml(text: &str) -> ParseOutcome {
 /// `cmd /c <runner> …` → `<runner> …` (§2.5); returns whether it unwrapped.
 pub(crate) fn unwrap_windows_cmd(
     command: String,
-    args: Vec<String>,
+    mut args: Vec<String>,
 ) -> (String, Vec<String>, bool) {
     let is_cmd = command.eq_ignore_ascii_case("cmd") || command.eq_ignore_ascii_case("cmd.exe");
+    // `cmd /c call <runner> …` (a runner path with a space) is the same wrapper.
+    let index = match args.get(1) {
+        Some(word) if word.eq_ignore_ascii_case("call") => 2,
+        _ => 1,
+    };
     if is_cmd
-        && args.len() >= 2
+        && args.len() > index
         && args[0].eq_ignore_ascii_case("/c")
-        && mcp_mutation::is_wrap_family(&args[1])
+        && mcp_mutation::is_wrap_family(&args[index])
     {
-        let mut rest = args;
-        let runner = rest.remove(1);
-        rest.remove(0);
+        let mut rest = args.split_off(index);
+        let runner = rest.remove(0);
         return (runner, rest, true);
     }
     (command, args, false)

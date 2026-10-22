@@ -1023,6 +1023,7 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
                     <label className="mcp-field">
                       <span>{t("mcp.add.cwd")}</span>
                       <input autoComplete="off" onChange={event => setCwd(event.target.value)} placeholder={t("mcp.add.cwdPlaceholder")} spellCheck={false} value={cwd} />
+                      <span className="mcp-field-hint">{t("mcp.add.cwdHint")}</span>
                     </label>
                   )}
                   <label className="mcp-check">

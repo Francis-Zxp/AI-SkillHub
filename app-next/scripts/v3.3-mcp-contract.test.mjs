@@ -538,4 +538,18 @@ test("an unquoted Windows program path with spaces stays one command", () => {
   assert.deepEqual(splitCommandLine("C:\\tools\\uvx.exe mcp-server-fetch"), { command: "C:\\tools\\uvx.exe", args: ["mcp-server-fetch"] });
   assert.deepEqual(normalizeCommand("C:\\Windows\\System32\\cmd.exe", ["/C", "npx.cmd", "-y", "pkg"]), { kind: "ok", command: "npx.cmd", args: ["-y", "pkg"], unwrapped: true });
   assert.equal(normalizeCommand("cmd", ["/c", "powershell", "-c", "x"]).kind, "shell");
+  // `cmd /c call "<runner path with a space>" …` is what SkillHub writes when another argument is quoted too.
+  assert.deepEqual(normalizeCommand("cmd", ["/c", "call", "C:\\Program Files\\nodejs\\npx.cmd", "-y", "pkg", "D:\\My Files\\proj"]), { kind: "ok", command: "C:\\Program Files\\nodejs\\npx.cmd", args: ["-y", "pkg", "D:\\My Files\\proj"], unwrapped: true });
+  assert.equal(normalizeCommand("cmd", ["/c", "call", "powershell", "-c", "x"]).kind, "shell");
+});
+
+test("the working folder field says it is used by Codex only", () => {
+  // Claude Code, Claude Desktop and Cursor have no working folder key: the field must not look universal.
+  for (const file of ["McpAddSheet.tsx", "McpEditDrawer.tsx"]) {
+    const source = mcp[file];
+    const start = source.indexOf('t("mcp.add.cwd")');
+    assert.ok(start >= 0, `${file} has the working folder field`);
+    assert.match(source.slice(start, source.indexOf("</label>", start)), /t\("mcp\.add\.cwdHint"\)/, `${file} explains the field`);
+  }
+  for (const lang of ["zh", "en", "ko"]) assert.match(dictionary(lang).get("mcp.add.cwdHint") ?? "", /Codex/, `${lang} hint names Codex`);
 });

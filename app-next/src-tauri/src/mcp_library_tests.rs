@@ -50,6 +50,7 @@ impl Fixture {
             }],
             private_state_dir: root.join("private"),
             claude_config_dir: None,
+            codex_home: None,
             app_data_dir: Some(home.join("AppData/Roaming")),
             local_app_data_dir: Some(home.join("AppData/Local")),
         };
@@ -2807,4 +2808,596 @@ fn codex_builtin_servers_stay_in_codex_and_passthrough_vars_are_not_keys() {
     assert!(!is_codex_builtin(
         &spec_from_entry(ClientId::Codex, &ordinary).unwrap()
     ));
+    // Projected back into Codex it is still a pass-through, never `env = {…""}`.
+    let ctx = Fixture::new("builtin-projection");
+    let codex = projected_node(
+        ClientId::Codex,
+        &project(&ctx.ctx, "node_repl", &spec, ClientId::Codex).unwrap(),
+        None,
+    )
+    .to_value();
+    assert_eq!(
+        codex["env_vars"],
+        json!(["CODEX_WINDOWS_REGISTERED_CORE", "DOCS_TOKEN"])
+    );
+    assert!(codex.get("env").is_none(), "{codex}");
+}
+
+fn library_server(fixture: &Fixture, name: &str) -> ServerRecord {
+    load_servers(&open_db(&fixture.ctx).unwrap(), false)
+        .unwrap()
+        .into_iter()
+        .find(|server| server.name == name)
+        .unwrap()
+}
+
+fn projected_json(fixture: &Fixture, server: &ServerRecord, client: ClientId) -> JsonValue {
+    let projected = project(&fixture.ctx, &server.name, &server.spec, client).unwrap();
+    projected_node(client, &projected, None).to_value()
+}
+
+/// Codex `env_vars` that forward a non-secret variable (HTTPS_PROXY, Codex's
+/// own CODEX_WINDOWS_REGISTERED_CORE) are references: never an empty literal
+/// in any client, the Codex cell is "on" right after import, an unchanged
+/// edit keeps them, and secret references keep using `env_vars` in Codex
+/// (mineru: `"MINERU_API_TOKEN": "${MINERU_API_TOKEN}"` in Claude Code).
+#[test]
+fn codex_passthrough_vars_are_projected_as_references_not_empty_values() {
+    let fixture = Fixture::new("passthrough");
+    let codex_text = "[mcp_servers.node_repl]\ncommand = \"C:/Users/me/AppData/Local/OpenAI/Codex/runtimes/cua_node/abc/bin/node_repl.exe\"\nenv_vars = [\"CODEX_WINDOWS_REGISTERED_CORE\"]\n\n[mcp_servers.proxied]\ncommand = \"npx\"\nargs = [\"-y\", \"proxied-mcp\"]\nenv_vars = [\"HTTPS_PROXY\"]\n";
+    fs::write(fixture.codex(), codex_text).unwrap();
+    let report = fixture.import();
+    assert!(report.differing.is_empty(), "{:?}", report.differing.len());
+    assert_eq!(fixture.cell("node_repl", ClientId::Codex).state, "on");
+    assert_eq!(fixture.cell("proxied", ClientId::Codex).state, "on");
+
+    let proxied = library_server(&fixture, "proxied");
+    let codex = projected_json(&fixture, &proxied, ClientId::Codex);
+    assert_eq!(codex["env_vars"], json!(["HTTPS_PROXY"]));
+    assert!(codex.get("env").is_none(), "{codex}");
+    assert_eq!(
+        projected_json(&fixture, &proxied, ClientId::ClaudeCode)["env"],
+        json!({"HTTPS_PROXY": "${HTTPS_PROXY}"})
+    );
+    assert_eq!(
+        projected_json(&fixture, &proxied, ClientId::Cursor)["env"],
+        json!({"HTTPS_PROXY": "${env:HTTPS_PROXY}"})
+    );
+    // Claude Desktop has no references: the variable is inherited, and the
+    // pass-through never asks for consent or a key.
+    let desktop = projected_json(&fixture, &proxied, ClientId::ClaudeDesktop);
+    assert!(desktop.get("env").is_none(), "{desktop}");
+    assert_eq!(
+        fixture.cell("proxied", ClientId::ClaudeDesktop).state,
+        "off"
+    );
+
+    // Enabling another client writes the reference, not "".
+    let enable = fixture.write_op(set_cell(
+        &fixture.ctx,
+        McpSetCellRequest {
+            server_id: proxied.id.clone(),
+            client_id: ClientId::ClaudeCode,
+            enabled: true,
+            allow_inline: None,
+            confirm_token: None,
+        },
+    ));
+    done(&enable);
+    assert_eq!(
+        json_file(&fixture.claude())["mcpServers"]["proxied"]["env"],
+        json!({"HTTPS_PROXY": "${HTTPS_PROXY}"})
+    );
+
+    // The edit drawer neither shows it as an empty row nor drops it on save.
+    let detail = get_server(
+        &fixture.ctx,
+        McpGetServerRequest {
+            server_id: proxied.id.clone(),
+        },
+    )
+    .unwrap();
+    assert!(detail.env.is_empty(), "{}", detail.env.len());
+    let mut input = stdio_input("proxied", "npx", &["-y", "proxied-mcp"]);
+    input.display_name = Some("Proxied".to_string());
+    input.env = Some(Vec::new());
+    let saved = fixture.write_op(update_server(
+        &fixture.ctx,
+        McpUpdateRequest {
+            server_id: proxied.id.clone(),
+            input,
+            expected_revision: detail.spec_revision,
+            confirm_token: None,
+        },
+    ));
+    done(&saved);
+    let after = library_server(&fixture, "proxied");
+    assert!(after.spec.without_extras() == proxied.spec.without_extras());
+    assert_eq!(fs::read_to_string(fixture.codex()).unwrap(), codex_text);
+    assert_eq!(fixture.cell("proxied", ClientId::Codex).state, "on");
+
+    // The export keeps the reference too.
+    let export = |format: &str| {
+        export_json(
+            &fixture.ctx,
+            McpExportRequest {
+                server_ids: Some(vec![proxied.id.clone()]),
+                format: format.to_string(),
+            },
+        )
+        .unwrap()
+        .text
+    };
+    assert!(export("codex-toml").contains("env_vars = [\"HTTPS_PROXY\"]"));
+    let json_export = export("mcp-servers");
+    assert!(json_export.contains("${HTTPS_PROXY}"), "{json_export}");
+    assert!(
+        !json_export.contains("\"HTTPS_PROXY\": \"\""),
+        "{json_export}"
+    );
+
+    // A secret reference from Claude Code stays an `env_vars` pass-through in
+    // Codex (the mineru case).
+    let mineru = crate::mcp_json_doc::parse_jsonc_node(
+        r#"{"type":"stdio","command":"uvx","args":["mineru-mcp"],"env":{"MINERU_API_TOKEN":"${MINERU_API_TOKEN}"}}"#,
+    )
+    .unwrap();
+    let spec = spec_from_entry(ClientId::ClaudeCode, &mineru).unwrap();
+    let codex = projected_node(
+        ClientId::Codex,
+        &project(&fixture.ctx, "mineru", &spec, ClientId::Codex).unwrap(),
+        None,
+    )
+    .to_value();
+    assert_eq!(codex["env_vars"], json!(["MINERU_API_TOKEN"]));
+    assert!(codex.get("env").is_none(), "{codex}");
+}
+
+/// Codex honours CODEX_HOME; so does the library. A stale ~/.codex is never
+/// read or written instead.
+#[test]
+fn codex_home_moves_the_codex_column_to_that_folder() {
+    let mut fixture = Fixture::new("codex-home");
+    let custom = fixture.root.join("custom codex");
+    fs::create_dir_all(&custom).unwrap();
+    fs::write(
+        custom.join("config.toml"),
+        "[mcp_servers.context7]\ncommand = \"npx\"\nargs = [\"-y\", \"@upstash/context7-mcp\"]\n",
+    )
+    .unwrap();
+    let stale = "[mcp_servers.stale]\ncommand = \"node\"\nargs = [\"old.js\"]\n";
+    fs::write(fixture.codex(), stale).unwrap();
+    fixture.ctx.mutation.codex_home = Some(custom.clone());
+    fixture.import();
+    let snapshot = fixture.snapshot();
+    assert!(snapshot.servers.iter().all(|server| server.name != "stale"));
+    let codex = snapshot
+        .clients
+        .iter()
+        .find(|client| client.id == ClientId::Codex)
+        .unwrap();
+    assert!(codex.detected && codex.writable);
+    assert_eq!(fixture.cell("context7", ClientId::Codex).state, "on");
+    add(
+        &fixture,
+        stdio_input("memory", "npx", &["-y", "server-memory"]),
+        &[ClientId::Codex],
+    );
+    assert!(fs::read_to_string(custom.join("config.toml"))
+        .unwrap()
+        .contains("[mcp_servers.memory]"));
+    assert_eq!(fs::read_to_string(fixture.codex()).unwrap(), stale);
+
+    // A CODEX_HOME folder that does not exist is "not installed here", never
+    // a fallback to ~/.codex.
+    fixture.ctx.mutation.codex_home = Some(fixture.root.join("missing"));
+    let codex = fixture
+        .snapshot()
+        .clients
+        .into_iter()
+        .find(|client| client.id == ClientId::Codex)
+        .unwrap();
+    assert!(!codex.writable);
+    assert_eq!(fs::read_to_string(fixture.codex()).unwrap(), stale);
+}
+
+/// `[mcp_servers]` entries written as inline tables (and an inline
+/// `mcp_servers = {…}`) are valid Codex config: switching and editing them
+/// works instead of failing every write to that file.
+#[test]
+fn codex_inline_table_entries_can_be_switched_and_edited() {
+    let fixture = Fixture::new("codex-inline");
+    fs::write(
+        fixture.codex(),
+        "model = \"x\"\n\n[mcp_servers]\nfoo = { command = \"npx\", args = [\"-y\", \"foo-mcp\"] }\nbar = { command = \"uvx\", args = [\"bar-mcp\"] }\n\n[other]\nkeep = true\n",
+    )
+    .unwrap();
+    fixture.import();
+    let off = fixture.write_op(set_column(
+        &fixture.ctx,
+        McpSetColumnRequest {
+            client_id: ClientId::Codex,
+            enabled: false,
+            server_ids: None,
+            confirm_token: None,
+        },
+    ));
+    done(&off);
+    let read = |path: &Path| {
+        fs::read_to_string(path)
+            .unwrap()
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap()
+    };
+    let document = read(&fixture.codex());
+    for name in ["foo", "bar"] {
+        assert_eq!(
+            document["mcp_servers"][name]["enabled"].as_bool(),
+            Some(false),
+            "{name}"
+        );
+        assert_eq!(fixture.cell(name, ClientId::Codex).state, "off");
+    }
+    assert_eq!(
+        document["mcp_servers"]["foo"]["args"][1].as_str(),
+        Some("foo-mcp")
+    );
+    assert_eq!(document["model"].as_str(), Some("x"));
+    assert_eq!(document["other"]["keep"].as_bool(), Some(true));
+    let on = fixture.write_op(set_cell(
+        &fixture.ctx,
+        McpSetCellRequest {
+            server_id: fixture.server_id("foo"),
+            client_id: ClientId::Codex,
+            enabled: true,
+            allow_inline: None,
+            confirm_token: None,
+        },
+    ));
+    done(&on);
+    assert_eq!(fixture.cell("foo", ClientId::Codex).state, "on");
+
+    // The whole `mcp_servers` written inline at the top of the file.
+    let root = Fixture::new("codex-inline-root");
+    fs::write(
+        root.codex(),
+        "mcp_servers = { solo = { command = \"npx\", args = [\"-y\", \"solo-mcp\"] } }\nmodel = \"x\"\n",
+    )
+    .unwrap();
+    root.import();
+    let disable = root.write_op(set_cell(
+        &root.ctx,
+        McpSetCellRequest {
+            server_id: root.server_id("solo"),
+            client_id: ClientId::Codex,
+            enabled: false,
+            allow_inline: None,
+            confirm_token: None,
+        },
+    ));
+    done(&disable);
+    let document = read(&root.codex());
+    assert_eq!(
+        document["mcp_servers"]["solo"]["enabled"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(document["model"].as_str(), Some("x"));
+    assert_eq!(root.cell("solo", ClientId::Codex).state, "off");
+}
+
+/// `.mcp.json` written from 高级 in the add sheet: SkillHub keeps updating
+/// and removing the entries it wrote there, and reports (never silently
+/// skips) the ones someone changed since.
+#[test]
+fn team_shared_mcp_json_entries_written_by_skillhub_are_updated_and_removed() {
+    let fixture = Fixture::new("team-file");
+    fixture.import();
+    let add_to_project = |name: &str| {
+        let package = format!("{name}-mcp");
+        let outcome = fixture.write_op(add_servers(
+            &fixture.ctx,
+            McpAddRequest {
+                candidates: vec![McpAddCandidate {
+                    input: stdio_input(name, "npx", &["-y", package.as_str()]),
+                    on_conflict: None,
+                }],
+                client_ids: vec![ClientId::ClaudeCode],
+                placement: Some(McpPlacement {
+                    scope: Scope::Project,
+                    workspace_id: Some("ws-paper".to_string()),
+                }),
+                paste_handle: None,
+                confirm_token: None,
+            },
+        ));
+        done(&outcome);
+    };
+    add_to_project("memory");
+    add_to_project("fetch");
+    let team_file = fixture.workspace().join(".mcp.json");
+    let team = || fs::read_to_string(&team_file).unwrap();
+    assert!(team().contains("memory-mcp") && team().contains("fetch-mcp"));
+
+    let edit = |name: &str, args: &[&str]| {
+        let id = fixture.server_id(name);
+        let detail = get_server(
+            &fixture.ctx,
+            McpGetServerRequest {
+                server_id: id.clone(),
+            },
+        )
+        .unwrap();
+        fixture.write_op(update_server(
+            &fixture.ctx,
+            McpUpdateRequest {
+                server_id: id,
+                input: stdio_input(name, "npx", args),
+                expected_revision: detail.spec_revision,
+                confirm_token: None,
+            },
+        ))
+    };
+    // Unchanged since SkillHub wrote it: the edit reaches the file.
+    done(&edit("memory", &["-y", "memory-mcp", "--port", "7"]));
+    assert!(team().contains("--port"));
+
+    // Changed by a teammate: kept as it is, and the result says so.
+    let mut shared = json_file(&team_file);
+    shared["mcpServers"]["fetch"]["args"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("--theirs"));
+    fs::write(&team_file, serde_json::to_string_pretty(&shared).unwrap()).unwrap();
+    let outcome = edit("fetch", &["-y", "fetch-mcp", "--mine"]);
+    let (_, results, _) = done(&outcome);
+    assert!(
+        results
+            .iter()
+            .any(|result| result.skipped_reason.as_deref() == Some("team-shared-file")),
+        "{}",
+        serde_json::to_string(&outcome).unwrap()
+    );
+    assert!(team().contains("--theirs") && !team().contains("--mine"));
+
+    let remove = |name: &str| {
+        let id = fixture.server_id(name);
+        let request = |token: Option<String>| McpRemoveRequest {
+            server_id: id.clone(),
+            from: McpRemoveFrom::Library,
+            delete_env_vars: None,
+            confirm_token: token,
+        };
+        let asked = fixture.write_op(remove_server(&fixture.ctx, request(None)));
+        let token = confirmation(&asked).confirm_token.clone();
+        fixture.write_op(remove_server(&fixture.ctx, request(Some(token))))
+    };
+    done(&remove("memory"));
+    assert!(json_file(&team_file)["mcpServers"].get("memory").is_none());
+    let removed = remove("fetch");
+    let (_, results, _) = done(&removed);
+    assert!(results
+        .iter()
+        .any(|result| result.skipped_reason.as_deref() == Some("team-shared-file")));
+    assert!(team().contains("--theirs"));
+}
+
+/// A key in an imported URL's path (`…/mcp/sk-…/sse`) is a secret like one in
+/// the query: hidden in the drawer, the export and the test preview, and
+/// other clients need consent first (I3, I6). Servers imported before keep
+/// working in the client the URL came from.
+#[test]
+fn imported_url_with_key_in_path_is_masked_and_needs_consent_elsewhere() {
+    assert_eq!(
+        masked_url("https://u:p@h.test/a/ghp_abcdefghijkl/b?x=1"),
+        format!("https://{SECRET_MASK}@h.test/a/{SECRET_MASK}/b?{SECRET_MASK}")
+    );
+    assert_eq!(
+        masked_url("https://h.test/mcp/sse"),
+        "https://h.test/mcp/sse"
+    );
+    let fixture = Fixture::new("url-path-secret");
+    fs::write(
+        fixture.cursor(),
+        r#"{"mcpServers":{"zap":{"url":"https://actions.example.test/mcp/sk-ak-path-secret-888/sse"}}}"#,
+    )
+    .unwrap();
+    fixture.import();
+    let id = fixture.server_id("zap");
+    let shown = format!("https://actions.example.test/mcp/{SECRET_MASK}/sse");
+    let detail = get_server(
+        &fixture.ctx,
+        McpGetServerRequest {
+            server_id: id.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(detail.url.as_deref(), Some(shown.as_str()));
+    let export = export_json(
+        &fixture.ctx,
+        McpExportRequest {
+            server_ids: None,
+            format: "mcp-servers".to_string(),
+        },
+    )
+    .unwrap();
+    assert_eq!(export.masked_secret_count, 1);
+    let preview = crate::mcp_probe::test_preview(&fixture.ctx, &id).unwrap();
+    for text in [
+        serde_json::to_string(&detail).unwrap(),
+        export.text.clone(),
+        serde_json::to_string(&preview).unwrap(),
+    ] {
+        assert!(!text.contains("path-secret-888"), "{text}");
+    }
+    assert_eq!(fixture.cell("zap", ClientId::Cursor).state, "on");
+    let claude = fixture.cell("zap", ClientId::ClaudeCode);
+    assert_eq!(
+        (claude.state.as_str(), claude.reason.as_deref()),
+        ("blocked", Some("needs-inline-consent"))
+    );
+    let asked = fixture.write_op(set_cell(
+        &fixture.ctx,
+        McpSetCellRequest {
+            server_id: id.clone(),
+            client_id: ClientId::ClaudeCode,
+            enabled: true,
+            allow_inline: None,
+            confirm_token: None,
+        },
+    ));
+    assert_eq!(confirmation(&asked).kinds, ["inline-secret"]);
+    assert!(!serde_json::to_string(&asked)
+        .unwrap()
+        .contains("path-secret-888"));
+
+    // Imported before this rule: no client recorded. The client the URL came
+    // from still counts as consented; no other client does.
+    let connection = open_db(&fixture.ctx).unwrap();
+    let mut legacy = library_server(&fixture, "zap");
+    legacy.spec.secret_arg_clients.clear();
+    save_server(&connection, &legacy).unwrap();
+    assert_eq!(fixture.cell("zap", ClientId::Cursor).state, "on");
+    assert_eq!(fixture.cell("zap", ClientId::ClaudeCode).state, "blocked");
+}
+
+/// On Windows the client quotes every argument with a space; with a runner
+/// path that has a space too, `cmd /c` would strip the outer quotes and break
+/// the line. SkillHub writes `cmd /c call "<path>" …` for that case, and
+/// reads it back as the same server.
+#[test]
+fn absolute_runner_with_a_space_is_wrapped_so_cmd_keeps_the_quotes() {
+    let fixture = Fixture::new("call-wrap");
+    let runner = r"C:\Program Files\nodejs\npx.cmd";
+    let folder = r"D:\My Files\proj";
+    let mut spec = McpServerSpec::empty(Transport::Stdio);
+    spec.command = Some(runner.to_string());
+    spec.args = ["-y", "@modelcontextprotocol/server-filesystem", folder]
+        .iter()
+        .map(|value| SpecArg {
+            value: value.to_string(),
+            secret: false,
+        })
+        .collect();
+    let server = ServerRecord {
+        id: "mcps-call".to_string(),
+        name: "filesystem".to_string(),
+        display_name: String::new(),
+        spec: spec.clone(),
+        spec_revision: 1,
+        source: McpServerSource::Manual,
+        meta: json!({}),
+        test: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+        deleted_at: None,
+    };
+    for client in [ClientId::ClaudeCode, ClientId::ClaudeDesktop] {
+        let entry = projected_json(&fixture, &server, client);
+        assert_eq!(entry["command"], "cmd");
+        assert_eq!(
+            entry["args"],
+            json!([
+                "/c",
+                "call",
+                runner,
+                "-y",
+                "@modelcontextprotocol/server-filesystem",
+                folder
+            ])
+        );
+    }
+    // No other quoted argument: the plain form keeps working as before.
+    let mut plain = server.clone();
+    plain.spec.args.pop();
+    assert_eq!(
+        projected_json(&fixture, &plain, ClientId::ClaudeCode)["args"],
+        json!([
+            "/c",
+            runner,
+            "-y",
+            "@modelcontextprotocol/server-filesystem"
+        ])
+    );
+    // The written form is the same server: import, semantic compare and the
+    // `cmd` validator all read `/c call <runner>` as the wrapper.
+    let args = |values: &[&str]| {
+        values
+            .iter()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+    };
+    let written = args(&["/c", "call", runner, "-y", "pkg", folder]);
+    assert!(engine::validate_command_with_args("cmd", &written).is_ok());
+    assert_eq!(
+        mcp_paste::unwrap_windows_cmd("cmd".to_string(), written),
+        (runner.to_string(), args(&["-y", "pkg", folder]), true)
+    );
+    for values in [
+        &["/c", "call"][..],
+        &["/c", "call", "powershell", "-c", "x"][..],
+    ] {
+        assert!(engine::validate_command_with_args("cmd", &args(values)).is_err());
+    }
+}
+
+/// Removing a server leaves it in a read-only file; importing it again then
+/// re-creates the name under a new record. Undoing the removal can no longer
+/// work: it is not offered, and an attempt stops before any write instead of
+/// failing on the database every time.
+#[test]
+fn undo_of_a_removal_is_refused_after_an_import_reuses_the_name() {
+    let fixture = Fixture::new("undo-name-reused");
+    let jsonc = "{\n  // mine\n  \"mcpServers\": {\"memory\": {\"command\": \"npx\", \"args\": [\"-y\", \"server-memory\"]}}\n}\n";
+    fs::write(fixture.cursor(), jsonc).unwrap();
+    fixture.import();
+    let old_id = fixture.server_id("memory");
+    let request = |token: Option<String>| McpRemoveRequest {
+        server_id: old_id.clone(),
+        from: McpRemoveFrom::Library,
+        delete_env_vars: None,
+        confirm_token: token,
+    };
+    let asked = fixture.write_op(remove_server(&fixture.ctx, request(None)));
+    let token = confirmation(&asked).confirm_token.clone();
+    let removed = fixture.write_op(remove_server(&fixture.ctx, request(Some(token))));
+    let (operation_id, _, undo_token) = done(&removed);
+    let (operation_id, undo_token) = (operation_id.clone(), undo_token.clone().unwrap());
+    import_from_clients(
+        &fixture.ctx,
+        McpImportRequest {
+            reason: "user".to_string(),
+            client_ids: None,
+        },
+    )
+    .unwrap();
+    let new_id = fixture.server_id("memory");
+    assert_ne!(new_id, old_id);
+
+    let entries = history(&fixture.ctx, McpHistoryRequest::default()).unwrap();
+    let entry = entries
+        .iter()
+        .find(|entry| entry.operation_id == operation_id)
+        .unwrap();
+    assert!(!entry.undo_available);
+    assert_eq!(
+        entry.undo_unavailable_reason.as_deref(),
+        Some("name-reused")
+    );
+    prepare_write(&fixture.ctx).unwrap();
+    let error = undo(&fixture.ctx, McpUndoRequest { undo_token }).unwrap_err();
+    assert_eq!(error.code, "undo-unavailable");
+    let error = rollback(
+        &fixture.ctx,
+        McpRollbackRequest {
+            operation_id: Some(operation_id),
+            legacy_snapshot_id: None,
+            confirm_token: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "undo-unavailable");
+    let snapshot = fixture.snapshot();
+    assert_eq!(snapshot.servers.len(), 1);
+    assert_eq!(snapshot.servers[0].id, new_id);
+    assert_eq!(fs::read_to_string(fixture.cursor()).unwrap(), jsonc);
 }

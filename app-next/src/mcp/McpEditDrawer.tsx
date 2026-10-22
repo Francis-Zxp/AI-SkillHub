@@ -418,6 +418,7 @@ export function McpEditDrawer(props: Props) {
                   <label className="mcp-field">
                     <span>{t("mcp.add.cwd")}</span>
                     <input autoComplete="off" onChange={event => patch({ cwd: event.target.value })} placeholder={t("mcp.add.cwdPlaceholder")} spellCheck={false} value={form.cwd} />
+                    <span className="mcp-field-hint">{t("mcp.add.cwdHint")}</span>
                   </label>
                 </>
               ) : (

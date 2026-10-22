@@ -151,7 +151,9 @@ export type CommandCheck =
 export function normalizeCommand(command: string, args: readonly string[]): CommandCheck {
   const stem = fileStem(command);
   if (stem === "cmd") {
-    const [flag, runner, ...rest] = args;
+    // `cmd /c call <runner> …` is the same wrapper (written for a runner path with a space).
+    const [flag, ...after] = args;
+    const [runner, ...rest] = after[0]?.toLowerCase() === "call" ? after.slice(1) : after;
     if (flag && flag.toLowerCase() === "/c" && runner && WINDOWS_RUNNER_FAMILY.has(fileStem(runner))) {
       return { kind: "ok", command: runner, args: rest, unwrapped: true };
     }

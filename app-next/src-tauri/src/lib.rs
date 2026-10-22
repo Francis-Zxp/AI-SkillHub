@@ -5311,6 +5311,7 @@ async fn scan_mcp_connections() -> Result<mcp_center::McpInventory, String> {
             platform: Some(std::env::consts::OS.to_string()),
             claude_config_dir: context.claude_config_dir.clone(),
             claude_desktop_dir: Some(context.claude_desktop_dir()),
+            codex_home: context.codex_home.clone(),
         }))
     })
     .await
@@ -5330,6 +5331,7 @@ fn mcp_recipe_context() -> Result<mcp_recipes::RecipeContext, String> {
         home_dir: resolve_mcp_home_dir()?,
         local_app_data,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
+        mcp: mcp_mutation_context()?,
     })
 }
 
@@ -5437,6 +5439,7 @@ fn mcp_mutation_context() -> Result<mcp_mutation::McpMutationContext, String> {
         registered_workspaces,
         private_state_dir: private_state_dir(&root),
         claude_config_dir: resolve_claude_config_dir(),
+        codex_home: resolve_codex_home(),
         app_data_dir: std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute()),
@@ -5450,13 +5453,23 @@ fn mcp_mutation_context() -> Result<mcp_mutation::McpMutationContext, String> {
 /// environment is stale after a user change, from HKCU\Environment. Registry
 /// reads only; no child process.
 fn resolve_claude_config_dir() -> Option<PathBuf> {
-    let raw = std::env::var("CLAUDE_CONFIG_DIR")
+    resolve_user_dir_variable("CLAUDE_CONFIG_DIR")
+}
+
+/// `CODEX_HOME` the same way: Codex reads `config.toml` from there instead of
+/// `~/.codex`, so the MCP library must read and write that file.
+fn resolve_codex_home() -> Option<PathBuf> {
+    resolve_user_dir_variable("CODEX_HOME")
+}
+
+fn resolve_user_dir_variable(name: &str) -> Option<PathBuf> {
+    let raw = std::env::var(name)
         .ok()
         .filter(|value| !value.trim().is_empty())
         .or_else(|| {
             use mcp_secrets::EnvStore;
             mcp_secrets::RegistryEnvStore
-                .get("CLAUDE_CONFIG_DIR")
+                .get(name)
                 .ok()
                 .flatten()
                 .filter(|value| !value.trim().is_empty())
