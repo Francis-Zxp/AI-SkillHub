@@ -335,14 +335,16 @@ test("search matches only name, display name, runner, subject and host", () => {
 });
 
 test("column stats and one-click cell intents", () => {
-  const cells = states => states.map((state, index) => ({ clientId: ["codex", "claude-code", "claude-desktop", "cursor"][index], state, presentInFile: state === "on", disabledInFile: false, outOfDate: false, windowsFixAvailable: false, projectCount: 0 }));
+  const cells = states => states.map((state, index) => ({ clientId: ["codex", "claude-code", "claude-desktop", "cursor"][index], state, presentInFile: state === "on", disabledInFile: false, desiredEnabled: state === "on" || state === "error", outOfDate: false, windowsFixAvailable: false, projectCount: 0 }));
   const rows = [row("a", { cells: cells(["on", "off", "unsupported", "off"]) }), row("b", { cells: cells(["off", "on", "off", "error"]) })];
   assert.deepEqual(columnStats(rows, "codex"), { on: 1, total: 2, enableable: 1, enableableIds: ["id-b"], onIds: ["id-a"] });
   assert.equal(columnStats(rows, "claude-desktop").enableable, 1);
   assert.deepEqual(cellIntent(rows[0].cells[0]), { kind: "toggle", enabled: false });
   assert.deepEqual(cellIntent(rows[0].cells[1]), { kind: "toggle", enabled: true });
+  // A retry re-applies the library's desired state, whatever the file still holds.
   assert.deepEqual(cellIntent(rows[1].cells[3]), { kind: "retry", enabled: true });
-  assert.deepEqual(cellIntent({ ...rows[1].cells[3], presentInFile: true }), { kind: "retry", enabled: false });
+  assert.deepEqual(cellIntent({ ...rows[1].cells[3], presentInFile: true }), { kind: "retry", enabled: true });
+  assert.deepEqual(cellIntent({ ...rows[1].cells[3], presentInFile: true, desiredEnabled: false }), { kind: "retry", enabled: false });
   assert.deepEqual(cellIntent({ ...rows[0].cells[2] }), { kind: "none" });
   assert.deepEqual(cellIntent({ ...rows[0].cells[2], state: "blocked", reason: "needs-inline-consent" }), { kind: "consent" });
   assert.deepEqual(cellIntent({ ...rows[0].cells[2], state: "changed-outside" }), { kind: "resolve" });

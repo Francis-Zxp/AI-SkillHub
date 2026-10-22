@@ -512,8 +512,10 @@ export type McpCell = {
   state: McpCellState;
   reason?: McpCellReason;
   errorMessage?: string;                        // secret-free zh fallback for state "error"
+  errorCode?: McpErrorCode;                     // state "error": code of the failed write, shown in the UI language
   presentInFile: boolean;
   disabledInFile: boolean;                      // codex: entry present with enabled = false
+  desiredEnabled: boolean;                      // the library's wanted state for this client; a retry re-applies it
   outOfDate: boolean;                           // on, but file holds an older projection SkillHub wrote → silent resync offered
   windowsFixAvailable: boolean;                 // claude-*: npx-family entry written without cmd /c
   projectCount: number;                         // project/local bindings of this server in this client
@@ -701,7 +703,7 @@ export type McpWriteOutcome =
   | { kind: "done"; operationId: string; undoToken: string | null; summary: McpOperationSummary;
       results: McpClientResult[]; generation: number }
   | { kind: "needs-confirmation"; confirmation: McpConfirmation }
-  | { kind: "noop"; reason: "already-in-state" | "nothing-selected" };
+  | { kind: "noop"; reason: "already-in-state" | "nothing-selected" | "missing-secret" }; // missing-secret: mcp_set_cell only
 
 // ---------- requests ----------
 export type McpEmptyRequest = Record<string, never>;
@@ -1226,7 +1228,7 @@ For each (server, client) at user scope, with P = `project(spec, client, consent
 1. Client not writable: `readonly` (reason from the registry).
 2. `project()` returns Unsupported(transport or name): `unsupported`.
 3. A secret is needed and not consented for this client: `blocked: needs-inline-consent`. (A missing **value** does not block a write: references still work once the user sets the key. It shows as `missingSecretCount` / issue `missing-secret`.)
-4. `last_error_code != ''`: `error: write-failed` ("写入失败，点按重试"; clicking retries the same desired state).
+4. `last_error_code != ''`: `error: write-failed` ("写入失败，点按重试"; clicking retries the same desired state, `desiredEnabled`, whatever the file holds; `errorCode` carries `last_error_code`).
 5. `enabled` and F is none: `changed-outside: entry-removed-outside`.
 6. Not `enabled`, F exists, JSON client: `changed-outside: entry-added-outside`. For Codex, F with `enabled=false` is `off` with `disabledInFile`.
 7. `enabled` and F exists:

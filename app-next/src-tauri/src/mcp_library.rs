@@ -2010,8 +2010,11 @@ pub(crate) struct McpCell {
     reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error_message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_code: Option<String>,
     present_in_file: bool,
     disabled_in_file: bool,
+    desired_enabled: bool,
     out_of_date: bool,
     windows_fix_available: bool,
     project_count: usize,
@@ -2954,13 +2957,18 @@ struct CellInput<'a> {
 fn compute_cell(ctx: &McpLibraryContext, key: &[u8; 32], input: CellInput<'_>) -> McpCell {
     let client = input.state.client;
     let entry = input.state.entry(&input.server.name);
+    // The library's wanted state, sent on every cell: a retry after a failed
+    // write re-applies it instead of guessing from the file (§4.6 rule 4).
+    let enabled = input.row.is_some_and(|row| row.enabled);
     let mut cell = McpCell {
         client_id: client,
         state: "off".to_string(),
         reason: None,
         error_message: None,
+        error_code: None,
         present_in_file: entry.is_some(),
         disabled_in_file: client == ClientId::Codex && entry.is_some_and(codex_disabled),
+        desired_enabled: enabled,
         out_of_date: false,
         windows_fix_available: false,
         project_count: input.project_count,
@@ -2999,10 +3007,10 @@ fn compute_cell(ctx: &McpLibraryContext, key: &[u8; 32], input: CellInput<'_>) -
             return cell;
         }
     };
-    let enabled = input.row.is_some_and(|row| row.enabled);
     if let Some(row) = input.row.filter(|row| !row.last_error_code.is_empty()) {
         set(&mut cell, "error", Some("write-failed"));
         cell.error_message = Some(row.last_error_message.clone());
+        cell.error_code = Some(row.last_error_code.clone());
         return cell;
     }
     match (enabled, entry) {
@@ -5241,6 +5249,9 @@ pub(crate) fn set_cell(
     );
     match decision {
         CellDecision::Noop => return Ok(McpWriteOutcome::noop("already-in-state")),
+        // A missing key is named, so the page can open the key editor instead
+        // of leaving the click unanswered.
+        CellDecision::Skip("missing-secret") => return Ok(McpWriteOutcome::noop("missing-secret")),
         CellDecision::Skip(_) => return Ok(McpWriteOutcome::noop("nothing-selected")),
         decision => push_decision(
             &mut plan,

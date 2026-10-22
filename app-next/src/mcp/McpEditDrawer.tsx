@@ -39,6 +39,8 @@ import type { AddSubmitResult } from "./McpAddSheet";
 type Props = {
   serverId: string;
   focus?: "secret";
+  /** Changes with every "fill in the key" request, so an open drawer focuses the key again. */
+  focusKey?: number;
   snapshot: McpLibrarySnapshot;
   pending: ReadonlySet<string>;
   onClose: () => void;
@@ -95,7 +97,7 @@ function storageText(secret: McpSecretStatus) {
 }
 
 export function McpEditDrawer(props: Props) {
-  const { serverId, focus, snapshot, pending, onClose } = props;
+  const { serverId, focus, focusKey, snapshot, pending, onClose } = props;
   const [detail, setDetail] = useState<McpServerDetail | null>(null);
   const [loadError, setLoadError] = useState("");
   const [form, setForm] = useState<Form | null>(null);
@@ -116,19 +118,35 @@ export function McpEditDrawer(props: Props) {
 
   const row = snapshot.servers.find(item => item.id === serverId) ?? null;
   const clients = useMemo(() => snapshot.clients.filter(client => client.detected || client.enabledCount > 0), [snapshot.clients]);
+  // The latest edit state, read when a reload resolves (the inputs stay editable while it runs).
+  const editState = useRef({ form, initialKey, newSecrets });
+  editState.current = { form, initialKey, newSecrets };
 
-  async function load(reasonNotice = "") {
+  /**
+   * `keepEdits` (after a key was saved): unsaved form edits and new key rows stay as they are, and
+   * only the stored parts refresh (key status, revision). If the stored command, address or
+   * variables changed meanwhile, the form reloads with the revision notice instead, so the next
+   * save never overwrites that change unseen.
+   */
+  async function load(reasonNotice = "", keepEdits = false) {
     const seq = ++loadSeq.current;
     try {
       const next = await mcpApi.getServer(serverId);
       if (seq !== loadSeq.current) return;
       setDetail(next);
       const nextForm = formFrom(next);
-      setForm(nextForm);
-      setInitialKey(formKey(nextForm));
-      setNewSecrets([]);
+      const nextKey = formKey(nextForm);
       setLoadError("");
-      setNotice(reasonNotice);
+      const current = editState.current;
+      const editing = Boolean(current.form && (formKey(current.form) !== current.initialKey || current.newSecrets.length > 0));
+      if (keepEdits && editing && nextKey === current.initialKey) {
+        // Nothing the form shows changed on the server: keep the user's edits.
+      } else {
+        setForm(nextForm);
+        setInitialKey(nextKey);
+        setNewSecrets([]);
+        setNotice(keepEdits && editing ? t("mcp.err.revision-conflict") : reasonNotice);
+      }
       if (focus === "secret") {
         const missing = next.secrets.filter(secret => !secret.present).map(secret => secret.name);
         if (missing.length > 0) setReplacing(current => ({ ...current, ...Object.fromEntries(missing.map(name => [name, true])) }));
@@ -156,7 +174,7 @@ export function McpEditDrawer(props: Props) {
 
   useEffect(() => {
     if (focus === "secret" && detail) window.requestAnimationFrame(() => firstSecretRef.current?.focus());
-  }, [focus, detail]);
+  }, [focus, focusKey, detail]);
 
   const dirty = Boolean(form && (formKey(form) !== initialKey || newSecrets.length > 0));
   const transportChanged = Boolean(detail && form && form.transport !== detail.transport);
@@ -284,7 +302,8 @@ export function McpEditDrawer(props: Props) {
       });
       if (outcome.status === "done") {
         setReplacing(current => ({ ...current, [secret.name]: false }));
-        await load();
+        // Saving a key never throws away unsaved edits elsewhere in the drawer.
+        await load("", true);
       } else if (outcome.status === "failed") {
         setSecretErrors(current => ({ ...current, [secret.name]: errorText(outcome.error, t, clients) }));
       }
