@@ -406,6 +406,10 @@ mod tests {
             "Updating dd23dc2..7a8b9a7\nFast-forward"
         ));
         assert!(pull_message_moved_head("更新 dd23dc2..7a8b9a7 快进"));
+        // SkillHub.ps1's gated fetch (update_gate applies it after the scan).
+        assert!(pull_message_moved_head(
+            "Fetched dd23dc2a..7a8b9a7c; applied after the security scan."
+        ));
         assert!(!pull_message_moved_head("Already up to date."));
         assert!(!pull_message_moved_head("已经是最新的。"));
         assert!(!pull_message_moved_head("see ../shared or v1.2..v1.3"));

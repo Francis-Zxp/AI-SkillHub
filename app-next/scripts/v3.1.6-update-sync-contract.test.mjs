@@ -90,7 +90,8 @@ test("full sync publishes once while local mutations still generate parents befo
   const localSync = backend.slice(localStart, localEnd);
   assert.ok(fullStart >= 0 && fullEnd > fullStart);
   assert.ok(localStart >= 0 && localEnd > localStart);
-  assert.ok(fullSync.indexOf("run_skillhub_script(&root)") < fullSync.indexOf("finalize_agent_skill_delivery"));
+  assert.ok(fullSync.indexOf("run_skillhub_script_gated(&root") >= 0);
+  assert.ok(fullSync.indexOf("run_skillhub_script_gated(&root") < fullSync.indexOf("finalize_agent_skill_delivery"));
   assert.doesNotMatch(fullSync, /run_skillhub_script_no_pull|plan_or_write_router_hubs|run_diagnostics_export_script/);
   assert.match(fullSync, /sync_skill_conflict_dispatchers\(&root, &connection\)\?;/);
   assert.ok(localSync.indexOf("plan_or_write_router_hubs") < localSync.indexOf("run_skillhub_script_no_pull"));
@@ -98,13 +99,18 @@ test("full sync publishes once while local mutations still generate parents befo
   assert.doesNotMatch(localSync, /if let Ok\(report\) = plan_or_write_router_hubs/);
   // v3.2.8: a pull never widens a sparse cone. Scope reconciliation must run
   // after the Git pass, and a widened tree must rebuild parents and the index.
-  const pull = fullSync.indexOf("run_skillhub_script(&root)");
+  // v3.3.1: the Git pass only fetches; update_gate scans what changed and
+  // fast-forwards before scope reconciliation reads the new trees (I-5).
+  const pull = fullSync.indexOf("run_skillhub_script_gated(&root");
+  const gate = fullSync.indexOf("gate_pending_fast_forwards(&root, &connection, &pending)");
   const scope = fullSync.indexOf("reconcile_sparse_source_scopes(&root)");
   const rebuild = fullSync.indexOf("reconcile_agent_skill_delivery(&root, &connection, false, false)");
-  assert.ok(pull >= 0 && scope > pull, "scope reconciliation follows the pull");
+  assert.ok(pull >= 0 && gate > pull, "the gate follows the fetch");
+  assert.ok(scope > gate, "scope reconciliation follows the gated fast-forwards");
   assert.ok(rebuild > scope, "a changed scope rebuilds routers, catalog and SQLite");
   assert.match(fullSync, /if scope_report\.changed_files\(\)/);
-  assert.match(fullSync, /record_update_round\(&root, &scope_report, continue_run\)/);
+  assert.match(fullSync, /\|\| gate\.applied > 0/, "a moved branch also rebuilds the index");
+  assert.match(fullSync, /record_update_round\(&root, &scope_report, continue_run, &gate\.not_applied\)/);
 });
 
 test("source updates preserve dirty work and clear stale version comparisons", () => {

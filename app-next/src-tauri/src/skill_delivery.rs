@@ -1334,6 +1334,10 @@ pub(crate) struct SharedPlan {
     pub path: PathBuf,
     pub action: Option<RecipientAction>,
     pub names: Vec<String>,
+    /// Codex and Coze both uninstalled but still taken over: the SkillHub
+    /// entries the user removed, which Rust deletes (`prune_shared`). Kept out
+    /// of `names`, which PowerShell reads as the entries the folder holds.
+    pub prune: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1570,10 +1574,22 @@ pub(crate) fn compute_targets_plan(
             },
         });
     }
-    let shared = evidence.real_shared.then(|| SharedPlan {
-        path: shared_path.unwrap_or_default(),
-        action: Some(codex_action),
-        names: codex_names,
+    let shared = evidence.real_shared.then(|| {
+        let path = shared_path.unwrap_or_default();
+        let prune = if codex_action == RecipientAction::Skip
+            && takeover_enabled(takeover, "codex")
+            && path.is_dir()
+        {
+            names_removed_for_agent("codex", units, targets)
+        } else {
+            Vec::new()
+        };
+        SharedPlan {
+            path,
+            action: Some(codex_action),
+            names: codex_names,
+            prune,
+        }
     });
     TargetsPlan {
         union: union.to_vec(),
@@ -1770,6 +1786,9 @@ pub(crate) fn fingerprint_lines(
             shared.action.map(RecipientAction::as_str).unwrap_or("none"),
             shared.names.join("|")
         ));
+        if !shared.prune.is_empty() {
+            lines.push(format!("shared-prune:{}", shared.prune.join("|")));
+        }
     }
     lines
 }
@@ -3695,6 +3714,45 @@ mod tests {
             .find(|r| r.id == "workbuddy")
             .unwrap();
         assert_eq!(workbuddy.action, RecipientAction::Skip);
+    }
+
+    #[test]
+    fn the_shared_folder_prunes_removed_entries_when_codex_and_coze_are_both_gone() {
+        let folder =
+            std::env::temp_dir().join(format!("skillhub-shared-prune-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&folder).unwrap();
+        let units = vec![unit("u1", "alpha", true), unit("u2", "beta", true)];
+        let union = vec!["alpha".to_string(), "beta".to_string()];
+        let targets = BTreeMap::from([row("u1", "codex", false), row("u2", "codex", true)]);
+        let takeover = takeover_of(DELIVERABLE_AGENTS);
+        let mut gone = evidence(true);
+        gone.installed.insert("codex", false);
+        gone.installed.insert("coze", false);
+        gone.paths.insert("coze", folder.clone());
+        gone.paths.insert("codex", folder.clone());
+        let plan = compute_targets_plan(&union, &units, &targets, &takeover, &gone);
+        let shared = plan.shared.as_ref().unwrap();
+        assert_eq!(shared.action, Some(RecipientAction::Skip));
+        assert_eq!(shared.prune, vec!["alpha".to_string()]);
+        // PowerShell reads `names` as what the folder holds: it stays empty.
+        assert!(shared.names.is_empty());
+        assert!(validate_targets_plan(&plan).is_ok());
+        assert!(fingerprint_lines(false, "done", &takeover, &plan)
+            .contains(&"shared-prune:alpha".to_string()));
+        // Either tool still installed: the group delivers, nothing is pruned.
+        gone.installed.insert("coze", true);
+        let plan = compute_targets_plan(&union, &units, &targets, &takeover, &gone);
+        let shared = plan.shared.as_ref().unwrap();
+        assert_eq!(shared.action, Some(RecipientAction::Deliver));
+        assert!(shared.prune.is_empty());
+        // Takeover off releases instead; no folder left means nothing to prune.
+        gone.installed.insert("coze", false);
+        let released = takeover_of(&["claude"]);
+        let plan = compute_targets_plan(&union, &units, &targets, &released, &gone);
+        assert!(plan.shared.as_ref().unwrap().prune.is_empty());
+        fs::remove_dir_all(&folder).unwrap();
+        let plan = compute_targets_plan(&union, &units, &targets, &takeover, &gone);
+        assert!(plan.shared.as_ref().unwrap().prune.is_empty());
     }
 
     #[test]

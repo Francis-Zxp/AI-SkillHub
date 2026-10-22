@@ -227,7 +227,7 @@ function Invoke-SourceUpdate([string]$RepoPath, [string]$Label, [int]$TimeoutMil
     return New-GitResult 1 '' 'Not possible to fast-forward.'
   }
   $PendingFastForwards.Add([PSCustomObject]@{ name = $Label; path = $RepoPath; from = $from; to = $to }) | Out-Null
-  return New-GitResult 0 ("Fetched " + $to.Substring(0, [Math]::Min(8, $to.Length)) + '; applied after the security scan.') ''
+  return New-GitResult 0 ('Fetched ' + $from.Substring(0, [Math]::Min(8, $from.Length)) + '..' + $to.Substring(0, [Math]::Min(8, $to.Length)) + '; applied after the security scan.') ''
 }
 
 function Invoke-GitCommandWithTimeout([string[]]$Arguments, [string]$Label, [int]$TimeoutMilliseconds) {

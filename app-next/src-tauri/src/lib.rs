@@ -2020,12 +2020,12 @@ fn run_skillhub_sync_blocking(
     // so new upstream content is scanned before the branch moves (update_gate).
     let pending = update_gate::read_pending(&pending_path);
     let _ = fs::remove_file(&pending_path);
-    gate_pending_fast_forwards(&root, &connection, &pending)?;
+    let gate = gate_pending_fast_forwards(&root, &connection, &pending)?;
     // `git pull` advances HEAD but never widens a sparse cone. Compare every
     // sparse clone with its new HEAD and materialize added Skills before the
     // index is rebuilt; HEAD equality alone does not prove the files arrived.
     let scope_report = reconcile_sparse_source_scopes(&root);
-    record_update_round(&root, &scope_report, continue_run);
+    record_update_round(&root, &scope_report, continue_run, &gate.not_applied);
     revision_warnings.extend(source_governance::refresh_local_revisions(
         &root,
         &connection,
@@ -2056,10 +2056,11 @@ fn run_skillhub_sync_blocking(
             serde_json::json!({ "sources": newly_held }),
         );
     }
-    if scope_report.changed_files() || !newly_held.is_empty() {
-        // The script indexed and published before the new folders existed, or
-        // before an updated pack was held for review. Rebuild parents, the
-        // active catalog and SQLite from the final tree and state.
+    if scope_report.changed_files() || !newly_held.is_empty() || gate.applied > 0 {
+        // The script indexed and published before the new folders existed,
+        // before a gated update moved a branch, or before an updated pack was
+        // held for review. Rebuild parents, the active catalog and SQLite from
+        // the final tree and state.
         return reconcile_agent_skill_delivery(&root, &connection, false, false);
     }
     // The full SkillHub script has already regenerated every parent and
@@ -2194,16 +2195,28 @@ fn record_update_round(
     root: &Path,
     scope_report: &sparse_scope::SparseScopeReport,
     continue_run: bool,
+    gate_not_applied: &[GateNotApplied],
 ) {
     let state_dir = private_state_dir(root).join("sync-state");
     let last_sync = read_json(&reports_dir(root).join("last-sync.json"));
     let snapshot_refresh = read_json(&state_dir.join(SNAPSHOT_REFRESH_REPORT_FILE));
-    let round = update_run::round_entries(
+    let mut round = update_run::round_entries(
         last_sync.as_ref(),
         snapshot_refresh.as_ref(),
         Some(scope_report),
         &managed_sources_dir(root),
     );
+    // The script reports a gated fetch as an update; one the gate kept back
+    // says so instead.
+    for held in gate_not_applied {
+        if let Some(entry) = round
+            .iter_mut()
+            .find(|entry| entry.folder.eq_ignore_ascii_case(&held.name))
+        {
+            entry.outcome = held.outcome.to_string();
+            entry.detail = held.detail.to_string();
+        }
+    }
     let now = last_sync
         .as_ref()
         .and_then(|payload| payload.get("generatedAt"))
@@ -2543,6 +2556,20 @@ fn run_skillhub_script_gated(root: &Path, pending: &Path) -> Result<(), String> 
     )
 }
 
+/// A gated update whose branch did not move this sync.
+struct GateNotApplied {
+    name: String,
+    /// update_run outcome: "deferred" (retried next sync) or "failed".
+    outcome: &'static str,
+    detail: &'static str,
+}
+
+#[derive(Default)]
+struct GateOutcome {
+    applied: usize,
+    not_applied: Vec<GateNotApplied>,
+}
+
 /// Scans what each pending fast-forward would bring in, then moves the branches.
 /// A clean change moves at once. A change that needs a review is recorded as
 /// such, the pack is taken out of every AI tool while its old files are still on
@@ -2552,9 +2579,10 @@ fn gate_pending_fast_forwards(
     root: &Path,
     connection: &Connection,
     pending: &[update_gate::PendingFastForward],
-) -> Result<(), String> {
+) -> Result<GateOutcome, String> {
+    let mut outcome = GateOutcome::default();
     if pending.is_empty() {
-        return Ok(());
+        return Ok(outcome);
     }
     let staging = private_state_dir(root).join("staging");
     let mut statement = connection
@@ -2620,23 +2648,44 @@ fn gate_pending_fast_forwards(
                 "一个来源的更新需要安全复核，但找不到对应的技能包，更新已暂缓",
                 serde_json::json!({ "name": item.name, "status": status }),
             );
+            outcome.not_applied.push(GateNotApplied {
+                name: item.name.clone(),
+                outcome: "failed",
+                detail: "更新需要安全复核，但找不到对应的技能包；已保留原版本。",
+            });
         }
     }
+    let move_branch = |item: &update_gate::PendingFastForward, outcome: &mut GateOutcome| {
+        match update_gate::fast_forward(&item.path, &item.to) {
+            Ok(()) => outcome.applied += 1,
+            Err(_) => outcome.not_applied.push(GateNotApplied {
+                name: item.name.clone(),
+                outcome: "failed",
+                detail: "已检查新内容，但无法快进到新版本（本地文件可能有改动）；已保留原版本。",
+            }),
+        }
+    };
     for item in &clean {
-        let _ = update_gate::fast_forward(&item.path, &item.to);
+        move_branch(item, &mut outcome);
     }
     if !held.is_empty() {
         let withdrawn = matches!(
             run_agent_link_script(root, connection),
             Ok(DeliveryRun::Completed { .. })
         );
-        if withdrawn {
-            for item in &held {
-                let _ = update_gate::fast_forward(&item.path, &item.to);
+        for item in &held {
+            if withdrawn {
+                move_branch(item, &mut outcome);
+            } else {
+                outcome.not_applied.push(GateNotApplied {
+                    name: item.name.clone(),
+                    outcome: "deferred",
+                    detail: "新内容需要安全复核，这次没能先从 AI 工具中撤下该技能包；已保留原版本，下次同步再试。",
+                });
             }
         }
     }
-    Ok(())
+    Ok(outcome)
 }
 
 const SKILLHUB_SCRIPT_FAILED_PREFIX: &str = "同步未完成，但本地来源和未提交内容均未删除。";
@@ -2764,6 +2813,15 @@ fn run_agent_link_script(root: &Path, connection: &Connection) -> Result<Deliver
             skill_delivery::RecipientAction::Release if shared.path.is_dir() => Some(
                 shared_skill_catalog::sync_shared(&shared.path, &[], &active_skills_dir(root)),
             ),
+            // Both tools uninstalled, still taken over: only the entries the
+            // user removed go (the same rule as RecipientAction::Prune).
+            skill_delivery::RecipientAction::Skip if !shared.prune.is_empty() => {
+                Some(shared_skill_catalog::prune_shared(
+                    &shared.path,
+                    &shared.prune,
+                    &active_skills_dir(root),
+                ))
+            }
             _ => None,
         };
         if let Some(outcome) = outcome {
@@ -4085,7 +4143,9 @@ fn agent_delivery_links_are_healthy_for_plan_excluding(
                             .flatten()
                             .any(|item| shared_skill_catalog::is_managed_entry(&item.path()))
                     }),
-                _ => true,
+                _ => !shared.prune.iter().any(|name| {
+                    shared_skill_catalog::holds_managed_entry(&shared.path, name, &active_root)
+                }),
             };
             if !healthy {
                 return Ok(false);
@@ -13365,10 +13425,46 @@ fn refresh_single_snapshot_source(
         }
     };
 
-    let staged_fingerprint = snapshot_tree_fingerprint(&staged_path)?;
-    if let Some(outcome) = snapshot_refresh_preflight(target_path, &staged_fingerprint)? {
-        let _ = fs::remove_dir_all(&staged_path);
-        return Ok(outcome);
+    let preflight = snapshot_tree_fingerprint(&staged_path)
+        .and_then(|fingerprint| snapshot_refresh_preflight(target_path, &fingerprint));
+    match preflight {
+        Ok(None) => {}
+        Ok(Some(outcome)) => {
+            let _ = fs::remove_dir_all(&staged_path);
+            return Ok(outcome);
+        }
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staged_path);
+            return Err(error);
+        }
+    }
+
+    // AI tools read the pack's files straight from this folder (I-5). A snapshot
+    // that needs a review is recorded first and the pack is taken out of every
+    // tool while the reviewed files are still in place; only then is it swapped
+    // in. When that withdrawal cannot run, the old copy stays for a later sync.
+    let needs_review = skill_source::probe_security(
+        &security_report.status,
+        security_report.scanned_files,
+        &security_report.findings,
+        &security_report.blocking_reasons,
+    )
+    .status
+        != "passed";
+    if needs_review {
+        let withdrawn = record_scan_report(connection, source_id, &security_report).is_ok()
+            && matches!(
+                run_agent_link_script(root, connection),
+                Ok(DeliveryRun::Completed { .. })
+            );
+        if !withdrawn {
+            let _ = fs::remove_dir_all(&staged_path);
+            return Ok((
+                "deferred".to_string(),
+                "新快照需要安全复核，但这次没能先把该技能包从 AI 工具中撤下；本地副本保持不变，下次同步再试。"
+                    .to_string(),
+            ));
+        }
     }
 
     let backup_root = private_state_dir(root)
