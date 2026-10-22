@@ -409,6 +409,21 @@ pub(crate) fn remap_keys(connection: &Connection, entry: &JournalEntry) -> Resul
                 params![old_source, new_source],
             )
             .map_err(|failure| error("skills", failure))?;
+        // Children keep the name (and so the id and every setting) the index
+        // gave them; the next scan finds those names by relative path, which
+        // moves with the folder here.
+        if column_exists(connection, "skills", "relative_path") {
+            let old_prefix = format!("github_sources\\{}\\", entry.old_folder);
+            let new_prefix = format!("github_sources\\{}\\", entry.new_folder);
+            connection
+                .execute(
+                    "UPDATE skills SET relative_path = ?3 || substr(relative_path, length(?2) + 1)
+                     WHERE source_id = ?1
+                       AND lower(substr(replace(relative_path, '/', '\\'), 1, length(?2))) = lower(?2)",
+                    params![new_source, old_prefix, new_prefix],
+                )
+                .map_err(|failure| error("skills", failure))?;
+        }
     }
     let old_parent_id = stable_id("skill", &entry.old_parent);
     let new_parent_id = stable_id("skill", &entry.new_parent);
