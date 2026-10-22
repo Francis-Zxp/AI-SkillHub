@@ -6007,6 +6007,10 @@ env_vars = [{ name = "REMOTE_TOKEN", source = "remote" }]
         let editor = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(30));
             fs::write(external_path, "# external\n").unwrap();
+            // Keep the lock a little after the edit, so at least one retry re-checks the
+            // fingerprint while the edit is on disk; dropping it at the same instant
+            // made the test depend on where a retry happened to fall.
+            std::thread::sleep(std::time::Duration::from_millis(40));
             drop(held);
         });
         let result = write_atomic(

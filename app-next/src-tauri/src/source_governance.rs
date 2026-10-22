@@ -853,6 +853,7 @@ pub(crate) fn prepare_sync_backups(
             .map_err(|error| format!("Cannot read source pin before sync: {error}"))?
             .unwrap_or(0)
             != 0;
+        repair_self_referencing_clone(&path, pinned);
         let revision = match git_revision(&path) {
             Ok(revision) => revision,
             Err(error) => {
@@ -872,6 +873,60 @@ pub(crate) fn prepare_sync_backups(
         )?;
     }
     Ok(warnings)
+}
+
+/// Sources rolled back before 3.3.1 were rebuilt with `git clone <live
+/// folder>`: `origin` became the folder itself and HEAD was left detached, so
+/// they never updated again. This points `origin` back at the GitHub address
+/// recorded at import and, once the source is no longer pinned, puts HEAD back
+/// on its branch at the same commit. Best effort; nothing else is touched.
+fn repair_self_referencing_clone(path: &Path, pinned: bool) {
+    let Some(origin) = git_origin_url(path) else {
+        return;
+    };
+    let points_at_itself = Path::new(&origin)
+        .canonicalize()
+        .ok()
+        .zip(path.canonicalize().ok())
+        .is_some_and(|(origin, folder)| origin == folder);
+    if !points_at_itself {
+        return;
+    }
+    let Some(url) = super::read_json(&path.join(super::MANAGED_SOURCE_METADATA_FILE))
+        .and_then(|marker| {
+            marker
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .filter(|url| super::source_identity::canonical_github_identity(url).is_some())
+    else {
+        return;
+    };
+    if run_git(path, &["remote", "set-url", "origin", &url], GIT_TIMEOUT).is_err() || pinned {
+        return;
+    }
+    if run_git(path, &["symbolic-ref", "--quiet", "HEAD"], GIT_TIMEOUT).is_ok() {
+        return;
+    }
+    let branches = run_git(
+        path,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        GIT_TIMEOUT,
+    )
+    .unwrap_or_default();
+    let branches = branches
+        .lines()
+        .map(str::trim)
+        .filter(|branch| !branch.is_empty())
+        .collect::<Vec<_>>();
+    if let [branch] = branches.as_slice() {
+        let _ = run_git(
+            path,
+            &["checkout", "--quiet", "-B", branch, "HEAD"],
+            GIT_TIMEOUT,
+        );
+    }
 }
 
 fn unreadable_revision_warning(folder: &str, source_name: &str, error: &str) -> RevisionWarning {
@@ -925,6 +980,27 @@ pub(crate) fn refresh_local_revisions(
     Ok(warnings)
 }
 
+/// Local Git revision of every source as the last backup or refresh pass
+/// recorded it (`source_id` → revision).
+pub(crate) fn recorded_revisions(
+    connection: &Connection,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    ensure_schema(connection)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT source_id, current_revision FROM source_governance
+             WHERE current_revision <> ''",
+        )
+        .map_err(|error| format!("Cannot prepare source revision query: {error}"))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|error| format!("Cannot read source revisions: {error}"))?;
+    rows.collect::<Result<_, _>>()
+        .map_err(|error| format!("Cannot decode source revisions: {error}"))
+}
+
 pub(crate) fn rollback_latest(
     root: &Path,
     connection: &Connection,
@@ -958,56 +1034,62 @@ pub(crate) fn rollback_latest(
             "Rollback staging path already exists; no source file was changed.".to_string(),
         );
     }
-    let source_parent = source_path
-        .parent()
-        .ok_or_else(|| "Cannot resolve the managed source parent folder.".to_string())?;
-    let source_folder = source_path
-        .file_name()
-        .ok_or_else(|| "Cannot resolve the managed source folder name.".to_string())?;
-    let mut clone = Command::new("git");
-    clone
-        .current_dir(source_parent)
-        .args(["clone", "--no-hardlinks", "--quiet"])
-        // Git for Windows can interpret canonical \\?\C:\... paths as an SSH
-        // host. Cloning from the verified parent by relative folder avoids it.
-        .arg(source_folder)
-        .arg(&staging_path);
-    run_command(
-        &mut clone,
-        GIT_FETCH_TIMEOUT,
-        "Creating rollback staging clone timed out.",
-    )?;
-    let local_source = format!("../{}", source_folder.to_string_lossy().replace('\\', "/"));
-    run_git(
-        &staging_path,
-        &[
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            &local_source,
-            "+refs/ai-skillhub/backups/*:refs/ai-skillhub/backups/*",
-        ],
+    // The rollback tree is built from a byte copy of the live `.git`, never
+    // from `git clone <live folder>`: a local clone records the folder itself
+    // as `origin`, detaches HEAD and drops the sparse, partial-clone, shallow
+    // and branch-tracking settings, so the source could never update again and
+    // its unconfirmable origin blocked every later GitHub import. The copy
+    // keeps the real remote, the tracked branch, the backup refs and the scope.
+    let live_git = source_path.join(".git");
+    if !live_git.is_dir() {
+        return Err(
+            "Rollback needs a standard Git folder for this source; nothing changed.".to_string(),
+        );
+    }
+    let branch = run_git(
+        &source_path,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
         GIT_TIMEOUT,
     )
-    .map_err(|error| {
+    .ok()
+    .map(|branch| branch.trim().to_string())
+    .filter(|branch| !branch.is_empty());
+    let live_origin = git_origin_url(&source_path);
+    if let Err(error) = copy_git_directory(&live_git, &staging_path.join(".git")) {
         let _ = fs::remove_dir_all(&staging_path);
-        format!(
-            "Cannot preserve verified backup refs in rollback staging; the live source was not changed: {error}"
-        )
-    })?;
-    let checkout_result = run_git(
-        &staging_path,
-        &["checkout", "--detach", "--quiet", &target.revision],
-        GIT_TIMEOUT,
-    );
+        return Err(format!(
+            "Cannot copy the Git history into rollback staging; the live source was not changed: {error}"
+        ));
+    }
+    // `-B` moves the tracked branch back to the verified revision, so a later
+    // unpin fast-forwards from upstream again; a source that was already on a
+    // detached HEAD stays detached.
+    let checkout_args = match &branch {
+        Some(branch) => vec![
+            "checkout",
+            "--force",
+            "--quiet",
+            "-B",
+            branch.as_str(),
+            target.revision.as_str(),
+        ],
+        None => vec![
+            "checkout",
+            "--force",
+            "--quiet",
+            "--detach",
+            target.revision.as_str(),
+        ],
+    };
+    let checkout_result = run_git(&staging_path, &checkout_args, GIT_FETCH_TIMEOUT);
     if let Err(error) = checkout_result {
         let _ = fs::remove_dir_all(&staging_path);
         return Err(format!(
             "Cannot prepare the verified rollback revision; the live source was not changed: {error}"
         ));
     }
-    let staged_revision = git_revision(&staging_path)?;
-    if staged_revision != target.revision {
+    let staged_revision = git_revision(&staging_path).unwrap_or_default();
+    if staged_revision != target.revision || git_origin_url(&staging_path) != live_origin {
         let _ = fs::remove_dir_all(&staging_path);
         return Err(
             "Rollback staging verification failed; the live source was not changed.".to_string(),
@@ -1450,18 +1532,34 @@ fn run_git(path: &Path, args: &[&str], timeout: Duration) -> Result<String, Stri
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-fn run_command(
-    command: &mut Command,
-    timeout: Duration,
-    timeout_message: &str,
-) -> Result<(), String> {
-    let output = super::command_output_with_timeout(command, timeout, timeout_message)?;
-    if output.status.success() {
-        return Ok(());
+fn git_origin_url(path: &Path) -> Option<String> {
+    run_git(path, &["config", "--get", "remote.origin.url"], GIT_TIMEOUT)
+        .ok()
+        .map(|url| url.trim().to_string())
+        .filter(|url| !url.is_empty())
+}
+
+/// Copies a `.git` folder file by file. Lock files of a Git command that is
+/// still running are left behind; links are never followed.
+fn copy_git_directory(source: &Path, destination: &Path) -> Result<(), String> {
+    fs::create_dir_all(destination)
+        .map_err(|error| format!("Cannot create {}: {error}", destination.display()))?;
+    let entries = fs::read_dir(source)
+        .map_err(|error| format!("Cannot read {}: {error}", source.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("Cannot read Git folder entry: {error}"))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("Cannot inspect {}: {error}", entry.path().display()))?;
+        let target = destination.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_git_directory(&entry.path(), &target)?;
+        } else if file_type.is_file() && !entry.file_name().to_string_lossy().ends_with(".lock") {
+            fs::copy(entry.path(), &target)
+                .map_err(|error| format!("Cannot copy {}: {error}", entry.path().display()))?;
+        }
     }
-    let stderr = compact_error(String::from_utf8_lossy(&output.stderr));
-    let stdout = compact_error(String::from_utf8_lossy(&output.stdout));
-    Err(if stderr.is_empty() { stdout } else { stderr })
+    Ok(())
 }
 
 fn create_version_backup(
@@ -2011,6 +2109,158 @@ mod tests {
         )
         .expect("verified backup refs should remain in the restored repository");
         assert!(preserved_refs.lines().count() >= 2);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rollback_keeps_the_real_remote_branch_and_sparse_scope() {
+        let root = std::env::temp_dir().join(format!(
+            "skillhub-source-rollback-remote-{}",
+            super::super::unix_timestamp_string()
+        ));
+        let upstream = root.join("upstream");
+        fs::create_dir_all(&upstream).expect("upstream folder");
+        run(&upstream, &["init", "--quiet"]);
+        run(&upstream, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        run(&upstream, &["config", "user.name", "AI SkillHub Test"]);
+        run(&upstream, &["config", "user.email", "test@example.invalid"]);
+        for skill in ["skill-a", "skill-b"] {
+            fs::create_dir_all(upstream.join(skill)).expect("skill folder");
+            fs::write(
+                upstream.join(skill).join("SKILL.md"),
+                format!("---\nname: {skill}\ndescription: test\n---\n"),
+            )
+            .expect("skill should be written");
+        }
+        run(&upstream, &["add", "."]);
+        run(&upstream, &["commit", "--quiet", "-m", "first"]);
+
+        let sources = root.join("app-next").join("data").join("github_sources");
+        fs::create_dir_all(&sources).expect("sources folder");
+        run(
+            &sources,
+            &[
+                "clone",
+                "--quiet",
+                &upstream.display().to_string(),
+                "sample-source",
+            ],
+        );
+        let repo = sources.join("sample-source");
+        run(&repo, &["sparse-checkout", "set", "skill-a"]);
+        assert!(!repo.join("skill-b").exists());
+        let connection = Connection::open_in_memory().expect("database should open");
+        let source = insert_source(&connection, &root);
+        let first = git_revision(&repo).expect("first revision");
+        create_version_backup(&connection, &source, "sample-source", &repo, &first, "100")
+            .expect("first revision should be backed up");
+
+        fs::write(
+            upstream.join("skill-a").join("SKILL.md"),
+            "second revision\n",
+        )
+        .expect("upstream change");
+        run(&upstream, &["commit", "--quiet", "-am", "second"]);
+        run(&repo, &["pull", "--quiet", "--ff-only"]);
+        let second = git_revision(&repo).expect("second revision");
+        assert_ne!(first, second);
+        let origin = git_origin_url(&repo).expect("the clone has a real origin");
+
+        rollback_latest(&root, &connection, "source-sample").expect("rollback should succeed");
+        assert_eq!(git_revision(&repo).unwrap(), first);
+        // The remote is still the real upstream, not the rolled-back folder.
+        assert_eq!(git_origin_url(&repo).as_deref(), Some(origin.as_str()));
+        assert_eq!(
+            run_git(&repo, &["symbolic-ref", "--short", "HEAD"], GIT_TIMEOUT).unwrap(),
+            "main"
+        );
+        assert_eq!(
+            run_git(
+                &repo,
+                &["rev-parse", "--abbrev-ref", "@{upstream}"],
+                GIT_TIMEOUT
+            )
+            .unwrap(),
+            "origin/main"
+        );
+        // The sparse scope survives: the skill outside it is still not checked out.
+        assert!(repo.join("skill-a").join("SKILL.md").is_file());
+        assert!(!repo.join("skill-b").exists());
+        // After an unpin the normal update fast-forwards from upstream again.
+        run(&repo, &["pull", "--quiet", "--ff-only"]);
+        assert_eq!(git_revision(&repo).unwrap(), second);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_source_broken_by_an_old_rollback_gets_its_remote_and_branch_back() {
+        let root = std::env::temp_dir().join(format!(
+            "skillhub-source-rollback-repair-{}",
+            super::super::unix_timestamp_string()
+        ));
+        let (repo, first) = init_repository(&root);
+        let branch = run_git(&repo, &["symbolic-ref", "--short", "HEAD"], GIT_TIMEOUT).unwrap();
+        // What `git clone <live folder>` + `checkout --detach` left behind.
+        run(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                &repo.display().to_string().replace('\\', "/"),
+            ],
+        );
+        run(&repo, &["checkout", "--quiet", "--detach", &first]);
+        fs::write(
+            repo.join(super::super::MANAGED_SOURCE_METADATA_FILE),
+            r#"{"url":"https://github.com/example/sample"}"#,
+        )
+        .unwrap();
+
+        // Pinned: the remote is fixed, HEAD stays where the pin keeps it.
+        repair_self_referencing_clone(&repo, true);
+        assert_eq!(
+            git_origin_url(&repo).as_deref(),
+            Some("https://github.com/example/sample")
+        );
+        assert!(run_git(&repo, &["symbolic-ref", "--quiet", "HEAD"], GIT_TIMEOUT).is_err());
+
+        // Unpinned: HEAD goes back on its branch at the same commit.
+        run(
+            &repo,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                &repo.display().to_string().replace('\\', "/"),
+            ],
+        );
+        repair_self_referencing_clone(&repo, false);
+        assert_eq!(
+            git_origin_url(&repo).as_deref(),
+            Some("https://github.com/example/sample")
+        );
+        assert_eq!(
+            run_git(&repo, &["symbolic-ref", "--short", "HEAD"], GIT_TIMEOUT).unwrap(),
+            branch
+        );
+        assert_eq!(git_revision(&repo).unwrap(), first);
+
+        // A real remote is never touched.
+        run(
+            &repo,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/other/repo.git",
+            ],
+        );
+        repair_self_referencing_clone(&repo, false);
+        assert_eq!(
+            git_origin_url(&repo).as_deref(),
+            Some("https://github.com/other/repo.git")
+        );
         let _ = fs::remove_dir_all(root);
     }
 
