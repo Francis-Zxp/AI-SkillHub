@@ -554,6 +554,17 @@ impl McpLibraryContext {
             app_version: self.app_version.clone(),
         }
     }
+
+    /// The same context without the Windows `cmd /c` wrapping (§2.5).
+    fn portable(&self) -> McpLibraryContext {
+        McpLibraryContext {
+            mutation: self.mutation.clone(),
+            db_path: self.db_path.clone(),
+            windows: false,
+            env: Arc::clone(&self.env),
+            app_version: self.app_version.clone(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1487,6 +1498,24 @@ fn json_reference(client: ClientId, variable: &str) -> String {
         format!("${{env:{variable}}}")
     } else {
         format!("${{{variable}}}")
+    }
+}
+
+/// `project` for one place. Claude Code's project `.mcp.json` is team-shared and
+/// may be read on macOS or Linux, and Claude Code starts `npx` itself on Windows
+/// (2.1.119 dropped its "requires cmd /c" warning), so entries there are written
+/// without the `cmd /c` wrapper. User and local scopes keep it.
+fn project_at(
+    ctx: &McpLibraryContext,
+    name: &str,
+    spec: &McpServerSpec,
+    client: ClientId,
+    scope: Scope,
+) -> Result<ProjectedEntry, ProjectError> {
+    if ctx.windows && client == ClientId::ClaudeCode && scope == Scope::Project {
+        project(&ctx.portable(), name, spec, client)
+    } else {
+        project(ctx, name, spec, client)
     }
 }
 
@@ -6316,13 +6345,14 @@ pub(crate) fn add_servers(
             }
             let entry = place.read.entry(&record.name);
             let row = find_row_scoped(&rows, &record.id, *client, place.scope, &place.workspace_id);
-            let mut projected = match project(&planning, &record.name, &record.spec, *client) {
-                Ok(projected) => projected,
-                Err(ProjectError::Unsupported(reason) | ProjectError::Blocked(reason)) => {
-                    plan.skip(*client, place.scope, &record.id, reason);
-                    continue;
-                }
-            };
+            let mut projected =
+                match project_at(&planning, &record.name, &record.spec, *client, place.scope) {
+                    Ok(projected) => projected,
+                    Err(ProjectError::Unsupported(reason) | ProjectError::Blocked(reason)) => {
+                        plan.skip(*client, place.scope, &record.id, reason);
+                        continue;
+                    }
+                };
             if *client == ClientId::Codex {
                 projected.codex_enabled = Some(true);
             }
@@ -6439,7 +6469,7 @@ fn reproject_cell(
     action: ItemAction,
     confirm_kind: &'static str,
 ) {
-    match project(planning, &new.name, &new.spec, client) {
+    match project_at(planning, &new.name, &new.spec, client, scope) {
         Ok(mut projected) => {
             if client == ClientId::Codex {
                 projected.codex_enabled = Some(true);
@@ -6456,7 +6486,7 @@ fn reproject_cell(
                 if file_hash == row.last_written_hash {
                     return None;
                 }
-                let expected_old = project(ctx, &old.name, &old.spec, client)
+                let expected_old = project_at(ctx, &old.name, &old.spec, client, scope)
                     .ok()
                     .map(|projected| projected_node(client, &projected, Some(file)));
                 let matches_old = expected_old.is_some_and(|old_entry| {

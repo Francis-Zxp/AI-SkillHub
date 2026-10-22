@@ -3127,6 +3127,14 @@ fn team_shared_mcp_json_entries_written_by_skillhub_are_updated_and_removed() {
     let team_file = fixture.workspace().join(".mcp.json");
     let team = || fs::read_to_string(&team_file).unwrap();
     assert!(team().contains("memory-mcp") && team().contains("fetch-mcp"));
+    // The team file stays portable: no Windows `cmd /c` wrapper (macOS and
+    // Linux teammates read it too; Claude Code starts npx itself on Windows).
+    let written = json_file(&team_file);
+    assert_eq!(written["mcpServers"]["memory"]["command"], json!("npx"));
+    assert_eq!(
+        written["mcpServers"]["memory"]["args"],
+        json!(["-y", "memory-mcp"])
+    );
 
     let edit = |name: &str, args: &[&str]| {
         let id = fixture.server_id(name);
