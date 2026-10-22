@@ -61,8 +61,11 @@ import {
   stableSkillClientId,
   displayCategoryName,
   copySkillPrompt,
-  copyTextToClipboard
+  copyTextToClipboard,
+  readDismissedAgentCards,
+  dismissAgentCards
 } from "./appShared";
+import { displayPath } from "./agentText";
 import { DeferredSurface, useConfirm } from "./components/ui";
 import { LanguageSwitcher, ThemeSwitcher } from "./components/topbarSwitchers";
 import {
@@ -256,12 +259,18 @@ export function App() {
   const [mcpCount, setMcpCount] = useState<number | null>(null);
   const [appUpdate, setAppUpdate] = useState<AppUpdateState>(() => initialAppUpdateState());
   const [dashboardImmersive, setDashboardImmersive] = useState(false);
+  const [dismissedAgentCards, setDismissedAgentCards] = useState<string[]>(() => readDismissedAgentCards());
   const [confirmNode, askConfirm] = useConfirm();
   const backgrounded = useBackgrounded();
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const updateRef = useRef<Update | null>(null);
   const updateCheckInFlightRef = useRef<Promise<void> | null>(null);
   const updateInstallInFlightRef = useRef<Promise<void> | null>(null);
+  // True only while downloadAndInstall runs. Background re-checks (reconnect, window restore,
+  // retry timer) and a check that was already running when 安装 was clicked must not replace the
+  // Update the download uses or flip the panel back to "available" / a check error meanwhile.
+  // (updateInstallInFlightRef is not enough: the install's own fallback check runs under it.)
+  const updateDownloadActiveRef = useRef(false);
   const updateCheckStartedAtRef = useRef(0);
   const updateRetryTimerRef = useRef<number | null>(null);
   const initialUpdateTimerRef = useRef<number | null>(null);
@@ -348,6 +357,9 @@ export function App() {
 
   function changeHomeVisual(next: HomeVisual) {
     setHomeVisualState(next);
+    // 归纳 has no full-screen mode (and no 全屏 button to leave it), so switching to it from a
+    // full-screen 群岛/星图 brings the rail and the top bar back.
+    if (next === "summary") setDashboardImmersive(false);
     try { window.localStorage.setItem(HOME_VISUAL_STORAGE_KEY, next); } catch { /* session preference */ }
   }
 
@@ -377,6 +389,9 @@ export function App() {
   }
 
   function navigate(key: NavKey) {
+    // A Settings deep link (openSettings(section)) is used once: leaving Settings drops it, so a
+    // later plain visit opens at the top instead of scrolling to and flashing the old section.
+    if (key !== "settings") setSettingsFocus("");
     setActive(key);
     setProblemsOpen(false);
   }
@@ -469,6 +484,7 @@ export function App() {
   }
 
   async function checkForAppUpdate(silent = false) {
+    if (updateDownloadActiveRef.current) return;
     if (updateCheckInFlightRef.current) {
       if (!silent) toastMessage(t("update.checkInProgress"), "info");
       await updateCheckInFlightRef.current;
@@ -526,6 +542,11 @@ export function App() {
 
       try {
         const nextUpdate = await check({ headers: UPDATE_CHECK_HEADERS, timeout: 8_000 });
+        if (updateDownloadActiveRef.current) {
+          // 安装 was clicked while this check ran: the download owns updateRef and the panel.
+          if (nextUpdate) await nextUpdate.close().catch(() => undefined);
+          return;
+        }
         backgroundUpdateRetriesRef.current = 0;
         clearStoredUpdateDiagnostic();
         if (!nextUpdate) {
@@ -565,6 +586,8 @@ export function App() {
       }
     }
 
+    // A failed re-check says nothing about the download that is running meanwhile.
+    if (updateDownloadActiveRef.current) return;
     const checkedAt = new Date().toISOString();
     persistUpdateDiagnostic({ kind: lastFailure, stage: "check", checkedAt, appVersion: APP_VERSION });
     setAppUpdate({
@@ -616,6 +639,11 @@ export function App() {
     let downloaded = 0;
     let total = 0;
     const installStage: { current: UpdateFailureStage } = { current: "download" };
+    if (updateRetryTimerRef.current !== null) {
+      window.clearTimeout(updateRetryTimerRef.current);
+      updateRetryTimerRef.current = null;
+    }
+    updateDownloadActiveRef.current = true;
     setAppUpdate(current => ({ ...current, phase: "downloading", progress: 1 }));
     try {
       await nextUpdate.downloadAndInstall(event => {
@@ -647,6 +675,8 @@ export function App() {
         checkedAt
       }));
       toastMessage(t(stage === "install" ? "update.failure.install" : "update.errorToast"), "error");
+    } finally {
+      updateDownloadActiveRef.current = false;
     }
   }
 
@@ -851,6 +881,9 @@ export function App() {
       mergeAgents(result.agents);
       clearBanner("delivery");
       scheduleDeliveryRefresh(60);
+      // A tool turned off on purpose (with any tool sharing its folder) is not offered again
+      // by the home "发现 {tool}" tile.
+      if (!enabled) setDismissedAgentCards(current => dismissAgentCards(current, [agent.id, ...(agent.linkedAgentIds ?? [])]));
     } catch (error) {
       // Before the first-run choice, taking over a tool happens on the onboarding screen.
       if (normalizeSkillHubError(error).code === "ONBOARDING_REQUIRED") {
@@ -860,6 +893,27 @@ export function App() {
       }
       showError(error, "delivery");
     }
+  }
+
+  /** The home "发现 {tool}" tile reads like a notice, so it asks before writing into the tool's
+   *  folder (with the experimental warning where it applies) and offers 不再提示. */
+  async function confirmDiscoveredTakeover(agent: SkillAgent) {
+    const path = agent.skillsPath ? displayPath(agent.skillsPath) : "";
+    const ok = await askConfirm({
+      title: t("v33.takeoverOnTitle", { tool: agent.name }),
+      body: [
+        path ? t("v33.takeoverOnBody", { tool: agent.name, path }) : t("v33.takeoverOnBodyNoPath", { tool: agent.name }),
+        agent.experimental ? t("v33.experimentalShort") : ""
+      ].filter(Boolean).join(lang === "zh" ? "" : " "),
+      confirmLabel: t("v33.takeover"),
+      testId: "takeover-on-dialog",
+      aside: {
+        label: t("v33.discoverHide"),
+        testId: "home-discover-dismiss",
+        onSelect: () => setDismissedAgentCards(current => dismissAgentCards(current, [agent.id]))
+      }
+    });
+    if (ok) await setTakeover(agent, true);
   }
 
   async function setPaused(paused: boolean) {
@@ -1609,7 +1663,8 @@ export function App() {
         else navigate("library");
         break;
       case "open-settings":
-        openSettings();
+        // Only DELIVERY_PAUSED asks for this: open where the pause switch is, like the target icon does.
+        openSettings("sync");
         break;
       case "install-git":
         openSettings("updates");
@@ -2143,6 +2198,7 @@ export function App() {
               <Dashboard
                 counts={counts}
                 delivery={delivery}
+                dismissedAgentIds={dismissedAgentCards}
                 homeVisual={homeVisual}
                 immersive={dashboardImmersive}
                 loading={loading}
@@ -2165,7 +2221,11 @@ export function App() {
                 onOpenLibrary={() => openLibrary()}
                 onOpenMcp={() => navigate("connections")}
                 onOpenOnboarding={() => setOnboardingDeferred(false)}
-                onOpenProblems={() => setProblemsOpen(true)}
+                onOpenProblems={() => {
+                  // The 问题 list hangs under the top bar, which full screen hides: leave full screen first.
+                  setDashboardImmersive(false);
+                  setProblemsOpen(true);
+                }}
                 onOpenSkill={skill => {
                   const row = rows.find(item => item.skills.includes(skill) || item.ownedSkills.includes(skill));
                   if (row) openDetail(row.key);
@@ -2173,7 +2233,7 @@ export function App() {
                 onOpenSource={source => openDetail(source.id)}
                 onRefreshPopularity={() => void refreshSourcePopularity()}
                 onCopySkill={skill => void copySkillPrompt(skill, recordUsage)}
-                onTakeover={agent => void setTakeover(agent, true)}
+                onTakeover={agent => void confirmDiscoveredTakeover(agent)}
                 onToggleImmersive={() => setDashboardImmersive(value => !value)}
                 popularityRefreshing={popularityRefreshing}
                 sceneSuspended={backgrounded}
@@ -2303,13 +2363,6 @@ export function App() {
           <span>{t("v33.tapePacks")} <strong data-testid="tape-pack-count">{counts.packs.toLocaleString()}</strong></span>
           <span className="atlas-event-mode">{runtimeAvailable ? t("atlas.desktopMode") : t("atlas.previewMode")}</span>
         </footer>
-
-        {toast && (
-          <div className={`toast tone-${toast.tone} is-visible`} role="status">
-            <Icon name={toast.tone === "error" ? "alert" : toast.tone === "ok" ? "sparkle" : "info"} />
-            <span>{toast.message}</span>
-          </div>
-        )}
       </section>
 
       <Suspense fallback={null}>
@@ -2391,6 +2444,14 @@ export function App() {
       </Suspense>
       {confirmNode}
       <div id="app-overlay-root" />
+      {/* Outside the workspace (a stacking context in the atlas themes) and above drawers, sheets
+          and dialogs (styles.css .toast), so feedback for actions taken inside them stays visible. */}
+      {toast && (
+        <div className={`toast tone-${toast.tone} is-visible`} role="status">
+          <Icon name={toast.tone === "error" ? "alert" : toast.tone === "ok" ? "sparkle" : "info"} />
+          <span>{toast.message}</span>
+        </div>
+      )}
     </main>
   );
 }

@@ -12,7 +12,8 @@
 }
 
 /* 归纳 (summary): the 2D category view takes the scene's place, between the top bar and the
-   touch bar, on a quiet glass card. */
+   touch bar, on a quiet glass card. 归纳 has no full-screen mode (choosing it leaves full
+   screen), so the card always ends above the bar's measured height. */
 .theme-family-atlas.page-dashboard .dashboard-hero.summary-home .dashboard-hero-inner { display: none; }
 .home-summary-scene {
   position: absolute;
@@ -37,7 +38,6 @@
 .home-summary-scene .skill-showcase > .panel-head { flex: 0 0 auto; }
 .home-summary-scene .skill-graph { flex: 1 1 auto; min-height: 0; height: auto; }
 .home-summary-scene .skill-graph-canvas { height: 100%; }
-.dashboard-immersive .home-summary-scene { top: 76px; bottom: 24px; }
 
 /* Touch-bar actions (restored 3.2.x look): one tile per action, the last one is the primary. */
 .atlas-touchbar-actions {
@@ -83,4 +83,3 @@
 .theme-family-atlas.page-dashboard .sky-loading { bottom: calc(var(--touchbar-reserve, 98px) + 47px); }
 .theme-family-atlas.page-dashboard .sky-credits,
 .theme-family-atlas.page-dashboard .sky-navigation { bottom: calc(var(--touchbar-reserve, 98px) + 52px); }
-.dashboard-immersive .home-summary-scene { bottom: 24px; }

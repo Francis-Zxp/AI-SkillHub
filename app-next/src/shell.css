@@ -31,9 +31,29 @@ main.shell.v33.dashboard-immersive { grid-template-columns: 0 minmax(0, 1fr); }
   pointer-events: none;
 }
 .dashboard-immersive .side-rail { width: 0; padding: 0; opacity: 0; pointer-events: none; }
-/* Home: the scene spans the window and the rail floats over it (HomeScene.css offsets use --home-rail). */
+/* Home: the scene spans the window and the rail floats over it (home offsets use --home-rail). */
 .v33.theme-family-atlas.page-dashboard { --home-rail: var(--rail-w); }
+.dashboard-immersive.theme-family-atlas.page-dashboard { --home-rail: 0px; }
 @media (min-width: 821px) { .v33.theme-family-atlas.page-dashboard .side-rail { grid-column: 1; grid-row: 1; } }
+
+/* ---------- home, every scene (归纳 included) ----------
+   Here, not in HomeScene.css: that file only loads with the 3D scenes, so 归纳 (and any page
+   before a 3D scene was opened) went without these rules. */
+/* The update run's progress belongs to the header; it must not resize the scene. */
+.theme-family-atlas.page-dashboard .workspace-body > .operation-banner { position: absolute; top: 80px; left: 12px; right: 12px; height: 4px; min-height: 0; padding: 0; margin: 0; border: 0; z-index: 36; background: var(--surface); backdrop-filter: none; }
+.theme-family-atlas.page-dashboard .operation-banner > div,
+.theme-family-atlas.page-dashboard .operation-banner em { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.theme-family-atlas.page-dashboard .operation-banner > button { position: absolute; right: 50%; top: 8px; transform: translateX(50%); }
+.theme-family-atlas.page-dashboard .operation-banner > div { min-width: 0; }
+.theme-family-atlas.page-dashboard .operation-banner span { overflow-wrap: anywhere; }
+.theme-family-atlas.page-dashboard .operation-banner em, .theme-family-atlas.page-dashboard .operation-banner button { flex-shrink: 0; }
+.dashboard-immersive.theme-family-atlas.page-dashboard .workspace-body > .operation-banner { top: 8px; }
+@media (max-width: 1000px) { .theme-family-atlas.page-dashboard .operation-banner { flex-wrap: wrap; gap: 6px 12px; } .theme-family-atlas.page-dashboard .operation-banner > div { flex-basis: 70%; } }
+.theme-family-atlas.page-dashboard .workspace-body > .operation-banner { margin-left: calc(var(--home-rail) + 24px); }
+/* Search results, banners and the first-run screen clear the floating rail on home. */
+.v33.theme-family-atlas.page-dashboard .global-search-results,
+.v33.theme-family-atlas.page-dashboard .status-banner { margin-left: calc(var(--home-rail) + 24px); }
+.v33.theme-family-atlas.page-dashboard .onboarding-screen { padding: 96px 24px 40px calc(var(--home-rail) + 24px); }
 .rail-brand { display: flex; justify-content: center; min-height: 48px; padding: 0 0 8px; }
 .rail-brand img { width: 40px; height: 40px; flex: 0 0 40px; border-radius: 11px; }
 .side-rail { align-items: center; padding-inline: 8px; }
@@ -187,6 +207,9 @@ main.shell.v33.dashboard-immersive { grid-template-columns: 0 minmax(0, 1fr); }
 .status-banner details code { display: block; margin-top: 4px; white-space: pre-wrap; word-break: break-word; }
 /* Positioned so the panel paints above the home scene (styles.css z-index on a static box, bug #10). */
 .v33 .global-search-results { position: relative; z-index: 45; }
+/* The topbar ⓘ (更新结果) panel, on every page and theme. */
+.update-results-popover { position: fixed; top: 92px; right: 24px; z-index: 80; width: min(720px, calc(100vw - 128px)); max-height: calc(100dvh - 220px); overflow: auto; padding: 16px; border: 1px solid var(--border); border-radius: 16px; background: var(--surface); }
+.update-results-popover > button { display: block; margin-left: auto; margin-bottom: 8px; }
 .global-search-results .search-empty { margin: 8px 0 0; color: var(--text-muted); }
 .v33 .search-column-title { display: flex; align-items: center; gap: 6px; padding: 4px 0 6px; color: var(--text-muted); font-size: 12px; font-weight: 700; }
 
@@ -284,6 +307,8 @@ main.shell.v33.dashboard-immersive { grid-template-columns: 0 minmax(0, 1fr); }
 .dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 18px 8px; font-size: 16px; }
 .dialog-body { display: grid; gap: 12px; padding: 4px 18px 12px; overflow: auto; }
 .dialog-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 18px 16px; border-top: 1px solid var(--border); }
+/* A third, quieter choice (不再提示) sits at the start, apart from 取消 / the action. */
+.dialog-foot .dialog-foot-aside { margin-right: auto; }
 .dialog-text { margin: 0; color: var(--text-soft); line-height: 1.6; }
 .dialog-text.strong { color: var(--text); font-weight: 600; }
 

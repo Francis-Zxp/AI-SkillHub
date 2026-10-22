@@ -13,7 +13,7 @@ import {
   type ImportProgress
 } from "../skillApi";
 import { normalizeSkillHubError, skillHubErrorText } from "../skillErrors";
-import { agentAfterSyncHint, agentExperimentalReason, agentSharedNote, agentUnsupportedReason, problemText } from "../agentText";
+import { agentAfterSyncHint, agentExperimentalReason, agentSharedNote, agentUnsupportedReason, displayPath, problemText } from "../agentText";
 import type {
   AdoptCandidate,
   AdoptReport,
@@ -35,15 +35,6 @@ const CodexPluginDoctorPanel = lazy(() =>
 );
 
 type DetailTab = "skills" | "mcp" | "diagnostics";
-
-/** Shows the home folder as "~". Windows paths may use / or \, any drive and letter case, and the
- *  extended-length prefix \\?\ that some tools report. */
-export function displayPath(path: string) {
-  return path
-    .replace(/^\\\\\?\\(?=[A-Za-z]:)/, "")
-    .replace(/^[A-Za-z]:[\\/]Users[\\/][^\\/]+/i, "~")
-    .replace(/^\/(?:home|Users)\/[^/]+/, "~");
-}
 
 export function Agents({
   agentDetailId,
