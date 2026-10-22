@@ -123,6 +123,25 @@ try {
   )
   Assert-True (-not (Test-Path -LiteralPath $cursor)) '(b) releasing an absent folder never creates it'
 
+  # (b2) Prune: WorkBuddy uninstalled but still taken over. Only the named SkillHub
+  # links go; other SkillHub links, personal folders and foreign links stay.
+  $report = Invoke-Targets @('alpha', 'beta', 'gamma') @(
+    [PSCustomObject]@{ id = 'workbuddy'; action = 'deliver'; path = $workbuddy; names = @('alpha', 'beta') }
+  ) $presence
+  Assert-True ((Linked $workbuddy) -join ',' -eq 'alpha,beta,external-link') '(b2) fixture holds alpha, beta and a foreign link'
+  $report = Invoke-Targets @('alpha', 'beta', 'gamma') @(
+    [PSCustomObject]@{ id = 'workbuddy'; action = 'prune'; path = $workbuddy; names = @('alpha', 'external-link', 'my-own', '..\escape', 'not-in-union') }
+  )
+  Assert-True ($LastExit -eq 0) '(b2) prune exits 0 without install evidence'
+  Assert-True ((Linked $workbuddy) -join ',' -eq 'beta,external-link') '(b2) prune removes only the named SkillHub link'
+  Assert-True ([IO.File]::ReadAllText((Join-Path $personal 'SKILL.md')) -eq 'User-owned fixture') '(b2) a named personal folder is untouched'
+  Assert-True ((Recipient $report 'workbuddy').outcome -eq 'skipped') '(b2) prune reports skipped (nothing delivered)'
+  Assert-True (@((Recipient $report 'workbuddy').entries | Where-Object { $_.state -eq 'removed' }).Count -eq 1) '(b2) exactly one removal reported'
+  $report = Invoke-Targets @('alpha') @(
+    [PSCustomObject]@{ id = 'cursor'; action = 'prune'; path = $cursor; names = @('alpha') }
+  )
+  Assert-True (-not (Test-Path -LiteralPath $cursor)) '(b2) pruning an absent folder never creates it'
+
   # (c) A same-name personal folder is a conflict: neither moved nor deleted.
   $clash = Join-Path $claude 'beta'
   New-Item -ItemType Directory -Force -Path $clash | Out-Null

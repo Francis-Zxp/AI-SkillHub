@@ -3779,6 +3779,15 @@ fn agent_delivery_links_are_healthy_for_plan_excluding(
             .unwrap_or_else(|| active_root.clone());
         match recipient.action {
             skill_delivery::RecipientAction::Skip => {}
+            skill_delivery::RecipientAction::Prune => {
+                if recipient
+                    .names
+                    .iter()
+                    .any(|name| fs::symlink_metadata(recipient.path.join(name)).is_ok())
+                {
+                    return Ok(false);
+                }
+            }
             skill_delivery::RecipientAction::Release => {
                 if recipient_holds_skillhub_links(&recipient.path, &active_root, &link_root, &[]) {
                     return Ok(false);

@@ -1257,6 +1257,9 @@ pub(crate) enum RecipientAction {
     Deliver,
     Release,
     Skip,
+    /// An uninstalled tool that is still taken over: remove only the named
+    /// SkillHub entries the user asked to remove; never create or deliver.
+    Prune,
 }
 
 impl RecipientAction {
@@ -1265,6 +1268,7 @@ impl RecipientAction {
             Self::Deliver => "deliver",
             Self::Release => "release",
             Self::Skip => "skip",
+            Self::Prune => "prune",
         }
     }
 }
@@ -1391,6 +1395,27 @@ pub(crate) fn names_for_agent(
     names
 }
 
+/// Entries of the units whose pair with `agent_id` the user turned off.
+fn names_removed_for_agent(
+    agent_id: &str,
+    units: &[UnitInfo],
+    targets: &BTreeMap<(String, String), TargetRow>,
+) -> Vec<String> {
+    let mut names = units
+        .iter()
+        .filter(|unit| {
+            targets
+                .get(&(unit.unit_id.clone(), agent_id.to_string()))
+                .is_some_and(|row| !row.enabled)
+        })
+        .flat_map(|unit| unit.entries.iter().cloned())
+        .filter(|entry| !entry.trim().is_empty())
+        .collect::<Vec<_>>();
+    names.sort_by_key(|name| name.to_lowercase());
+    names.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+    names
+}
+
 pub(crate) fn compute_targets_plan(
     union: &[String],
     units: &[UnitInfo],
@@ -1412,16 +1437,29 @@ pub(crate) fn compute_targets_plan(
         let Some(path) = evidence.path(agent) else {
             continue;
         };
-        let action = action_for(agent);
+        let mut action = action_for(agent);
+        // Uninstalled but still taken over: leftover entries the user removed are
+        // pruned (only those); everything else in the folder is left alone.
+        let prune = if action == RecipientAction::Skip
+            && takeover_enabled(takeover, agent)
+            && path.is_dir()
+        {
+            names_removed_for_agent(agent, units, targets)
+        } else {
+            Vec::new()
+        };
+        if !prune.is_empty() {
+            action = RecipientAction::Prune;
+        }
         recipients.push(RecipientPlan {
             id: agent,
             agent_id: agent,
             action,
             path: path.clone(),
-            names: if action == RecipientAction::Deliver {
-                names_for_agent(agent, units, targets, union)
-            } else {
-                Vec::new()
+            names: match action {
+                RecipientAction::Deliver => names_for_agent(agent, units, targets, union),
+                RecipientAction::Prune => prune,
+                _ => Vec::new(),
             },
             shared: false,
             link_root: None,
@@ -1525,6 +1563,10 @@ pub(crate) fn validate_targets_plan(plan: &TargetsPlan) -> Result<(), SkillHubEr
         if !KNOWN_RECIPIENT_IDS.contains(&recipient.id) {
             return Err(SkillHubError::code("DELIVERY_POLICY_INVALID")
                 .with_detail(format!("unknown recipient {}", recipient.id)));
+        }
+        // Prune names only ever remove SkillHub's own links; they need not be delivered.
+        if recipient.action == RecipientAction::Prune {
+            continue;
         }
         if let Some(name) = recipient
             .names
@@ -1827,7 +1869,7 @@ pub(crate) fn result_from_shared(
             result.errors = report.skipped.len();
             result.outcome = match action {
                 RecipientAction::Release => "released",
-                RecipientAction::Skip => "skipped",
+                RecipientAction::Skip | RecipientAction::Prune => "skipped",
                 RecipientAction::Deliver if result.conflicts + result.errors > 0 => "partial",
                 RecipientAction::Deliver => "ok",
             }
@@ -3529,6 +3571,56 @@ mod tests {
             .unwrap();
         assert_eq!(gemini["action"], "skip");
         assert!(gemini.get("names").is_none());
+    }
+
+    #[test]
+    fn an_uninstalled_taken_over_tool_prunes_only_the_entries_the_user_removed() {
+        let folder = std::env::temp_dir().join(format!("skillhub-prune-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&folder).unwrap();
+        let units = vec![unit("u1", "alpha", true), unit("u2", "beta", true)];
+        let union = vec!["alpha".to_string(), "beta".to_string()];
+        // The user removed alpha's leftover entry; beta was left alone.
+        let targets = BTreeMap::from([row("u1", "workbuddy", false), row("u2", "workbuddy", true)]);
+        let takeover = takeover_of(DELIVERABLE_AGENTS);
+        let mut gone = evidence(false);
+        gone.installed.insert("workbuddy", false);
+        gone.paths.insert("workbuddy", folder.clone());
+        let plan = compute_targets_plan(&union, &units, &targets, &takeover, &gone);
+        let workbuddy = plan
+            .recipients
+            .iter()
+            .find(|r| r.id == "workbuddy")
+            .unwrap();
+        assert_eq!(workbuddy.action, RecipientAction::Prune);
+        assert_eq!(workbuddy.names, vec!["alpha".to_string()]);
+        assert!(validate_targets_plan(&plan).is_ok());
+        let json: serde_json::Value =
+            serde_json::from_str(&targets_file_json(&plan, "v").unwrap()).unwrap();
+        let entry = json["recipients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "workbuddy")
+            .unwrap();
+        assert_eq!(entry["action"], "prune");
+        assert_eq!(entry["names"][0], "alpha");
+        // Nothing removed by the user, or no folder left: plain skip.
+        let kept = BTreeMap::from([row("u1", "workbuddy", true)]);
+        let plan = compute_targets_plan(&union, &units, &kept, &takeover, &gone);
+        let workbuddy = plan
+            .recipients
+            .iter()
+            .find(|r| r.id == "workbuddy")
+            .unwrap();
+        assert_eq!(workbuddy.action, RecipientAction::Skip);
+        fs::remove_dir_all(&folder).unwrap();
+        let plan = compute_targets_plan(&union, &units, &targets, &takeover, &gone);
+        let workbuddy = plan
+            .recipients
+            .iter()
+            .find(|r| r.id == "workbuddy")
+            .unwrap();
+        assert_eq!(workbuddy.action, RecipientAction::Skip);
     }
 
     #[test]

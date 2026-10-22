@@ -384,10 +384,12 @@ if ($TargetsMode) {
     if ($KnownTargetRecipients -notcontains $recipientId) {
       throw "Agent Skill targets name an unknown AI tool: $recipientId. Existing AI tool links were preserved."
     }
-    if (@('deliver', 'release', 'skip') -notcontains $recipientAction) {
+    if (@('deliver', 'release', 'skip', 'prune') -notcontains $recipientAction) {
       throw "Agent Skill targets use an unknown action: $recipientAction. Existing AI tool links were preserved."
     }
-    foreach ($name in @($recipient.names)) {
+    # Prune names only remove SkillHub's own links, so they need not be in the allowlist.
+    $namesToCheck = if ($recipientAction -eq 'prune') { @() } else { @($recipient.names) }
+    foreach ($name in $namesToCheck) {
       if (-not [string]::IsNullOrWhiteSpace([string]$name) -and -not $unionNames.ContainsKey([string]$name)) {
         throw "Agent Skill allowlist contains no entry $name requested for $recipientId. Existing AI tool links were preserved."
       }
@@ -657,6 +659,24 @@ function Remove-TargetSkillLinks([string]$RecipientSkillsRoot, [string]$LinkSour
   }
 }
 
+# v3.3 prune (an uninstalled tool that is still taken over): remove only the named
+# entries, and only when they are reparse points into SkillHub's own folders.
+function Remove-NamedTargetSkillLinks([string]$RecipientSkillsRoot, [string]$LinkSourceRoot, [string[]]$Names, $Entries) {
+  $rootItem = Get-PathItemNoFollow $RecipientSkillsRoot
+  if ($null -eq $rootItem -or -not $rootItem.PSIsContainer) { return }
+  if (($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return }
+  foreach ($name in @($Names)) {
+    $entryName = [string]$name
+    if ([string]::IsNullOrWhiteSpace($entryName) -or $entryName -match '[\\/]' -or $entryName -eq '.' -or $entryName -eq '..') { continue }
+    $item = Get-PathItemNoFollow (Join-Path $RecipientSkillsRoot $entryName)
+    if ($null -eq $item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) { continue }
+    if (Test-SkillHubLinkTarget $item.Name ([string]$item.Target) $LinkSourceRoot) {
+      Remove-ReparsePointPath $item.FullName
+      $Entries.Add([PSCustomObject]@{ name = $item.Name; state = 'removed'; detail = '' }) | Out-Null
+    }
+  }
+}
+
 function Sync-ManagedSkillDirectory([string]$RecipientSkillsRoot, [string]$LinkSourceRoot = $Shared, [switch]$PreserveConflicts) {
   # Older SkillHub releases linked the entire recipient Skills directory to the
   # flat active catalog. Convert only that known managed junction into a real
@@ -847,6 +867,9 @@ if ($TargetsMode) {
         if ($action -eq 'release') {
           Remove-TargetSkillLinks $path $linkRoot $entries
           $outcome = 'released'
+        } elseif ($action -eq 'prune') {
+          Remove-NamedTargetSkillLinks $path $linkRoot @($recipient.names) $entries
+          $outcome = 'skipped'
         } elseif (-not (Get-TargetRecipientPresence $id)) {
           # I-12: never create the folder of a tool without install evidence.
           $outcome = 'skipped-not-installed'
