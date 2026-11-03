@@ -34,10 +34,11 @@ function Commit([string]$Repo, [string]$Message) {
   Invoke-TestGit $Repo @('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', $Message) | Out-Null
   return (Invoke-TestGit $Repo @('rev-parse', 'HEAD'))
 }
-function Invoke-Sync([string]$Pending, [switch]$Gated) {
+function Invoke-Sync([string]$Pending, [switch]$Gated, [switch]$UpdateOnly, [string]$Unchanged = '', [switch]$NoPull) {
   $startInfo = [Diagnostics.ProcessStartInfo]::new()
   $startInfo.FileName = (Get-Process -Id $PID).Path
   $startInfo.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$runtimeScript`" -GitUpdateBudgetSeconds 60"
+  if ($NoPull) { $startInfo.Arguments += ' -NoPull' }
   $startInfo.UseShellExecute = $false
   $startInfo.RedirectStandardOutput = $true
   $startInfo.RedirectStandardError = $true
@@ -49,6 +50,8 @@ function Invoke-Sync([string]$Pending, [switch]$Gated) {
     $startInfo.EnvironmentVariables['AI_SKILLHUB_GATED_UPDATES'] = '1'
     $startInfo.EnvironmentVariables['AI_SKILLHUB_PENDING_FAST_FORWARDS'] = $Pending
   }
+  if ($UpdateOnly) { $startInfo.EnvironmentVariables['AI_SKILLHUB_UPDATE_ONLY'] = '1' }
+  if ($Unchanged) { $startInfo.EnvironmentVariables['AI_SKILLHUB_UNCHANGED_REPOS'] = $Unchanged }
   $process = [Diagnostics.Process]::Start($startInfo)
   $stdout = $process.StandardOutput.ReadToEndAsync()
   $stderr = $process.StandardError.ReadToEndAsync()
@@ -90,12 +93,61 @@ try {
   Assert-True ($item.from -eq $first -and $item.to -eq $second) 'from/to are the old and the fetched revision'
   Assert-True ([IO.Path]::GetFullPath([string]$item.path) -eq [IO.Path]::GetFullPath($clone)) 'the listed path is the clone'
 
+  # Update only: the report is written, the catalog scan and publish are not.
+  $reportJson = Join-Path $reports 'last-sync.json'
+  $reportMd = Join-Path $reports 'last-sync.md'
+  $managed = Join-Path $state 'sync-state\managed-links.json'
+  foreach ($old in @($reportJson, $reportMd, $managed, $pending)) { Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }
+  $run = Invoke-Sync $pending -Gated -UpdateOnly
+  Assert-True ($run.ExitCode -eq 0) "update-only sync exits 0: $($run.Stderr)"
+  Assert-True (Test-Path -LiteralPath $pending) 'update-only still lists the fast-forward'
+  Assert-True (Test-Path -LiteralPath $reportJson) 'update-only still writes the results'
+  Assert-True (-not (Test-Path -LiteralPath $reportMd)) 'update-only does not write the catalog report'
+  Assert-True (-not (Test-Path -LiteralPath $managed)) 'update-only does not publish the catalog'
+  Assert-True ($run.Stdout -notmatch 'Discovering skills') 'update-only does not walk the sources'
+  $report = Get-Content -LiteralPath $reportJson -Raw -Encoding UTF8 | ConvertFrom-Json
+  $row = @($report.repositories | Where-Object { $_.Repository -eq 'demo-pack' })[0]
+  Assert-True ($row.Status -eq 'ok' -and $row.Message -like 'Fetched*') 'the fetched update is reported'
+  Assert-True ($report.activeSkills -eq 0) 'nothing was published yet'
+  # The rebuild that follows publishes the catalog: its size is corrected, the results stay.
+  $run = Invoke-Sync '' -NoPull
+  Assert-True ($run.ExitCode -eq 0) "catalog run exits 0: $($run.Stderr)"
+  Assert-True (Test-Path -LiteralPath $managed) 'the catalog run publishes'
+  $report = Get-Content -LiteralPath $reportJson -Raw -Encoding UTF8 | ConvertFrom-Json
+  $published = [string](Get-Content -LiteralPath $managed -Raw) | ConvertFrom-Json
+  $publishedCount = 0
+  foreach ($entry in $published) { $publishedCount++ }
+  Assert-True ($publishedCount -gt 0 -and $report.activeSkills -eq $publishedCount) "the report counts what was published ($($report.activeSkills) vs $publishedCount)"
+  $row = @($report.repositories | Where-Object { $_.Repository -eq 'demo-pack' })[0]
+  Assert-True ($row.Message -like 'Fetched*') 'the catalog run keeps the update results'
+
+  # A folder SkillHub found exactly at its remote ref needs no status and no fetch, even
+  # though this fixture's upstream did move: what is listed is taken as the answer. Names
+  # are matched as a list, also with several of them, and a broken list just means no skips.
+  $unchanged = Join-Path $state 'unchanged.json'
+  Write-Text $unchanged '["other-pack","demo-pack"]'
+  Invoke-TestGit $clone @('update-ref', '-d', 'refs/remotes/origin/main') | Out-Null
+  Remove-Item -LiteralPath $pending -Force -ErrorAction SilentlyContinue
+  $run = Invoke-Sync $pending -Gated -UpdateOnly -Unchanged $unchanged
+  Assert-True ($run.ExitCode -eq 0) "skip-list sync exits 0: $($run.Stderr)"
+  Assert-True ($run.Stdout -notmatch 'Pulling') 'a listed folder is not fetched'
+  Assert-True (-not (Invoke-TestGit $clone @('for-each-ref', 'refs/remotes/origin/main'))) 'no fetch restored the tracking ref'
+  $list = Get-Content -LiteralPath $pending -Raw -Encoding UTF8 | ConvertFrom-Json
+  Assert-True (@($list.items).Count -eq 0) 'a listed folder has nothing pending'
+  $report = Get-Content -LiteralPath $reportJson -Raw -Encoding UTF8 | ConvertFrom-Json
+  $row = @($report.repositories | Where-Object { $_.Repository -eq 'demo-pack' })[0]
+  Assert-True ($row.Status -eq 'ok' -and $row.Message -eq 'Already up to date.') 'a listed folder reads as unchanged'
+  Write-Text $unchanged 'not json'
+  $run = Invoke-Sync $pending -Gated -UpdateOnly -Unchanged $unchanged
+  Assert-True ($run.ExitCode -eq 0) "broken list sync exits 0: $($run.Stderr)"
+  Assert-True ((Invoke-TestGit $clone @('rev-parse', 'origin/main')) -eq $second) 'a broken list skips nothing'
+
   # Not gated (manual 更新 of older builds, -NoPull runs keep their behaviour): it pulls.
   $run = Invoke-Sync ''
   Assert-True ($run.ExitCode -eq 0) "plain sync exits 0: $($run.Stderr)"
   Assert-True ((Invoke-TestGit $clone @('rev-parse', 'HEAD')) -eq $second) 'without the gate the script still pulls'
 
-  Write-Host 'PASS: gated sync fetches only and lists the fast-forward; ungated sync still pulls.'
+  Write-Host 'PASS: gated sync fetches only and lists the fast-forward; update-only and the skip list do what they say; ungated sync still pulls.'
 } finally {
   if ($root.StartsWith($tempBase, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $root)) {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue

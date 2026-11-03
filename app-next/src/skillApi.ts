@@ -20,6 +20,8 @@ import type {
   OnboardingState,
   ParsedSkillSource,
   ProbeFileText,
+  SecurityConfirmResult,
+  SecurityReviewItem,
   SkillAgentList,
   SkillDeliveryState,
   SkillSourceDroppedEvent,
@@ -125,6 +127,22 @@ export async function setSourceLibraryEnabled(
 export async function requestSkillDelivery(reason: string, depth: DeliveryDepth, refreshDetection?: boolean): Promise<DeliveryJobTicket> {
   if (!desktop()) return preview("request_skill_delivery", { reason, depth, refreshDetection });
   return wrap(invoke<DeliveryJobTicket>("request_skill_delivery", { reason, depth, refreshDetection: refreshDetection ?? null }));
+}
+
+/** Every pack waiting to be looked at, or one pack whatever its state. */
+export async function listSecurityReviews(sourceId?: string): Promise<SecurityReviewItem[]> {
+  if (!desktop()) return preview("list_security_reviews", { sourceId: sourceId ?? null });
+  return wrap(invoke<SecurityReviewItem[]>("list_security_reviews", { sourceId: sourceId ?? null }));
+}
+
+export async function confirmSecurityReviews(sourceIds: string[]): Promise<SecurityConfirmResult> {
+  if (!desktop()) return preview("confirm_security_reviews", { sourceIds });
+  return wrap(invoke<SecurityConfirmResult>("confirm_security_reviews", { sourceIds }));
+}
+
+export async function rescanSourceSecurity(sourceId: string): Promise<SecurityReviewItem> {
+  if (!desktop()) return preview("rescan_source_security", { sourceId });
+  return wrap(invoke<SecurityReviewItem>("rescan_source_security", { sourceId }));
 }
 
 /* ---------- onboarding ---------- */

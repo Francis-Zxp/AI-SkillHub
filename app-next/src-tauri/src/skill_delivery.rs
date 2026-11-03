@@ -307,7 +307,7 @@ pub(crate) fn ensure_schema(connection: &Connection) -> Result<(), String> {
             )
             .map_err(|error| format!("Cannot add security review column: {error}"))?;
     }
-    Ok(())
+    crate::source_governance::ensure_security_evidence_schema(connection)
 }
 
 pub(crate) fn read_pref(connection: &Connection, key: &str) -> Result<Option<String>, String> {
@@ -460,18 +460,32 @@ pub(crate) fn read_targets(
     Ok(map)
 }
 
+/// Whether the scan row `ss` lets its pack reach the AI tools (I-5). A positive
+/// list, so a missing row or an unknown status holds the pack: it passed, or it
+/// was reviewed, or it is on the one-time first-scan list. `blocked` and
+/// `scan-failed` can never be confirmed.
+macro_rules! security_allows_delivery_sql {
+    () => {
+        "(ss.scan_status IN ('passed', 'clean')
+          OR (ss.scan_status = 'review' AND COALESCE(ss.review_confirmed_at, '') <> '')
+          OR (ss.scan_status IN ('review', 'not-scanned') AND COALESCE(ss.first_scan_grace, 0) = 1))"
+    };
+}
+
 /// SQL definition of a library-enabled unit (§3.1) that needs no filesystem
 /// access: an enabled pack that is not waiting for a security review and has
 /// at least one enabled skill, or an enabled standalone skill.
-const LIBRARY_ENABLED_UNITS_SQL: &str = "
+const LIBRARY_ENABLED_UNITS_SQL: &str = concat!(
+    "
     SELECT s.id AS unit_id
     FROM sources s
     LEFT JOIN source_overrides so ON so.source_id = s.id
     LEFT JOIN source_security_state ss ON ss.source_id = s.id
     WHERE COALESCE(so.enabled, s.enabled, 1) = 1
       AND s.name <> 'AI-SkillHub-local-routers'
-      AND (ss.scan_status IS NULL OR ss.scan_status NOT IN ('review', 'blocked')
-           OR COALESCE(ss.review_confirmed_at, '') <> '')
+      AND ",
+    security_allows_delivery_sql!(),
+    "
       AND EXISTS (
         SELECT 1 FROM skills k LEFT JOIN skill_overrides ko ON ko.skill_id = k.id
         WHERE k.source_id = s.id AND COALESCE(ko.enabled, k.enabled, 1) = 1)
@@ -481,7 +495,15 @@ const LIBRARY_ENABLED_UNITS_SQL: &str = "
     LEFT JOIN skill_overrides ko ON ko.skill_id = k.id
     WHERE (k.source_id IS NULL OR k.source_id = '')
       AND COALESCE(k.is_router_hub, 0) = 0
-      AND COALESCE(ko.enabled, k.enabled, 1) = 1";
+      AND COALESCE(ko.enabled, k.enabled, 1) = 1"
+);
+
+/// Packs the delivery gate holds back: they have a scan row that does not allow
+/// delivery. (A pack with no row at all has not been scanned yet.)
+pub(crate) const SECURITY_HELD_SOURCES_SQL: &str = concat!(
+    "SELECT ss.source_id FROM source_security_state ss WHERE NOT ",
+    security_allows_delivery_sql!()
+);
 
 /// §2.4 default materialization: a library-enabled unit with zero rows gets a
 /// desired row for every taken-over tool that auto-adds new packs. Existing
@@ -897,17 +919,18 @@ struct SkillRow {
 
 fn read_unit_sources(connection: &Connection) -> Result<Vec<SourceRow>, String> {
     let mut statement = connection
-        .prepare(
+        .prepare(concat!(
             "SELECT s.id, s.name, COALESCE(s.local_path, ''),
                     COALESCE(NULLIF(so.source_type, ''), s.source_type),
                     COALESCE(so.enabled, s.enabled, 1),
-                    CASE WHEN ss.scan_status IN ('review', 'blocked')
-                          AND COALESCE(ss.review_confirmed_at, '') = '' THEN 1 ELSE 0 END
+                    CASE WHEN ",
+            security_allows_delivery_sql!(),
+            " THEN 0 ELSE 1 END
              FROM sources s
              LEFT JOIN source_overrides so ON so.source_id = s.id
              LEFT JOIN source_security_state ss ON ss.source_id = s.id
-             ORDER BY lower(s.name), s.id",
-        )
+             ORDER BY lower(s.name), s.id"
+        ))
         .map_err(|error| format!("Cannot prepare unit sources: {error}"))?;
     let rows = statement
         .query_map([], |row| {
@@ -1256,16 +1279,19 @@ pub(crate) fn unit_library_reason(
     }
     let row = connection
         .query_row(
-            "SELECT COALESCE(so.enabled, s.enabled, 1),
-                    CASE WHEN ss.scan_status IN ('review', 'blocked')
-                          AND COALESCE(ss.review_confirmed_at, '') = '' THEN 1 ELSE 0 END,
+            concat!(
+                "SELECT COALESCE(so.enabled, s.enabled, 1),
+                    CASE WHEN ",
+                security_allows_delivery_sql!(),
+                " THEN 0 ELSE 1 END,
                     (SELECT COUNT(*) FROM skills k WHERE k.source_id = s.id),
                     (SELECT COUNT(*) FROM skills k LEFT JOIN skill_overrides ko ON ko.skill_id = k.id
                       WHERE k.source_id = s.id AND COALESCE(ko.enabled, k.enabled, 1) = 1)
              FROM sources s
              LEFT JOIN source_overrides so ON so.source_id = s.id
              LEFT JOIN source_security_state ss ON ss.source_id = s.id
-             WHERE s.id = ?1",
+             WHERE s.id = ?1"
+            ),
             params![unit_id],
             |row| {
                 Ok((
@@ -3126,12 +3152,7 @@ pub(crate) fn set_source_library_enabled_rows(
         )
         .map_err(|error| format!("Cannot save pack state: {error}"))?;
     if enabled && review_confirmed {
-        connection
-            .execute(
-                "UPDATE source_security_state SET review_confirmed_at = ?2 WHERE source_id = ?1",
-                params![source_id, now],
-            )
-            .map_err(|error| format!("Cannot record security review: {error}"))?;
+        crate::source_governance::confirm_security_reviews(connection, &[source_id.to_string()])?;
     }
     Ok(())
 }
@@ -3143,10 +3164,12 @@ pub(crate) fn pending_security_review(
 ) -> Result<Option<(String, String)>, String> {
     connection
         .query_row(
-            "SELECT scan_status, high_findings, medium_findings, scanned_files
-             FROM source_security_state
-             WHERE source_id = ?1 AND scan_status IN ('review', 'blocked')
-               AND COALESCE(review_confirmed_at, '') = ''",
+            concat!(
+                "SELECT ss.scan_status, ss.high_findings, ss.medium_findings, ss.scanned_files
+             FROM source_security_state ss
+             WHERE ss.source_id = ?1 AND NOT ",
+                security_allows_delivery_sql!()
+            ),
             params![source_id],
             |row| {
                 Ok((
@@ -3292,6 +3315,15 @@ mod tests {
                 params![id, i64::from(enabled)],
             )
             .unwrap();
+        // Scanned and clean unless a test says otherwise: without a row a pack
+        // is not delivered at all.
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO source_security_state (source_id, scan_status)
+                 VALUES (?1, 'passed')",
+                params![id],
+            )
+            .unwrap();
     }
 
     fn add_skill(connection: &Connection, id: &str, source: &str) {
@@ -3394,7 +3426,7 @@ mod tests {
             .execute_batch(
                 "INSERT INTO source_overrides (source_id, enabled, updated_at)
                     VALUES ('pack-library-only', 0, '1');
-                 INSERT INTO source_security_state (source_id, scan_status)
+                 INSERT OR REPLACE INTO source_security_state (source_id, scan_status)
                     VALUES ('pack-enabled-flagged', 'review'), ('pack-library-only', 'review');",
             )
             .unwrap();
@@ -3471,7 +3503,7 @@ mod tests {
         add_skill(&connection, "f1", "pack-flagged");
         connection
             .execute(
-                "INSERT INTO source_security_state (source_id, scan_status) VALUES ('pack-flagged', 'review')",
+                "INSERT OR REPLACE INTO source_security_state (source_id, scan_status) VALUES ('pack-flagged', 'review')",
                 [],
             )
             .unwrap();
@@ -3871,7 +3903,7 @@ mod tests {
         add_skill(&connection, "f1", "pack-flagged");
         connection
             .execute(
-                "INSERT INTO source_security_state (source_id, scan_status) VALUES ('pack-flagged', 'review')",
+                "INSERT OR REPLACE INTO source_security_state (source_id, scan_status) VALUES ('pack-flagged', 'review')",
                 [],
             )
             .unwrap();

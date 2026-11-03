@@ -8,7 +8,7 @@ import { getLang, t } from "../i18n";
 import { localizedSkillDescription } from "../localizedDescriptions";
 import { rowCallName, rowFilterState, type LibraryRow } from "../skillCounts";
 import { drawerTargetControl, orderTargetsForRow, targetIconView } from "../deliveryView";
-import { readLibrarySkillDocument } from "../skillApi";
+import { readLibrarySkillDocument, rescanSourceSecurity } from "../skillApi";
 import { normalizeSkillHubError, skillHubErrorText } from "../skillErrors";
 import type {
   AgentId,
@@ -35,6 +35,7 @@ import {
   copyTextToClipboard
 } from "../appShared";
 import { Dialog, Drawer, StarRating, ToggleSwitch, useConfirm } from "../components/ui";
+import { SecurityFindingList, useSecurityReview } from "./SecurityReview";
 import { AgentGlyph } from "../components/shell";
 import { PromptPanel } from "./PromptPanel";
 import "./library.css";
@@ -718,37 +719,64 @@ export function ReviewSecurityDialog({
   source: SourceCard;
 }) {
   const [busy, setBusy] = useState(false);
+  const { item, reload } = useSecurityReview(source.id);
   const security = signals?.factors.find(factor => factor.key === "security");
+  const refused = item !== null && item.status !== "review" && item.status !== "passed";
   return (
     <Dialog
-      className="review-dialog"
+      className="review-dialog sec-center"
       footer={
         <>
           <button className="secondary-action" onClick={onClose} type="button">{t("common.cancel")}</button>
-          <button
-            className="primary-action"
-            data-testid="review-confirm"
-            disabled={busy}
-            onClick={async () => {
-              setBusy(true);
-              try {
-                await onConfirm();
-              } finally {
-                setBusy(false);
-              }
-            }}
-            type="button"
-          >
-            {busy ? t("v33.saving") : t("v33.reviewConfirm")}
-          </button>
+          {refused ? (
+            <button
+              className="primary-action"
+              data-testid="review-rescan"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  await rescanSourceSecurity(source.id);
+                  reload();
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              type="button"
+            >
+              {t("sec.rescan")}
+            </button>
+          ) : (
+            <button
+              className="primary-action"
+              data-testid="review-confirm"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  await onConfirm();
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              type="button"
+            >
+              {busy ? t("v33.saving") : t("v33.reviewConfirm")}
+            </button>
+          )}
         </>
       }
       onClose={onClose}
       testId="review-dialog"
       title={t("v33.reviewTitle", { name: source.name })}
     >
-      <p className="dialog-text">{security?.detail || signals?.summary || t("v33.reviewFallback")}</p>
-      <p className="dialog-text strong">{t("v33.reviewBody")}</p>
+      {refused ? (
+        <p className="dialog-text">{item.status === "scan-failed" ? t("sec.summaryFailed") : t("sec.summaryBlocked")}</p>
+      ) : (
+        <p className="dialog-text">{security?.detail || signals?.summary || t("v33.reviewFallback")}</p>
+      )}
+      {item && <SecurityFindingList findings={item.findings} total={item.totalFindings} />}
+      {!refused && <p className="dialog-text strong">{t("v33.reviewBody")}</p>}
     </Dialog>
   );
 }

@@ -1267,3 +1267,35 @@ export type AgentSkillInventory = {
 };
 export type LibrarySkillDocument = { skillId: string; path: string; content: string; truncated: boolean; files: string[] };
 export type TroubleshootingReport = { reportPath: string; folderPath: string; generatedAt: string };
+
+/** What the safety check found in one file (`severity` "note": an executable it could not read). */
+export type SecurityFinding = {
+  ruleId: string;
+  severity: "high" | "medium" | "note" | string;
+  category: string;
+  relativePath: string;
+  line: number;
+  summary: string;
+  evidence: string;
+  contentDigest: string;
+};
+
+/** A pack whose scan result nobody has confirmed. `inGrace`: already in use before scans were recorded. */
+export type SecurityReviewItem = {
+  sourceId: string;
+  name: string;
+  status: "review" | "blocked" | "scan-failed" | string;
+  inGrace: boolean;
+  enabled: boolean;
+  scannedFiles: number;
+  highFindings: number;
+  mediumFindings: number;
+  checkedAt: string;
+  findings: SecurityFinding[];
+  totalFindings: number;
+};
+
+export type SecurityConfirmResult = {
+  reviews: SecurityReviewItem[];
+  jobId: number | null;
+};

@@ -25,6 +25,7 @@ import type {
   SkillDeliveryState,
   SkillFolderCard,
   SkillHubError,
+  SecurityReviewItem,
   SkillTarget,
   SourceCard,
   SourcePopularityCard,
@@ -96,6 +97,7 @@ const ImportSheet = lazy(() => import("./pages/ImportSheet").then(module => ({ d
 const Onboarding = lazy(() => import("./pages/Onboarding").then(module => ({ default: module.Onboarding })));
 const SkillDrawer = lazy(() => import("./pages/SkillDrawer").then(module => ({ default: module.SkillDrawer })));
 const ReviewSecurityDialog = lazy(() => import("./pages/SkillDrawer").then(module => ({ default: module.ReviewSecurityDialog })));
+const SecurityReviewCenter = lazy(() => import("./pages/SecurityReview").then(module => ({ default: module.SecurityReviewCenter })));
 const McpCenter = lazy(() => import("./McpCenter").then(module => ({ default: module.McpCenter })));
 
 type SourceMutationResult = {
@@ -253,6 +255,8 @@ export function App() {
   const [importSheet, setImportSheet] = useState<{ text: string; autoProbe: boolean; nonce: number } | null>(null);
   const [detail, setDetail] = useState<{ key: string; tab: DrawerTab; nonce: number } | null>(null);
   const [reviewSourceId, setReviewSourceId] = useState("");
+  const [securityReviews, setSecurityReviews] = useState<SecurityReviewItem[]>([]);
+  const [reviewCenterOpen, setReviewCenterOpen] = useState(false);
   const [problemsOpen, setProblemsOpen] = useState(false);
   const [settingsFocus, setSettingsFocus] = useState("");
   const [onboardingDeferred, setOnboardingDeferred] = useState(false);
@@ -743,6 +747,22 @@ export function App() {
       // The last known state stays visible; the next job event retries.
       console.warn("Delivery state is unavailable; keeping the last known state.", messageFromError(error));
     }
+    void refreshSecurityReviews();
+  }
+
+  async function refreshSecurityReviews() {
+    try {
+      const items = await skillApi.listSecurityReviews();
+      setSecurityReviews(items);
+      // The first scan of packs already in use is listed once, without asking anyone to
+      // go looking for it (the owner's decision of 2026-11-03); the entry stays on the page.
+      if (items.some(item => item.inGrace) && !firstScanListShown()) {
+        rememberFirstScanListShown();
+        setReviewCenterOpen(true);
+      }
+    } catch (error) {
+      console.warn("Security reviews are unavailable.", messageFromError(error));
+    }
   }
 
   function scheduleDeliveryRefresh(delay = 120) {
@@ -961,7 +981,8 @@ export function App() {
       return true;
     } catch (error) {
       const normalized = normalizeSkillHubError(error);
-      if (normalized.code === "SECURITY_REVIEW_REQUIRED") {
+      // A refused pack cannot be confirmed, but what was found is still worth reading.
+      if (normalized.code === "SECURITY_REVIEW_REQUIRED" || normalized.code === "SECURITY_BLOCKED") {
         setReviewSourceId(source.id);
         return false;
       }
@@ -2282,7 +2303,9 @@ export function App() {
                 onUpdateFolder={(folderId, name, note, color) => runSkillFolderCommand(
                   "update_skill_folder", { folderId, name, note, color }, t("folders.updated")
                 )}
+                onOpenReviews={() => setReviewCenterOpen(true)}
                 paused={delivery?.paused ?? false}
+                reviewCount={securityReviews.length}
                 rows={rows}
               />
             )}
@@ -2435,10 +2458,21 @@ export function App() {
               if (ok) {
                 setReviewSourceId("");
                 toastMessage(t("v33.reviewEnabled", { name: reviewSource.name }), "ok");
+                void refreshSecurityReviews();
               }
             }}
             signals={snapshot?.sourceQualitySignals.find(item => item.sourceId === reviewSource.id) ?? null}
             source={reviewSource}
+          />
+        )}
+        {reviewCenterOpen && (
+          <SecurityReviewCenter
+            initial={securityReviews}
+            onChanged={items => {
+              setSecurityReviews(items);
+              scheduleDeliveryRefresh(400);
+            }}
+            onClose={() => setReviewCenterOpen(false)}
           />
         )}
       </Suspense>
@@ -2486,6 +2520,20 @@ function readFlag(key: string) {
     return window.localStorage.getItem(key) === "1";
   } catch {
     return false;
+  }
+}
+
+const FIRST_SCAN_LIST_SHOWN_KEY = "ai-skillhub-first-scan-list-shown";
+
+function firstScanListShown() {
+  return readFlag(FIRST_SCAN_LIST_SHOWN_KEY);
+}
+
+function rememberFirstScanListShown() {
+  try {
+    window.localStorage.setItem(FIRST_SCAN_LIST_SHOWN_KEY, "1");
+  } catch {
+    /* It may show once more; the list itself is safe to see again. */
   }
 }
 

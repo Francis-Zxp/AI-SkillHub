@@ -205,6 +205,25 @@ function Stop-ProcessTreeQuietly([System.Diagnostics.Process]$Process) {
 # AI_SKILLHUB_PENDING_FAST_FORWARDS.
 $GatedUpdates = ([string]$env:AI_SKILLHUB_GATED_UPDATES) -eq '1'
 $PendingFastForwards = New-Object System.Collections.Generic.List[object]
+# AI_SKILLHUB_UPDATE_ONLY=1: stop after the repository updates. SkillHub rebuilds the
+# catalog once afterwards, from the final tree, and only if something moved.
+$UpdateOnly = ([string]$env:AI_SKILLHUB_UPDATE_ONLY) -eq '1'
+# AI_SKILLHUB_UNCHANGED_REPOS: a JSON list of source folders SkillHub just found exactly at
+# their remote ref. Nothing can arrive for those, so they need no safety check and no fetch.
+$UnchangedRepos = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+if (-not [string]::IsNullOrWhiteSpace([string]$env:AI_SKILLHUB_UNCHANGED_REPOS)) {
+  try {
+    # PowerShell 5.1 hands a JSON array down the pipeline as one object: keep it in
+    # a variable so foreach walks its items.
+    $unchangedNames = [IO.File]::ReadAllText([string]$env:AI_SKILLHUB_UNCHANGED_REPOS) | ConvertFrom-Json
+    foreach ($unchangedName in $unchangedNames) {
+      $UnchangedRepos.Add([string]$unchangedName) | Out-Null
+    }
+  } catch {
+    # Without the list every source is simply checked the slower way.
+    $UnchangedRepos.Clear()
+  }
+}
 function New-GitResult([int]$ExitCode, [string]$Stdout, [string]$Stderr) {
   return [PSCustomObject]@{ Label = ''; ExitCode = $ExitCode; TimedOut = $false; Stdout = $Stdout; Stderr = $Stderr }
 }
@@ -1435,6 +1454,10 @@ foreach ($repo in $ConfiguredRepositoriesForUpdate) {
   }
 
   if (Test-Path -LiteralPath (Join-Path $target '.git')) {
+    if (-not $NoPull -and $UnchangedRepos.Contains([string]$repo.name)) {
+      Add-RepoUpdateLog ([string]$repo.name) 'pull' 'ok' 'Already up to date.'
+      continue
+    }
     if (-not $NoPull) {
       $configuredAttemptCap = $GitStatusAttemptCapSeconds + $GitNetworkAttemptCapSeconds
       if (-not (Test-GitUpdateBudget ($configuredAttemptCap + $ManualGitUpdateReserveSeconds))) {
@@ -1541,6 +1564,10 @@ if ($Config.autoDiscoverManualRepos -and -not $ReportOnly -and -not $NoPull) {
       Add-RepoUpdateLog $manualRepo.Name 'pull' 'pinned' "Pinned revision $pinnedRevision; network update skipped."
       continue
     }
+    if ($UnchangedRepos.Contains($manualRepo.Name)) {
+      Add-RepoUpdateLog $manualRepo.Name 'pull' 'ok' 'Already up to date.'
+      continue
+    }
     if (-not (Test-GitUpdateBudget $ManualAttemptCapSeconds)) {
       if ([string]::IsNullOrWhiteSpace($ManualBudgetDeferred)) { $ManualBudgetDeferred = $manualRepo.Name }
       Write-Warning "Git update budget exhausted. Deferring manual repository $($manualRepo.Name) to a later rotation."
@@ -1631,6 +1658,49 @@ if (-not $ReportOnly -and -not $NoPull) {
 }
 
 Add-SyncTiming 'repository updates'
+
+function Write-LastSyncJson([int]$ActiveSkills) {
+  $failedUpdates = @($RepoUpdateLog | Where-Object { $_.Status -in @('failed', 'timeout', 'governance-blocked', 'pinned-missing', 'safety-check-failed', 'not-git') })
+  $successfulUpdates = @($RepoUpdateLog | Where-Object { $_.Status -eq 'ok' })
+  $skippedUpdates = @($RepoUpdateLog | Where-Object { $_.Status -in @('skipped', 'pinned', 'dirty-blocked') })
+  $syncStatus = if ($RepoUpdateLog.Count -eq 0 -or $successfulUpdates.Count -eq 0) {
+    if ($failedUpdates.Count -gt 0) { 'failed' } else { 'no-network-update' }
+  } elseif ($failedUpdates.Count -gt 0 -or $skippedUpdates.Count -gt 0) {
+    'partial'
+  } else {
+    'ok'
+  }
+  Write-JsonUtf8 $ReportJsonPath ([PSCustomObject]@{
+    schemaVersion = 1
+    generatedAt = (Get-Date).ToUniversalTime().ToString('o')
+    status = $syncStatus
+    total = $RepoUpdateLog.Count
+    succeeded = $successfulUpdates.Count
+    failed = $failedUpdates.Count
+    skipped = $skippedUpdates.Count
+    activeSkills = $ActiveSkills
+    timings = @($SyncTimings.ToArray())
+    # Windows PowerShell 5.1 can throw "Argument types do not match" when a
+    # generic List[object] is wrapped directly with @(...). Materialize a plain
+    # object array before ConvertTo-Json so partial syncs still finish normally.
+    repositories = @($RepoUpdateLog.ToArray())
+  }) 8
+}
+
+if ($UpdateOnly) {
+  # The catalog did not change here; its size is the one last published.
+  $publishedCount = 0
+  try {
+    if (Test-Path -LiteralPath $StatePath) {
+      $publishedState = [string](Get-Content -LiteralPath $StatePath -Raw -ErrorAction Stop) | ConvertFrom-Json
+      foreach ($publishedEntry in $publishedState) { $publishedCount++ }
+    }
+  } catch {
+    $publishedCount = 0
+  }
+  Write-LastSyncJson $publishedCount
+  exit 0
+}
 
 Write-Host ''
 Write-Host 'Discovering skills...'
@@ -1942,31 +2012,19 @@ foreach ($repo in ($Config.repositories | Where-Object { $_.type -eq 'prompt' })
 }
 
 Write-Utf8Bom $ReportPath ($report -join [Environment]::NewLine)
-$failedUpdates = @($RepoUpdateLog | Where-Object { $_.Status -in @('failed', 'timeout', 'governance-blocked', 'pinned-missing', 'safety-check-failed', 'not-git') })
-$successfulUpdates = @($RepoUpdateLog | Where-Object { $_.Status -eq 'ok' })
-$skippedUpdates = @($RepoUpdateLog | Where-Object { $_.Status -in @('skipped', 'pinned', 'dirty-blocked') })
-$syncStatus = if ($RepoUpdateLog.Count -eq 0 -or $successfulUpdates.Count -eq 0) {
-  if ($failedUpdates.Count -gt 0) { 'failed' } else { 'no-network-update' }
-} elseif ($failedUpdates.Count -gt 0 -or $skippedUpdates.Count -gt 0) {
-  'partial'
-} else {
-  'ok'
-}
 if (-not $NoPull -or -not (Test-Path -LiteralPath $ReportJsonPath -PathType Leaf)) {
-  Write-JsonUtf8 $ReportJsonPath ([PSCustomObject]@{
-    schemaVersion = 1
-    generatedAt = (Get-Date).ToUniversalTime().ToString('o')
-    status = $syncStatus
-    total = $RepoUpdateLog.Count
-    succeeded = $successfulUpdates.Count
-    failed = $failedUpdates.Count
-    skipped = $skippedUpdates.Count
-    activeSkills = $selected.Count
-    # Windows PowerShell 5.1 can throw "Argument types do not match" when a
-    # generic List[object] is wrapped directly with @(...). Materialize a plain
-    # object array before ConvertTo-Json so partial syncs still finish normally.
-    repositories = @($RepoUpdateLog.ToArray())
-  }) 8
+  Write-LastSyncJson $selected.Count
+} else {
+  # The last update's results stay; only the catalog's size was just decided here.
+  try {
+    $lastSync = Get-Content -LiteralPath $ReportJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ([int]$lastSync.activeSkills -ne $selected.Count) {
+      $lastSync.activeSkills = $selected.Count
+      Write-JsonUtf8 $ReportJsonPath $lastSync 8
+    }
+  } catch {
+    Write-Warning 'The last sync report could not be updated; its results remain valid.'
+  }
 }
 Add-SyncTiming 'report written'
 

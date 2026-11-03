@@ -16,6 +16,7 @@
 //! folders that exist in HEAD and only drops patterns whose folder no longer
 //! exists in HEAD, so tracked local edits are never moved out of the cone.
 
+use crate::update_gate::{self, TreeEntry};
 use crate::{
     command_output_with_input_timeout_and_cancel, command_output_with_timeout_and_cancel,
     compact_note, configure_safe_git_materialization, format_unix_epoch_utc, SourceImportControl,
@@ -45,11 +46,57 @@ const MAX_DEPENDENCY_DIRS: usize = 64;
 const MAX_FILES_PER_DEPENDENCY: usize = 400;
 const MAX_DEPENDENCY_TREE_FILES: usize = 4_000;
 
+/// The caller's decision about files a wider scope would write. New folders are
+/// checked before they reach the disk, the same as an update (I-5).
+pub(crate) enum WidenVerdict {
+    Allow,
+    Hold(String),
+}
+
+/// Asked with the folder, the repository and exactly the files that would appear.
+pub(crate) type WidenGate<'a> = dyn FnMut(&str, &Path, &[TreeEntry]) -> WidenVerdict + 'a;
+
+/// Whether cone mode writes this file: every top-level file, the files directly in
+/// an ancestor of a pattern, and everything below a pattern.
+fn cone_writes(patterns: &BTreeSet<String>, path: &str) -> bool {
+    let Some((parent, _)) = path.rsplit_once('/') else {
+        return true;
+    };
+    patterns.iter().any(|pattern| {
+        parent == pattern
+            || parent.starts_with(&format!("{pattern}/"))
+            || pattern.starts_with(&format!("{parent}/"))
+    })
+}
+
+/// Puts the files that appear under a wider scope in front of the gate.
+fn pass_widening(
+    repo: &Path,
+    folder: &str,
+    gate: &mut WidenGate<'_>,
+    appears: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    update_gate::keep_blob_encoding(repo)?;
+    let entries = update_gate::tree_entries(repo, "HEAD")?
+        .into_iter()
+        .filter(|entry| appears(&entry.path))
+        .collect::<Vec<_>>();
+    if entries.is_empty() {
+        return Ok(());
+    }
+    match gate(folder, repo, &entries) {
+        WidenVerdict::Allow => Ok(()),
+        WidenVerdict::Hold(detail) => Err(detail),
+    }
+}
+
 /// File and folder paths of one commit, repository relative with `/`.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct HeadTree {
     files: BTreeSet<String>,
     dirs: BTreeSet<String>,
+    /// HEAD and the scope file as read before this listing: what a settled result names.
+    checked: Option<(String, String)>,
 }
 
 impl HeadTree {
@@ -698,21 +745,79 @@ fn added_folders_within_bounds(repo: &Path, folders: &[String]) -> Result<(), St
     Ok(())
 }
 
-fn write_marker(repo: &Path, mode: &str, patterns: &BTreeSet<String>, dependencies: &[String]) {
+/// What a pass that left nothing over checked: the next sync has no question to ask
+/// while all of this still holds.
+struct Settled<'a> {
+    policy: &'a str,
+    head: &'a str,
+    scope: &'a str,
+}
+
+fn scope_file(repo: &Path) -> Option<String> {
+    fs::read_to_string(repo.join(".git/info/sparse-checkout")).ok()
+}
+
+fn write_marker(
+    repo: &Path,
+    mode: &str,
+    patterns: &BTreeSet<String>,
+    dependencies: &[String],
+    settled: Option<Settled<'_>>,
+) {
     let git_dir = repo.join(".git");
     if !git_dir.is_dir() {
         return;
     }
+    // HEAD or the scope may have changed since they were read; then this pass settled
+    // nothing, whatever it found.
+    let settled = settled.filter(|settled| {
+        crate::git_files::head_revision(repo).as_deref() == Some(settled.head)
+            && scope_file(repo).as_deref() == Some(settled.scope)
+    });
     let payload = serde_json::json!({
         "schemaVersion": 1,
         "mode": mode,
         "patterns": patterns,
         "dependencies": dependencies,
+        "settledHead": settled.as_ref().map(|settled| settled.head),
+        "settledPolicy": settled.as_ref().map(|settled| settled.policy),
+        "settledScope": settled.as_ref().map(|settled| settled.scope),
         "updatedAt": now_utc(),
     });
     if let Ok(text) = serde_json::to_string_pretty(&payload) {
         let _ = fs::write(git_dir.join(SCOPE_MARKER_FILE), text);
     }
+}
+
+fn policy_key(policy: &ScopePolicy) -> String {
+    match &policy.explicit_paths {
+        Some(paths) => format!("explicit:{}", paths.join("|")),
+        None => "all-skills".to_string(),
+    }
+}
+
+/// True when this HEAD was already reconciled under this policy and the scope is still
+/// the one that pass left. Reconciling only ever compares HEAD with the scope, so it
+/// could change nothing now; skipping it writes nothing. Anyone narrowing the scope by
+/// hand changes the scope file, and the next sync looks again.
+fn already_settled(repo: &Path, policy: &ScopePolicy) -> bool {
+    let Some(marker) = crate::read_json(&repo.join(".git").join(SCOPE_MARKER_FILE)) else {
+        return false;
+    };
+    let matches_head = marker
+        .get("settledHead")
+        .and_then(Value::as_str)
+        .is_some_and(|head| crate::git_files::head_revision(repo).as_deref() == Some(head));
+    let scope = scope_file(repo);
+    matches_head
+        && scope.is_some()
+        && marker.get("settledPolicy").and_then(Value::as_str) == Some(policy_key(policy).as_str())
+        && marker.get("settledScope").and_then(Value::as_str) == scope.as_deref()
+}
+
+fn sparse_checkout_on(git_program: &str, repo: &Path) -> bool {
+    crate::git_files::sparse_checkout_setting(repo)
+        .unwrap_or_else(|| git_bool_config(git_program, repo, "core.sparseCheckout"))
 }
 
 /// Brings one sparse source in line with its HEAD. Returns `None` for a
@@ -724,17 +829,26 @@ pub(crate) fn reconcile_repository(
     folder: &str,
     policy: &ScopePolicy,
     control: &SourceImportControl,
+    gate: &mut WidenGate<'_>,
 ) -> Option<SparseScopeOutcome> {
-    if !repo.join(".git").is_dir() || !git_bool_config(git_program, repo, "core.sparseCheckout") {
+    if !repo.join(".git").is_dir() {
+        return None;
+    }
+    if already_settled(repo, policy) {
+        return Some(SparseScopeOutcome::new(folder, "unchanged", ""));
+    }
+    if !sparse_checkout_on(git_program, repo) {
         return None;
     }
     if !git_bool_config(git_program, repo, "core.sparseCheckoutCone") {
-        return reconcile_legacy_prompt(git_program, repo, folder, policy, control);
+        return reconcile_legacy_prompt(git_program, repo, folder, policy, control, gate);
     }
+    let checked = crate::git_files::head_revision(repo).zip(scope_file(repo));
     let outcome = match read_head_tree_output(git_program, repo, control) {
         Ok(output) if output.status.success() => {
-            let tree = HeadTree::from_ls_tree_z(&output.stdout);
-            reconcile_with_tree(git_program, repo, folder, policy, control, &tree)
+            let mut tree = HeadTree::from_ls_tree_z(&output.stdout);
+            tree.checked = checked;
+            reconcile_with_tree(git_program, repo, folder, policy, control, &tree, gate)
         }
         Ok(output) => SparseScopeOutcome::new(folder, "failed", git_failure_detail(&output)),
         Err(error) => SparseScopeOutcome::new(folder, "failed", error),
@@ -748,6 +862,7 @@ fn reconcile_legacy_prompt(
     folder: &str,
     policy: &ScopePolicy,
     control: &SourceImportControl,
+    gate: &mut WidenGate<'_>,
 ) -> Option<SparseScopeOutcome> {
     if policy.explicit_paths.is_some() {
         return None;
@@ -838,6 +953,12 @@ fn reconcile_legacy_prompt(
         .into_iter()
         .filter(|path| !has_skill_file(&repo.join(path)))
         .collect::<Vec<_>>();
+    // Everything but the top-level Markdown files this selection already holds.
+    if let Err(detail) = pass_widening(repo, folder, gate, |path| {
+        path.contains('/') || !path.to_ascii_lowercase().ends_with(".md")
+    }) {
+        return Some(SparseScopeOutcome::new(folder, "deferred", detail));
+    }
     // Keep the original selection beside Git metadata, never in the source
     // worktree or the user's global Git configuration.
     let backup = repo.join(".git/skillhub-legacy-prompt-sparse.backup");
@@ -891,7 +1012,7 @@ fn reconcile_legacy_prompt(
             ),
         ));
     }
-    write_marker(repo, "full", &BTreeSet::new(), &[]);
+    write_marker(repo, "full", &BTreeSet::new(), &[], None);
     let mut outcome = SparseScopeOutcome::new(
         folder,
         "full-checkout",
@@ -908,6 +1029,7 @@ fn reconcile_with_tree(
     policy: &ScopePolicy,
     control: &SourceImportControl,
     tree: &HeadTree,
+    gate: &mut WidenGate<'_>,
 ) -> SparseScopeOutcome {
     let current = match current_cone_patterns(git_program, repo) {
         Ok(patterns) => patterns,
@@ -942,7 +1064,15 @@ fn reconcile_with_tree(
         }
         None => {
             if tree.has_root_skill() {
-                return enable_full_checkout(git_program, repo, folder, control, tree, &current);
+                return enable_full_checkout(
+                    git_program,
+                    repo,
+                    folder,
+                    control,
+                    tree,
+                    &current,
+                    gate,
+                );
             }
             (tree_roots.clone(), "all-skills")
         }
@@ -977,10 +1107,29 @@ fn reconcile_with_tree(
     desired.extend(dependencies.iter().cloned());
 
     if added_roots.is_empty() && removed.is_empty() && dependencies.is_empty() {
+        let nothing_left = outcome.discovered_skills.is_empty() && outcome.detail.is_empty();
         if !outcome.discovered_skills.is_empty() {
             outcome.status = "discovered".to_string();
         }
-        write_marker(repo, mode, &current, &[]);
+        let policy = policy_key(policy);
+        let settled = tree
+            .checked
+            .as_ref()
+            .filter(|_| nothing_left)
+            .map(|(head, scope)| Settled {
+                policy: &policy,
+                head,
+                scope,
+            });
+        write_marker(repo, mode, &current, &[], settled);
+        return outcome;
+    }
+
+    if let Err(detail) = pass_widening(repo, folder, gate, |path| {
+        cone_writes(&desired, path) && !cone_writes(&current, path)
+    }) {
+        outcome.status = "deferred".to_string();
+        outcome.detail = detail;
         return outcome;
     }
 
@@ -996,6 +1145,15 @@ fn reconcile_with_tree(
         if !extra.is_empty() {
             let mut widened = desired.clone();
             widened.extend(extra.iter().cloned());
+            // Skills that just arrived can link to a folder nothing checked yet.
+            if let Err(detail) = pass_widening(repo, folder, gate, |path| {
+                cone_writes(&widened, path) && !cone_writes(&desired, path)
+            }) {
+                restore_patterns(git_program, repo, &current, control);
+                outcome.status = "deferred".to_string();
+                outcome.detail = detail;
+                return outcome;
+            }
             match apply_patterns(git_program, repo, &widened, &current, control) {
                 Ok(()) => {
                     desired = widened;
@@ -1041,7 +1199,7 @@ fn reconcile_with_tree(
     outcome.added_skills = added_roots;
     outcome.removed_paths = removed;
     outcome.added_dependencies = dependencies.clone();
-    write_marker(repo, mode, &desired, &dependencies);
+    write_marker(repo, mode, &desired, &dependencies, None);
     outcome
 }
 
@@ -1088,6 +1246,7 @@ fn enable_full_checkout(
     control: &SourceImportControl,
     tree: &HeadTree,
     current: &BTreeSet<String>,
+    gate: &mut WidenGate<'_>,
 ) -> SparseScopeOutcome {
     let mut outcome = SparseScopeOutcome::new(folder, "full-checkout", "");
     if tree.file_count() > GITHUB_FALLBACK_MAX_FILES {
@@ -1097,6 +1256,11 @@ fn enable_full_checkout(
             tree.file_count(),
             GITHUB_FALLBACK_MAX_FILES
         );
+        return outcome;
+    }
+    if let Err(detail) = pass_widening(repo, folder, gate, |path| !cone_writes(current, path)) {
+        outcome.status = "deferred".to_string();
+        outcome.detail = detail;
         return outcome;
     }
     let mut command = Command::new(git_program);
@@ -1126,7 +1290,7 @@ fn enable_full_checkout(
     }
     outcome.added_skills = vec![String::new()];
     outcome.detail = "仓库根目录现在就是一个 Skill，已切换为完整检出。".to_string();
-    write_marker(repo, "full", &BTreeSet::new(), &[]);
+    write_marker(repo, "full", &BTreeSet::new(), &[], None);
     outcome
 }
 
@@ -1138,6 +1302,7 @@ pub(crate) fn reconcile_sources(
     sources_dir: &Path,
     config: Option<&Value>,
     budget: Duration,
+    gate: &mut WidenGate<'_>,
 ) -> SparseScopeReport {
     let started = Instant::now();
     let mut folders = fs::read_dir(sources_dir)
@@ -1155,9 +1320,7 @@ pub(crate) fn reconcile_sources(
     for folder in folders {
         let repo = sources_dir.join(&folder);
         if started.elapsed() >= budget {
-            if repo.join(".git").is_dir()
-                && git_bool_config(git_program, &repo, "core.sparseCheckout")
-            {
+            if repo.join(".git").is_dir() && sparse_checkout_on(git_program, &repo) {
                 sources.push(SparseScopeOutcome::new(
                     &folder,
                     "deferred",
@@ -1168,7 +1331,8 @@ pub(crate) fn reconcile_sources(
         }
         let policy = ScopePolicy::from_config(config, &folder);
         let control = SourceImportControl::detached(format!("sparse-scope-{folder}"));
-        if let Some(outcome) = reconcile_repository(git_program, &repo, &folder, &policy, &control)
+        if let Some(outcome) =
+            reconcile_repository(git_program, &repo, &folder, &policy, &control, gate)
         {
             sources.push(outcome);
         }
@@ -1519,10 +1683,14 @@ mod tests {
             }
         }
 
+        fn allow_all(_: &str, _: &Path, _: &[TreeEntry]) -> WidenVerdict {
+            WidenVerdict::Allow
+        }
+
         fn reconcile(consumer: &Path, policy: &ScopePolicy) -> SparseScopeOutcome {
             let control = SourceImportControl::detached("sparse-fixture-reconcile");
             let folder = consumer.file_name().unwrap().to_string_lossy().to_string();
-            reconcile_repository("git", consumer, &folder, policy, &control)
+            reconcile_repository("git", consumer, &folder, policy, &control, &mut allow_all)
                 .expect("fixture consumer should be a sparse cone clone")
         }
 
@@ -1568,7 +1736,8 @@ mod tests {
                 &consumer,
                 "prompt--fixture",
                 &ScopePolicy::default(),
-                &SourceImportControl::detached("again")
+                &SourceImportControl::detached("again"),
+                &mut allow_all
             )
             .is_none());
         }
@@ -1616,10 +1785,15 @@ mod tests {
             let explicit = ScopePolicy {
                 explicit_paths: Some(vec![]),
             };
-            assert!(
-                reconcile_repository("git", &consumer, "prompt--fixture", &explicit, &control)
-                    .is_none()
-            );
+            assert!(reconcile_repository(
+                "git",
+                &consumer,
+                "prompt--fixture",
+                &explicit,
+                &control,
+                &mut allow_all
+            )
+            .is_none());
             git(
                 &consumer,
                 &["sparse-checkout", "set", "--no-cone", "/README.md"],
@@ -1629,7 +1803,8 @@ mod tests {
                 &consumer,
                 "prompt--fixture",
                 &ScopePolicy::default(),
-                &control
+                &control,
+                &mut allow_all
             )
             .is_none());
             git(&consumer, &["sparse-checkout", "set", "--no-cone", "/*.md"]);
@@ -1639,7 +1814,8 @@ mod tests {
                 &consumer,
                 "prompt--fixture",
                 &ScopePolicy::default(),
-                &control
+                &control,
+                &mut allow_all
             )
             .is_none());
             assert!(!consumer.join("train.py").exists());
@@ -1990,7 +2166,13 @@ mod tests {
                 ],
             );
             let before = current_cone_patterns("git", &offline).unwrap();
-            let report = reconcile_sources("git", &fixture.sources, None, Duration::from_secs(120));
+            let report = reconcile_sources(
+                "git",
+                &fixture.sources,
+                None,
+                Duration::from_secs(120),
+                &mut allow_all,
+            );
             let status = |folder: &str| {
                 report
                     .sources
@@ -2015,6 +2197,268 @@ mod tests {
         }
 
         #[test]
+        fn new_folders_pass_the_gate_before_they_reach_the_disk() {
+            if !git_available() {
+                return;
+            }
+            let fixture = Fixture::new("gate");
+            write(
+                &fixture.upstream.join("skills/first/SKILL.md"),
+                &skill("first"),
+            );
+            write(&fixture.upstream.join("README.md"), "top level\n");
+            fixture.commit("initial");
+            let consumer = fixture.import("owner--gate");
+            let scope_before = current_cone_patterns("git", &consumer).unwrap();
+            // A new Skill in a new folder, with a shared folder it links to and a
+            // file next to that folder, which cone mode writes as well.
+            write(
+                &fixture.upstream.join("skills/second/SKILL.md"),
+                &format!(
+                    "{}\nSee [the guide](../../shared/lib/guide.md).\n",
+                    skill("second")
+                ),
+            );
+            write(&fixture.upstream.join("shared/lib/guide.md"), "guide\n");
+            write(
+                &fixture.upstream.join("shared/note.md"),
+                "next to the folder\n",
+            );
+            write(&fixture.upstream.join("docs/outside.md"), "stays out\n");
+            fixture.commit("second");
+            fixture.pull(&consumer);
+
+            // Held: nothing appears and the scope stays as it was.
+            let control = SourceImportControl::detached("gate-hold");
+            let mut asked = Vec::new();
+            let held = reconcile_repository(
+                "git",
+                &consumer,
+                "owner--gate",
+                &ScopePolicy::default(),
+                &control,
+                &mut |_, _, entries: &[TreeEntry]| {
+                    asked.push(
+                        entries
+                            .iter()
+                            .map(|entry| entry.path.clone())
+                            .collect::<Vec<_>>(),
+                    );
+                    WidenVerdict::Hold("held".to_string())
+                },
+            )
+            .unwrap();
+            assert_eq!(held.status, "deferred", "{held:?}");
+            assert_eq!(held.detail, "held");
+            assert!(!held.changed_files());
+            assert_eq!(asked, vec![vec!["skills/second/SKILL.md".to_string()]]);
+            assert!(!consumer.join("skills/second").exists());
+            assert_eq!(
+                current_cone_patterns("git", &consumer).unwrap(),
+                scope_before
+            );
+
+            // Allowed: the second widening, found only after the Skill arrived, is
+            // asked about too, with the file beside the linked folder included.
+            let mut asked = Vec::new();
+            let allowed = reconcile_repository(
+                "git",
+                &consumer,
+                "owner--gate",
+                &ScopePolicy::default(),
+                &control,
+                &mut |_, _, entries: &[TreeEntry]| {
+                    asked.push(
+                        entries
+                            .iter()
+                            .map(|entry| entry.path.clone())
+                            .collect::<Vec<_>>(),
+                    );
+                    WidenVerdict::Allow
+                },
+            )
+            .unwrap();
+            assert_eq!(allowed.status, "updated", "{allowed:?}");
+            // A repository's encoding attribute cannot rewrite what the gate read.
+            assert!(fs::read_to_string(consumer.join(".git/info/attributes"))
+                .unwrap()
+                .contains("* -working-tree-encoding"));
+            assert!(consumer.join("skills/second/SKILL.md").is_file());
+            assert!(consumer.join("shared/lib/guide.md").is_file());
+            assert_eq!(
+                asked,
+                vec![
+                    vec!["skills/second/SKILL.md".to_string()],
+                    vec![
+                        "shared/lib/guide.md".to_string(),
+                        "shared/note.md".to_string()
+                    ],
+                ]
+            );
+            assert!(!consumer.join("docs/outside.md").exists());
+        }
+
+        #[test]
+        fn a_second_widening_that_is_held_restores_the_first_scope() {
+            if !git_available() {
+                return;
+            }
+            let fixture = Fixture::new("gate-second");
+            write(
+                &fixture.upstream.join("skills/first/SKILL.md"),
+                &skill("first"),
+            );
+            fixture.commit("initial");
+            let consumer = fixture.import("owner--gate-second");
+            let scope_before = current_cone_patterns("git", &consumer).unwrap();
+            write(
+                &fixture.upstream.join("skills/second/SKILL.md"),
+                &format!(
+                    "{}\nSee [the guide](../../shared/guide.md).\n",
+                    skill("second")
+                ),
+            );
+            write(&fixture.upstream.join("shared/guide.md"), "guide\n");
+            fixture.commit("second");
+            fixture.pull(&consumer);
+            let mut calls = 0;
+            let outcome = reconcile_repository(
+                "git",
+                &consumer,
+                "owner--gate-second",
+                &ScopePolicy::default(),
+                &SourceImportControl::detached("gate-second"),
+                &mut |_, _, _| {
+                    calls += 1;
+                    if calls == 1 {
+                        WidenVerdict::Allow
+                    } else {
+                        WidenVerdict::Hold("second".to_string())
+                    }
+                },
+            )
+            .unwrap();
+            assert_eq!(outcome.status, "deferred", "{outcome:?}");
+            assert_eq!(calls, 2);
+            assert!(!consumer.join("shared/guide.md").exists());
+            assert!(!consumer.join("skills/second").exists());
+            assert_eq!(
+                current_cone_patterns("git", &consumer).unwrap(),
+                scope_before
+            );
+        }
+
+        #[test]
+        fn a_new_root_skill_passes_the_gate_before_the_full_checkout() {
+            if !git_available() {
+                return;
+            }
+            let fixture = Fixture::new("gate-root");
+            write(
+                &fixture.upstream.join("skills/first/SKILL.md"),
+                &skill("first"),
+            );
+            write(&fixture.upstream.join("docs/guide.md"), "guide\n");
+            fixture.commit("initial");
+            let consumer = fixture.import("owner--gate-root");
+            write(&fixture.upstream.join("SKILL.md"), &skill("root"));
+            fixture.commit("root skill");
+            fixture.pull(&consumer);
+            let outcome = reconcile_repository(
+                "git",
+                &consumer,
+                "owner--gate-root",
+                &ScopePolicy::default(),
+                &SourceImportControl::detached("gate-root"),
+                &mut |_, _, entries: &[TreeEntry]| {
+                    assert_eq!(entries.len(), 1, "{entries:?}");
+                    assert_eq!(entries[0].path, "docs/guide.md");
+                    WidenVerdict::Hold("root".to_string())
+                },
+            )
+            .unwrap();
+            assert_eq!(outcome.status, "deferred", "{outcome:?}");
+            assert!(!consumer.join("docs/guide.md").exists());
+        }
+
+        #[test]
+        fn a_settled_head_is_not_reconciled_again_until_it_moves() {
+            if !git_available() {
+                return;
+            }
+            let fixture = Fixture::new("settled");
+            write(
+                &fixture.upstream.join("skills/first/SKILL.md"),
+                &skill("first"),
+            );
+            fixture.commit("initial");
+            let consumer = fixture.import("owner--settled");
+            assert_eq!(
+                reconcile(&consumer, &ScopePolicy::default()).status,
+                "unchanged"
+            );
+            assert!(already_settled(&consumer, &ScopePolicy::default()));
+            // Narrowing the scope by hand is noticed, and the next pass restores it.
+            git(&consumer, &["sparse-checkout", "set", "elsewhere"]);
+            assert!(!consumer.join("skills/first/SKILL.md").exists());
+            assert!(!already_settled(&consumer, &ScopePolicy::default()));
+            assert_eq!(
+                reconcile(&consumer, &ScopePolicy::default()).status,
+                "updated"
+            );
+            assert!(consumer.join("skills/first/SKILL.md").is_file());
+            assert_eq!(
+                reconcile(&consumer, &ScopePolicy::default()).status,
+                "unchanged"
+            );
+            assert!(already_settled(&consumer, &ScopePolicy::default()));
+            // No scope file to compare with is not a match.
+            let scope_path = consumer.join(".git/info/sparse-checkout");
+            let scope = fs::read(&scope_path).unwrap();
+            fs::remove_file(&scope_path).unwrap();
+            assert!(!already_settled(&consumer, &ScopePolicy::default()));
+            fs::write(&scope_path, scope).unwrap();
+            assert!(already_settled(&consumer, &ScopePolicy::default()));
+            // Another policy is another question.
+            let explicit = ScopePolicy {
+                explicit_paths: Some(vec!["skills/first".to_string()]),
+            };
+            assert!(!already_settled(&consumer, &explicit));
+            // A new HEAD is too, and what it brings is still found.
+            write(
+                &fixture.upstream.join("skills/second/SKILL.md"),
+                &skill("second"),
+            );
+            fixture.commit("second");
+            fixture.pull(&consumer);
+            assert!(!already_settled(&consumer, &ScopePolicy::default()));
+            let outcome = reconcile(&consumer, &ScopePolicy::default());
+            assert_eq!(outcome.status, "updated", "{outcome:?}");
+            assert!(consumer.join("skills/second/SKILL.md").is_file());
+            // A scope change is settled only by the next pass that finds nothing to do.
+            assert!(!already_settled(&consumer, &ScopePolicy::default()));
+            assert_eq!(
+                reconcile(&consumer, &ScopePolicy::default()).status,
+                "unchanged"
+            );
+            assert!(already_settled(&consumer, &ScopePolicy::default()));
+        }
+
+        #[test]
+        fn cone_mode_writes_top_level_files_ancestors_and_everything_below() {
+            let patterns = BTreeSet::from(["shared/lib".to_string()]);
+            assert!(cone_writes(&patterns, "README.md"));
+            assert!(cone_writes(&patterns, "shared/note.md"));
+            assert!(cone_writes(&patterns, "shared/lib/a.md"));
+            assert!(cone_writes(&patterns, "shared/lib/deep/a.md"));
+            assert!(!cone_writes(&patterns, "shared/other/a.md"));
+            assert!(!cone_writes(&patterns, "docs/a.md"));
+            assert!(!cone_writes(&patterns, "shared-other/a.md"));
+            assert!(cone_writes(&BTreeSet::new(), "README.md"));
+            assert!(!cone_writes(&BTreeSet::new(), "docs/a.md"));
+        }
+
+        #[test]
         fn exhausted_budget_defers_instead_of_claiming_completion() {
             if !git_available() {
                 return;
@@ -2026,7 +2470,13 @@ mod tests {
             );
             fixture.commit("initial");
             fixture.import("owner--budget");
-            let report = reconcile_sources("git", &fixture.sources, None, Duration::ZERO);
+            let report = reconcile_sources(
+                "git",
+                &fixture.sources,
+                None,
+                Duration::ZERO,
+                &mut allow_all,
+            );
             assert_eq!(report.sources.len(), 1);
             assert_eq!(report.sources[0].status, "deferred");
             assert!(!report.changed_files());

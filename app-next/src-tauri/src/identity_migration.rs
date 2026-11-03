@@ -329,6 +329,8 @@ const SOURCE_KEYED_TABLES: &[&str] = &[
     "source_governance",
     "source_popularity_cache",
     "source_popularity_history",
+    "source_first_scan_baseline",
+    "source_security_findings",
     "source_security_state",
     "source_tag_overrides",
     "source_tags",

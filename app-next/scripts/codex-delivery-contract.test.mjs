@@ -65,7 +65,7 @@ test("startup verifies delivery without repeating the full Agent diagnostics sca
   // step, health check and fingerprint live in finalize + verify_link_step.
   const localDelivery = rust.slice(
     rust.indexOf("fn reconcile_agent_skill_delivery_run("),
-    rust.indexOf("fn finalize_agent_skill_delivery(")
+    rust.indexOf("fn finalize_agent_skill_delivery_run(")
   );
   assert.ok(localDelivery.length > 0);
   assert.doesNotMatch(localDelivery, /run_diagnostics_export_script/);
@@ -74,7 +74,7 @@ test("startup verifies delivery without repeating the full Agent diagnostics sca
     rust.indexOf("fn finalize_agent_skill_delivery_run("),
     rust.indexOf("fn finish_external_delivery(")
   );
-  const scanIndex = reconcile.indexOf("scan_legacy_snapshot_under_write_guard");
+  const scanIndex = reconcile.indexOf("scan_index_under_write_guard(false)");
   const freshDatabaseIndex = reconcile.indexOf("open_index_database", scanIndex);
   const recipientIndex = reconcile.indexOf("run_agent_link_script", freshDatabaseIndex);
   const verifyIndex = reconcile.indexOf("verify_link_step", recipientIndex);

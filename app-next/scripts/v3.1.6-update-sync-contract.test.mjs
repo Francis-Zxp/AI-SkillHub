@@ -85,15 +85,13 @@ test("full sync publishes once while local mutations still generate parents befo
   // v3.3: local mutations reach the AI tools through the queued full job,
   // which still generates parents before it publishes.
   const localStart = backend.indexOf("fn reconcile_agent_skill_delivery_run(");
-  const localEnd = backend.indexOf("fn finalize_agent_skill_delivery(", localStart);
+  const localEnd = backend.indexOf("fn finalize_agent_skill_delivery_run(", localStart);
   const fullSync = backend.slice(fullStart, fullEnd);
   const localSync = backend.slice(localStart, localEnd);
   assert.ok(fullStart >= 0 && fullEnd > fullStart);
   assert.ok(localStart >= 0 && localEnd > localStart);
   assert.ok(fullSync.indexOf("run_skillhub_script_gated(&root") >= 0);
-  assert.ok(fullSync.indexOf("run_skillhub_script_gated(&root") < fullSync.indexOf("finalize_agent_skill_delivery"));
   assert.doesNotMatch(fullSync, /run_skillhub_script_no_pull|plan_or_write_router_hubs|run_diagnostics_export_script/);
-  assert.match(fullSync, /sync_skill_conflict_dispatchers\(&root, &connection\)\?;/);
   assert.ok(localSync.indexOf("plan_or_write_router_hubs") < localSync.indexOf("run_skillhub_script_no_pull"));
   assert.match(localSync, /let report = plan_or_write_router_hubs\(root, true, true\)\?;/);
   assert.doesNotMatch(localSync, /if let Ok\(report\) = plan_or_write_router_hubs/);
@@ -103,13 +101,22 @@ test("full sync publishes once while local mutations still generate parents befo
   // fast-forwards before scope reconciliation reads the new trees (I-5).
   const pull = fullSync.indexOf("run_skillhub_script_gated(&root");
   const gate = fullSync.indexOf("gate_pending_fast_forwards(&root, &connection, &pending)");
-  const scope = fullSync.indexOf("reconcile_sparse_source_scopes(&root)");
+  const scope = fullSync.indexOf("reconcile_sparse_source_scopes(&root, &connection)");
   const rebuild = fullSync.indexOf("reconcile_agent_skill_delivery(&root, &connection, false, false)");
   assert.ok(pull >= 0 && gate > pull, "the gate follows the fetch");
   assert.ok(scope > gate, "scope reconciliation follows the gated fast-forwards");
   assert.ok(rebuild > scope, "a changed scope rebuilds routers, catalog and SQLite");
-  assert.match(fullSync, /if scope_report\.changed_files\(\)/);
-  assert.match(fullSync, /\|\| gate\.applied > 0/, "a moved branch also rebuilds the index");
+  // v3.3.2: the script only updates; one rebuild at the end, and none when nothing moved.
+  assert.match(backend, /\("AI_SKILLHUB_UPDATE_ONLY", "1"\.to_string\(\)\)/);
+  assert.match(fullSync, /let nothing_moved = !scope_report\.changed_files\(\)/);
+  assert.match(fullSync, /&& gate\.applied == 0/, "a moved branch also rebuilds the index");
+  assert.match(fullSync, /&& !snapshot_changed/, "a refreshed snapshot rebuilds the index");
+  assert.match(fullSync, /&& !index_lags_source_folders\(&root, &connection\)\?/, "a new or removed folder rebuilds the index");
+  assert.match(fullSync, /if nothing_moved && agent_delivery_is_current\(&root, &connection\)\?/);
+  assert.equal(fullSync.match(/reconcile_agent_skill_delivery\(&root, &connection, false, false\)/g)?.length, 1);
+  // First scans and failed-scan retries can never be skipped by the fast path.
+  assert.ok(fullSync.indexOf("run_first_scans(&connection)") < pull);
+  assert.ok(fullSync.indexOf("retry_failed_scans(&connection)") < pull);
   assert.match(fullSync, /record_update_round\(&root, &scope_report, continue_run, &gate\.not_applied\)/);
 });
 

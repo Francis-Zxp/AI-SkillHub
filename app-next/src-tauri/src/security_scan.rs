@@ -1,4 +1,5 @@
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
@@ -15,12 +16,28 @@ const DEFAULT_MAX_TEXT_FILE_BYTES: u64 = 2 * 1024 * 1024;
 #[serde(rename_all = "camelCase")]
 pub struct SourceSecurityFinding {
     pub id: String,
+    /// The rule that fired, without the running number `id` carries.
+    pub rule_id: String,
     pub severity: String,
     pub category: String,
     pub relative_path: String,
     pub line: usize,
     pub summary: String,
     pub evidence: String,
+    /// SHA-256 of the whole file: what a review of this finding actually saw.
+    pub content_digest: String,
+}
+
+/// An executable the scan could not read (binary, oversized, not UTF-8): it
+/// needs a review although no rule fired.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UnscannedExecutable {
+    pub relative_path: String,
+    pub size: u64,
+    /// What this file is, though it could not be read as text: a review of it covers
+    /// these bytes, not any file of the same name and size.
+    pub content_digest: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -32,6 +49,7 @@ pub struct SourceSecurityReport {
     pub skipped_files: usize,
     pub scanned_bytes: u64,
     pub executable_files: usize,
+    pub unscanned_executables: Vec<UnscannedExecutable>,
     pub findings: Vec<SourceSecurityFinding>,
     pub blocking_reasons: Vec<String>,
 }
@@ -204,19 +222,14 @@ pub fn scan_source_tree_with_limits(
         .canonicalize()
         .map_err(|error| format!("Cannot resolve security scan target: {error}"))?;
     let mut stack = vec![canonical_root.clone()];
-    let mut scanned_files = 0usize;
-    let mut skipped_files = 0usize;
-    let mut scanned_bytes = 0u64;
-    let mut executable_files = 0usize;
-    let mut unscanned_executable_files = 0usize;
-    let mut findings = Vec::new();
-    let mut blocking_reasons = Vec::new();
+    let mut tally = ScanTally::new(limits);
 
     while let Some(directory) = stack.pop() {
+        // A folder entry that cannot be read is not a clean one: the scan fails.
         let mut entries = fs::read_dir(&directory)
             .map_err(|error| format!("Cannot read security scan directory: {error}"))?
-            .filter_map(Result::ok)
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Cannot read security scan directory: {error}"))?;
         entries.sort_by_key(|entry| entry.file_name());
 
         for entry in entries {
@@ -225,16 +238,7 @@ pub fn scan_source_tree_with_limits(
                 .file_type()
                 .map_err(|error| format!("Cannot inspect security scan entry: {error}"))?;
             if file_type.is_symlink() {
-                findings.push(SourceSecurityFinding {
-                    id: format!("symlink-{}", findings.len() + 1),
-                    severity: "high".to_string(),
-                    category: "path-boundary".to_string(),
-                    relative_path: relative_display(&canonical_root, &path),
-                    line: 0,
-                    summary: "Symbolic links are not accepted in imported source content."
-                        .to_string(),
-                    evidence: "symbolic link".to_string(),
-                });
+                tally.add_symlink(&relative_display(&canonical_root, &path));
                 continue;
             }
             if file_type.is_dir() {
@@ -245,149 +249,305 @@ pub fn scan_source_tree_with_limits(
                 continue;
             }
             if !file_type.is_file() {
-                skipped_files += 1;
+                tally.add_skipped();
                 continue;
             }
 
-            scanned_files += 1;
-            if scanned_files > limits.max_files {
-                blocking_reasons.push(format!(
-                    "Security scan file limit exceeded (>{}).",
-                    limits.max_files
-                ));
-                break;
-            }
             let metadata = entry
                 .metadata()
                 .map_err(|error| format!("Cannot inspect security scan file metadata: {error}"))?;
-            scanned_bytes = scanned_bytes.saturating_add(metadata.len());
-            if scanned_bytes > limits.max_total_bytes {
-                blocking_reasons.push(format!(
-                    "Security scan byte limit exceeded (>{} bytes).",
-                    limits.max_total_bytes
-                ));
+            let relative_path = relative_display(&canonical_root, &path);
+            if !tally.add_file(&relative_path, metadata.len()) {
                 break;
             }
-
-            let extension = path
-                .extension()
-                .and_then(|value| value.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let executable = EXECUTABLE_EXTENSIONS.contains(&extension.as_str());
-            if executable {
-                executable_files += 1;
-            }
-            if !TEXT_EXTENSIONS.contains(&extension.as_str())
-                || metadata.len() > limits.max_text_file_bytes
-            {
-                skipped_files += 1;
-                unscanned_executable_files += usize::from(executable);
-                continue;
-            }
-
-            let bytes = fs::read(&path).map_err(|error| {
-                format!("Cannot read source file during security scan: {error}")
-            })?;
-            if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
-                skipped_files += 1;
-                unscanned_executable_files += usize::from(executable);
-                continue;
-            }
-            let text = String::from_utf8_lossy(&bytes);
-            let relative_path = relative_display(&canonical_root, &path);
-            for rule in RULES {
-                if let Some((line, evidence)) = find_rule_match(&text, rule) {
-                    let review_only_example = rule.severity == "high"
-                        && is_review_only_non_runtime_context(&relative_path);
-                    findings.push(SourceSecurityFinding {
-                        id: format!("{}-{}", rule.id, findings.len() + 1),
-                        severity: if review_only_example {
-                            "medium".to_string()
-                        } else {
-                            rule.severity.to_string()
-                        },
-                        category: rule.category.to_string(),
-                        relative_path: relative_path.clone(),
-                        line,
-                        summary: if review_only_example {
-                            format!(
-                                "{} Detected in non-runtime provenance, documentation, or test content; explicit review is required.",
-                                rule.summary
-                            )
-                        } else {
-                            rule.summary.to_string()
-                        },
-                        evidence: redact_evidence(&evidence),
-                    });
-                }
-            }
-            if contains_hidden_control(&text) {
-                findings.push(SourceSecurityFinding {
-                    id: format!("hidden-unicode-{}", findings.len() + 1),
-                    severity: "medium".to_string(),
-                    category: "obfuscation".to_string(),
-                    relative_path: relative_display(&canonical_root, &path),
-                    line: 0,
-                    summary: "Contains bidirectional or zero-width Unicode control characters."
-                        .to_string(),
-                    evidence: "hidden Unicode control character".to_string(),
-                });
+            if wants_content(&relative_path, metadata.len(), &limits) {
+                let bytes = fs::read(&path).map_err(|error| {
+                    format!("Cannot read source file during security scan: {error}")
+                })?;
+                tally.add_content(&relative_path, &bytes);
+            } else if is_executable_name(&relative_path) {
+                tally.set_unscanned_digest(&relative_path, file_digest(&path)?);
             }
         }
-        if !blocking_reasons.is_empty() {
+        if tally.stopped() {
             break;
         }
     }
 
-    findings.sort_by(|left, right| {
-        severity_rank(&right.severity)
-            .cmp(&severity_rank(&left.severity))
-            .then(left.relative_path.cmp(&right.relative_path))
-            .then(left.line.cmp(&right.line))
-    });
-    let high_count = findings
-        .iter()
-        .filter(|finding| finding.severity == "high")
-        .count();
-    if high_count > 0 {
-        blocking_reasons.push(format!(
-            "{high_count} high-risk content finding(s) require review before promotion."
-        ));
-    }
-    blocking_reasons = blocking_reasons
-        .into_iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let risk_level = if !blocking_reasons.is_empty() {
-        "high"
-    } else if findings.iter().any(|finding| finding.severity == "medium") || executable_files > 0 {
-        "medium"
-    } else {
-        "low"
-    };
-    // The extension records capability, not a dangerous finding. A fully
-    // scanned text helper with no matches should not block normal imports.
-    // Binary, oversized or unreadable executable content still needs review.
-    let status = if !blocking_reasons.is_empty() {
-        "blocked"
-    } else if findings.is_empty() && unscanned_executable_files == 0 {
-        "passed"
-    } else {
-        "review"
-    };
+    Ok(tally.finish())
+}
 
-    Ok(SourceSecurityReport {
-        status: status.to_string(),
-        risk_level: risk_level.to_string(),
-        scanned_files,
-        skipped_files,
-        scanned_bytes,
-        executable_files,
-        findings,
-        blocking_reasons,
-    })
+/// Whether a path lies in a folder the scan does not descend into.
+pub(crate) fn is_ignored_path(relative_path: &str) -> bool {
+    let normalized = relative_path.replace('\\', "/").to_ascii_lowercase();
+    let mut components = normalized.split('/').collect::<Vec<_>>();
+    components.pop();
+    components
+        .iter()
+        .any(|component| IGNORED_DIRS.contains(component))
+}
+
+fn extension_of(relative_path: &str) -> String {
+    Path::new(relative_path)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+pub(crate) fn is_executable_name(relative_path: &str) -> bool {
+    EXECUTABLE_EXTENSIONS.contains(&extension_of(relative_path).as_str())
+}
+
+/// SHA-256 of a file too large or too foreign to read as text.
+pub(crate) fn file_digest(path: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(path)
+        .map_err(|error| format!("Cannot read source file during security scan: {error}"))?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher)
+        .map_err(|error| format!("Cannot read source file during security scan: {error}"))?;
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Whether a file of this name and size has its content checked at all.
+pub(crate) fn wants_content(relative_path: &str, size: u64, limits: &SecurityScanLimits) -> bool {
+    TEXT_EXTENSIONS.contains(&extension_of(relative_path).as_str())
+        && size <= limits.max_text_file_bytes
+}
+
+/// Running totals of one scan. The folder scan and the update gate's in-memory
+/// scan feed the same tally, so the same bytes always give the same findings.
+pub(crate) struct ScanTally {
+    limits: SecurityScanLimits,
+    scanned_files: usize,
+    skipped_files: usize,
+    scanned_bytes: u64,
+    executable_files: usize,
+    unscanned_executables: Vec<UnscannedExecutable>,
+    findings: Vec<SourceSecurityFinding>,
+    blocking_reasons: Vec<String>,
+}
+
+impl ScanTally {
+    pub(crate) fn new(limits: SecurityScanLimits) -> Self {
+        Self {
+            limits,
+            scanned_files: 0,
+            skipped_files: 0,
+            scanned_bytes: 0,
+            executable_files: 0,
+            unscanned_executables: Vec::new(),
+            findings: Vec::new(),
+            blocking_reasons: Vec::new(),
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        !self.blocking_reasons.is_empty()
+    }
+
+    pub(crate) fn add_skipped(&mut self) {
+        self.skipped_files += 1;
+    }
+
+    pub(crate) fn add_symlink(&mut self, relative_path: &str) {
+        self.findings.push(SourceSecurityFinding {
+            id: format!("symlink-{}", self.findings.len() + 1),
+            rule_id: "symlink".to_string(),
+            severity: "high".to_string(),
+            category: "path-boundary".to_string(),
+            relative_path: relative_path.to_string(),
+            line: 0,
+            summary: "Symbolic links are not accepted in imported source content.".to_string(),
+            evidence: "symbolic link".to_string(),
+            content_digest: String::new(),
+        });
+    }
+
+    /// Counts one regular file against the limits; false stops the scan. A file
+    /// whose content will not be read is settled here.
+    pub(crate) fn add_file(&mut self, relative_path: &str, size: u64) -> bool {
+        self.scanned_files += 1;
+        if self.scanned_files > self.limits.max_files {
+            self.blocking_reasons.push(format!(
+                "Security scan file limit exceeded (>{}).",
+                self.limits.max_files
+            ));
+            return false;
+        }
+        self.scanned_bytes = self.scanned_bytes.saturating_add(size);
+        if self.scanned_bytes > self.limits.max_total_bytes {
+            self.blocking_reasons.push(format!(
+                "Security scan byte limit exceeded (>{} bytes).",
+                self.limits.max_total_bytes
+            ));
+            return false;
+        }
+        let executable = EXECUTABLE_EXTENSIONS.contains(&extension_of(relative_path).as_str());
+        if executable {
+            self.executable_files += 1;
+        }
+        if !wants_content(relative_path, size, &self.limits) {
+            self.skipped_files += 1;
+            if executable {
+                self.note_unscanned_executable(relative_path, size, String::new());
+            }
+        }
+        true
+    }
+
+    /// Checks the content of a file `add_file` counted and `wants_content` chose.
+    pub(crate) fn add_content(&mut self, relative_path: &str, bytes: &[u8]) {
+        let text = match std::str::from_utf8(bytes) {
+            Ok(text) if !bytes.contains(&0) => text,
+            _ => {
+                self.skipped_files += 1;
+                if EXECUTABLE_EXTENSIONS.contains(&extension_of(relative_path).as_str()) {
+                    self.note_unscanned_executable(
+                        relative_path,
+                        bytes.len() as u64,
+                        content_digest(bytes),
+                    );
+                }
+                return;
+            }
+        };
+        let mut digest = None;
+        for rule in RULES {
+            if let Some((line, evidence)) = find_rule_match(text, rule) {
+                let review_only_example =
+                    rule.severity == "high" && is_review_only_non_runtime_context(relative_path);
+                self.findings.push(SourceSecurityFinding {
+                    id: format!("{}-{}", rule.id, self.findings.len() + 1),
+                    rule_id: rule.id.to_string(),
+                    severity: if review_only_example {
+                        "medium".to_string()
+                    } else {
+                        rule.severity.to_string()
+                    },
+                    category: rule.category.to_string(),
+                    relative_path: relative_path.to_string(),
+                    line,
+                    summary: if review_only_example {
+                        format!(
+                            "{} Detected in non-runtime provenance, documentation, or test content; explicit review is required.",
+                            rule.summary
+                        )
+                    } else {
+                        rule.summary.to_string()
+                    },
+                    evidence: redact_evidence(&evidence),
+                    content_digest: digest
+                        .get_or_insert_with(|| content_digest(bytes))
+                        .clone(),
+                });
+            }
+        }
+        if let Some((line, character)) = find_hidden_control(text) {
+            self.findings.push(SourceSecurityFinding {
+                id: format!("hidden-unicode-{}", self.findings.len() + 1),
+                rule_id: "hidden-unicode".to_string(),
+                severity: "medium".to_string(),
+                category: "obfuscation".to_string(),
+                relative_path: relative_path.to_string(),
+                line,
+                summary: "Contains bidirectional or zero-width Unicode control characters."
+                    .to_string(),
+                evidence: format!(
+                    "hidden Unicode control character U+{:04X}",
+                    character as u32
+                ),
+                content_digest: digest.get_or_insert_with(|| content_digest(bytes)).clone(),
+            });
+        }
+    }
+
+    fn note_unscanned_executable(&mut self, relative_path: &str, size: u64, digest: String) {
+        self.unscanned_executables.push(UnscannedExecutable {
+            relative_path: relative_path.to_string(),
+            size,
+            content_digest: digest,
+        });
+    }
+
+    /// The identity of the executable `add_file` just counted but will not read.
+    pub(crate) fn set_unscanned_digest(&mut self, relative_path: &str, digest: String) {
+        if let Some(entry) = self
+            .unscanned_executables
+            .last_mut()
+            .filter(|entry| entry.relative_path == relative_path)
+        {
+            entry.content_digest = digest;
+        }
+    }
+
+    pub(crate) fn finish(self) -> SourceSecurityReport {
+        let Self {
+            scanned_files,
+            skipped_files,
+            scanned_bytes,
+            executable_files,
+            unscanned_executables,
+            mut findings,
+            mut blocking_reasons,
+            ..
+        } = self;
+        findings.sort_by(|left, right| {
+            severity_rank(&right.severity)
+                .cmp(&severity_rank(&left.severity))
+                .then(left.relative_path.cmp(&right.relative_path))
+                .then(left.line.cmp(&right.line))
+        });
+        let high_count = findings
+            .iter()
+            .filter(|finding| finding.severity == "high")
+            .count();
+        if high_count > 0 {
+            blocking_reasons.push(format!(
+                "{high_count} high-risk content finding(s) require review before promotion."
+            ));
+        }
+        blocking_reasons = blocking_reasons
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let risk_level = if !blocking_reasons.is_empty() {
+            "high"
+        } else if findings.iter().any(|finding| finding.severity == "medium")
+            || executable_files > 0
+        {
+            "medium"
+        } else {
+            "low"
+        };
+        // The extension records capability, not a dangerous finding. A fully
+        // scanned text helper with no matches should not block normal imports.
+        // Binary, oversized or unreadable executable content still needs review.
+        let status = if !blocking_reasons.is_empty() {
+            "blocked"
+        } else if findings.is_empty() && unscanned_executables.is_empty() {
+            "passed"
+        } else {
+            "review"
+        };
+
+        SourceSecurityReport {
+            status: status.to_string(),
+            risk_level: risk_level.to_string(),
+            scanned_files,
+            skipped_files,
+            scanned_bytes,
+            executable_files,
+            unscanned_executables,
+            findings,
+            blocking_reasons,
+        }
+    }
+}
+
+fn content_digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn relative_display(root: &Path, path: &Path) -> String {
@@ -474,8 +634,9 @@ fn find_rule_match(text: &str, rule: &Rule) -> Option<(usize, String)> {
 }
 
 fn contains_broad_recursive_delete_unix(line: &str) -> bool {
-    let tokens = line
-        .split_whitespace()
+    let raw_tokens = line.split_whitespace().collect::<Vec<_>>();
+    let tokens = raw_tokens
+        .iter()
         .map(|token| {
             token.trim_matches(|character: char| {
                 matches!(
@@ -493,13 +654,23 @@ fn contains_broad_recursive_delete_unix(line: &str) -> bool {
         }
         let mut recursive = false;
         let mut force = false;
-        for target in tokens.iter().skip(index + 1) {
+        for (offset, target) in tokens.iter().enumerate().skip(index + 1) {
             let normalized = target.to_ascii_lowercase();
             if normalized.starts_with('-') {
                 recursive |=
                     normalized == "--recursive" || normalized.trim_start_matches('-').contains('r');
                 force |=
                     normalized == "--force" || normalized.trim_start_matches('-').contains('f');
+                // "`rm -rf` / `rm -r`": the code span closed on this flag, so a
+                // following "/" is prose, not a target. A flag quoted on its
+                // own ('-rf') closes nothing.
+                let raw = raw_tokens[offset];
+                let closed = ['`', '\'', '"']
+                    .iter()
+                    .any(|quote| raw.ends_with(*quote) && !raw.starts_with(*quote));
+                if closed {
+                    break;
+                }
                 continue;
             }
             if !(recursive && force) {
@@ -532,24 +703,31 @@ fn redact_evidence(value: &str) -> String {
     clipped
 }
 
-fn contains_hidden_control(value: &str) -> bool {
-    value.chars().any(|character| {
-        matches!(
-            character,
-            '\u{200B}'
-                | '\u{200C}'
-                | '\u{200D}'
-                | '\u{202A}'
-                | '\u{202B}'
-                | '\u{202C}'
-                | '\u{202D}'
-                | '\u{202E}'
-                | '\u{2066}'
-                | '\u{2067}'
-                | '\u{2068}'
-                | '\u{2069}'
-                | '\u{FEFF}'
-        )
+/// The first hidden control character and its line. A byte order mark at the
+/// very start of a file is an encoding signature, not hidden text.
+fn find_hidden_control(value: &str) -> Option<(usize, char)> {
+    let body = value.strip_prefix('\u{FEFF}').unwrap_or(value);
+    body.lines().enumerate().find_map(|(index, line)| {
+        line.chars()
+            .find(|character| {
+                matches!(
+                    character,
+                    '\u{200B}'
+                        | '\u{200C}'
+                        | '\u{200D}'
+                        | '\u{202A}'
+                        | '\u{202B}'
+                        | '\u{202C}'
+                        | '\u{202D}'
+                        | '\u{202E}'
+                        | '\u{2066}'
+                        | '\u{2067}'
+                        | '\u{2068}'
+                        | '\u{2069}'
+                        | '\u{FEFF}'
+                )
+            })
+            .map(|character| (index + 1, character))
     })
 }
 
@@ -801,6 +979,39 @@ mod tests {
     }
 
     #[test]
+    fn a_byte_order_mark_at_the_start_is_not_hidden_text() {
+        let root = temp_dir("bom");
+        fs::write(root.join("bom.md"), "\u{FEFF}# Title\nplain\n").unwrap();
+        let clean = scan_source_tree(&root).unwrap();
+        assert_eq!(clean.status, "passed", "{clean:?}");
+        // The same character anywhere else still counts, and says where it is.
+        fs::write(root.join("bom.md"), "\u{FEFF}# Title\npla\u{FEFF}in\n").unwrap();
+        let inside = scan_source_tree(&root).unwrap();
+        assert_eq!(inside.status, "review");
+        assert_eq!(inside.findings[0].line, 2);
+        assert!(inside.findings[0].evidence.contains("U+FEFF"));
+        // A second mark right after the first is not an encoding signature.
+        fs::write(root.join("bom.md"), "\u{FEFF}\u{FEFF}x\n").unwrap();
+        assert_eq!(scan_source_tree(&root).unwrap().status, "review");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_slash_between_listed_commands_is_not_a_root_delete() {
+        let scan = |line: &str| contains_broad_recursive_delete_unix(line);
+        assert!(!scan(
+            "| `rm -rf` / `rm -r` / `rm --recursive` | `rm -rf /var/data` | Recursive delete |"
+        ));
+        assert!(!scan("Use \"rm -rf\" / \"rm -r\" with care"));
+        // Still a root delete however it is quoted.
+        assert!(scan("Never run `rm -rf /`."));
+        assert!(scan("rm -rf /"));
+        assert!(scan("rm '-rf' /"));
+        assert!(scan("sudo rm -r -f /*"));
+        assert!(scan("`rm -rf ~/`"));
+    }
+
+    #[test]
     fn unscanned_executables_still_require_review() {
         for (name, bytes) in [
             ("tool.exe", b"MZ executable".as_slice()),
@@ -815,6 +1026,29 @@ mod tests {
             assert_eq!(report.skipped_files, 1);
             fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn an_unread_executable_is_identified_by_its_bytes_not_its_size() {
+        let root = temp_dir("unread-identity");
+        fs::write(root.join("tool.exe"), b"MZ one").unwrap();
+        let first = scan_source_tree(&root).unwrap();
+        fs::write(root.join("tool.exe"), b"MZ two").unwrap();
+        let second = scan_source_tree(&root).unwrap();
+        let digest =
+            |report: &SourceSecurityReport| report.unscanned_executables[0].content_digest.clone();
+        assert_eq!(
+            first.unscanned_executables[0].size,
+            second.unscanned_executables[0].size
+        );
+        assert_eq!(digest(&first).len(), 64);
+        assert_ne!(digest(&first), digest(&second));
+        // Not valid text, so read and then given up on: identified all the same.
+        fs::write(root.join("tool.exe"), b"").unwrap();
+        fs::remove_file(root.join("tool.exe")).unwrap();
+        fs::write(root.join("broken.py"), b"code\xff").unwrap();
+        assert_eq!(digest(&scan_source_tree(&root).unwrap()).len(), 64);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

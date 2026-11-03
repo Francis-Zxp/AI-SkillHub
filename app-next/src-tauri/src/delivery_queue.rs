@@ -51,6 +51,8 @@ pub(crate) struct Batch {
     pub depth: Depth,
     pub reasons: BTreeSet<String>,
     pub refresh_detection: bool,
+    /// Packs whose parent entry may have changed, for a `links` job to refresh.
+    pub touched_sources: BTreeSet<String>,
     pub first_ms: u64,
     pub last_ms: u64,
     pub queued_at: String,
@@ -98,6 +100,7 @@ impl DeliveryQueueCore {
             depth,
             reasons: BTreeSet::from([reason.to_string()]),
             refresh_detection,
+            touched_sources: BTreeSet::new(),
             first_ms: now_ms,
             last_ms: now_ms,
             queued_at: queued_at.to_string(),
@@ -106,6 +109,12 @@ impl DeliveryQueueCore {
             job_id: self.last_job_id,
             phase: "queued",
             coalesced: false,
+        }
+    }
+
+    pub(crate) fn touch_sources(&mut self, sources: &[String]) {
+        if let Some(batch) = self.pending.as_mut() {
+            batch.touched_sources.extend(sources.iter().cloned());
         }
     }
 
@@ -360,6 +369,17 @@ fn worker_loop(runner: JobRunner) {
 
 /// Enqueue a delivery job. Never blocks on the job itself.
 pub(crate) fn request(depth: Depth, reason: &str, refresh_detection: bool) -> DeliveryJobTicket {
+    request_touching(depth, reason, refresh_detection, &[])
+}
+
+/// A request that names the packs it changed, so a `links` job only has to look
+/// at those packs' parent entries.
+pub(crate) fn request_touching(
+    depth: Depth,
+    reason: &str,
+    refresh_detection: bool,
+    touched_sources: &[String],
+) -> DeliveryJobTicket {
     let queue = queue();
     let ticket = {
         let mut core = match queue.core.lock() {
@@ -367,6 +387,7 @@ pub(crate) fn request(depth: Depth, reason: &str, refresh_detection: bool) -> De
             Err(poisoned) => poisoned.into_inner(),
         };
         let ticket = core.request(now_ms(), depth, reason, refresh_detection, &now_iso());
+        core.touch_sources(touched_sources);
         let status = core
             .pending_job()
             .map(|batch| DeliveryJobStatus::from_batch(batch, "queued"));
@@ -513,6 +534,7 @@ mod tests {
             depth: Depth::Links,
             reasons: BTreeSet::from(["target".to_string()]),
             refresh_detection: false,
+            touched_sources: BTreeSet::new(),
             first_ms: 0,
             last_ms: 0,
             queued_at: "2026-10-07T10:42:00Z".to_string(),

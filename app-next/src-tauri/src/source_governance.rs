@@ -6,6 +6,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use super::SourceCard;
+use crate::security_scan::SourceSecurityReport;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(20);
 const GIT_FETCH_TIMEOUT: Duration = Duration::from_secs(45);
@@ -113,6 +114,26 @@ struct PinManifestItem<'a> {
     pinned_revision: &'a str,
 }
 
+/// Folders of the pinned sources, lowercase.
+pub(crate) fn pinned_folders(
+    connection: &Connection,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    ensure_schema(connection)?;
+    let mut statement = connection
+        .prepare("SELECT source_folder FROM source_governance WHERE pinned = 1")
+        .map_err(|error| format!("Cannot read source pins: {error}"))?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|error| format!("Cannot read source pins: {error}"))?;
+    rows.map(|row| row.map(|folder| folder.to_lowercase()))
+        .collect::<Result<_, _>>()
+        .map_err(|error| format!("Cannot decode source pins: {error}"))
+}
+
+/// `scan_status` of a scan that could not finish (never confirmable).
+pub(crate) const SCAN_FAILED: &str = "scan-failed";
+const FIRST_SCAN_GRACE_PREF: &str = "first_scan_grace_registered";
+
 pub(crate) fn ensure_schema(connection: &Connection) -> Result<(), String> {
     connection
         .execute_batch(
@@ -199,7 +220,55 @@ pub(crate) fn ensure_schema(connection: &Connection) -> Result<(), String> {
             )
             .map_err(|error| format!("Cannot add security review column: {error}"))?;
     }
-    Ok(())
+    ensure_security_evidence_schema(connection)
+}
+
+/// What a scan found, file by file, and the one-time allowance for packs that
+/// were already delivered before SkillHub recorded scans. Shared with the
+/// delivery tables, whose queries read the same column.
+pub(crate) fn ensure_security_evidence_schema(connection: &Connection) -> Result<(), String> {
+    let has_grace_column = connection
+        .prepare("PRAGMA table_info(source_security_state)")
+        .and_then(|mut statement| {
+            let names = statement
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(names.iter().any(|name| name == "first_scan_grace"))
+        })
+        .map_err(|error| format!("Cannot inspect source security schema: {error}"))?;
+    if !has_grace_column {
+        connection
+            .execute(
+                "ALTER TABLE source_security_state
+                 ADD COLUMN first_scan_grace INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|error| format!("Cannot add first-scan column: {error}"))?;
+    }
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS source_security_findings (
+                source_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                rule_id TEXT NOT NULL DEFAULT '',
+                severity TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL DEFAULT '',
+                relative_path TEXT NOT NULL DEFAULT '',
+                line INTEGER NOT NULL DEFAULT 0,
+                summary TEXT NOT NULL DEFAULT '',
+                evidence TEXT NOT NULL DEFAULT '',
+                content_digest TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (source_id, ordinal)
+            );
+            CREATE TABLE IF NOT EXISTS source_first_scan_baseline (
+                source_id TEXT NOT NULL,
+                rule_id TEXT NOT NULL,
+                relative_path TEXT NOT NULL,
+                content_digest TEXT NOT NULL,
+                PRIMARY KEY (source_id, rule_id, relative_path, content_digest)
+            );",
+        )
+        .map_err(|error| format!("Cannot ensure security evidence tables: {error}"))
 }
 
 pub(crate) fn read_governance_cards(
@@ -1269,6 +1338,513 @@ pub(crate) fn record_security_scan(
     Ok(())
 }
 
+/// A finding as the review page shows it. `severity` "note" marks an executable
+/// the scan could not read: it needs a look but is not a rule hit.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StoredSecurityFinding {
+    pub rule_id: String,
+    pub severity: String,
+    pub category: String,
+    pub relative_path: String,
+    pub line: i64,
+    pub summary: String,
+    pub evidence: String,
+    pub content_digest: String,
+}
+
+/// More rows than this are not kept for the page, which could not show them anyway.
+/// The first-scan baseline keeps them all: what the page can show decides nothing.
+const MAX_STORED_FINDINGS: usize = 5_000;
+
+fn stored_finding(finding: &crate::security_scan::SourceSecurityFinding) -> StoredSecurityFinding {
+    StoredSecurityFinding {
+        rule_id: finding.rule_id.clone(),
+        severity: finding.severity.clone(),
+        category: finding.category.clone(),
+        relative_path: finding.relative_path.clone(),
+        line: finding.line as i64,
+        summary: finding.summary.clone(),
+        evidence: finding.evidence.clone(),
+        content_digest: finding.content_digest.clone(),
+    }
+}
+
+fn stored_findings(report: &SourceSecurityReport) -> Vec<StoredSecurityFinding> {
+    let unscanned = report
+        .unscanned_executables
+        .iter()
+        .map(|file| StoredSecurityFinding {
+            rule_id: "unscanned-executable".to_string(),
+            severity: "note".to_string(),
+            category: "unscanned-executable".to_string(),
+            relative_path: file.relative_path.clone(),
+            line: 0,
+            summary: "An executable file the scan could not read.".to_string(),
+            evidence: String::new(),
+            content_digest: file.content_digest.clone(),
+        });
+    report
+        .findings
+        .iter()
+        .map(stored_finding)
+        .chain(unscanned)
+        .collect()
+}
+
+fn write_stored_findings(
+    connection: &Connection,
+    source_id: &str,
+    findings: &[StoredSecurityFinding],
+) -> Result<(), String> {
+    let failure = |error: rusqlite::Error| format!("Cannot store security findings: {error}");
+    connection
+        .execute(
+            "DELETE FROM source_security_findings WHERE source_id = ?1",
+            params![source_id],
+        )
+        .map_err(failure)?;
+    let mut statement = connection
+        .prepare(
+            "INSERT INTO source_security_findings (
+                source_id, ordinal, rule_id, severity, category, relative_path,
+                line, summary, evidence, content_digest
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )
+        .map_err(failure)?;
+    for (ordinal, finding) in findings.iter().take(MAX_STORED_FINDINGS).enumerate() {
+        statement
+            .execute(params![
+                source_id,
+                ordinal as i64,
+                finding.rule_id,
+                finding.severity,
+                finding.category,
+                finding.relative_path,
+                finding.line,
+                finding.summary,
+                finding.evidence,
+                finding.content_digest
+            ])
+            .map_err(failure)?;
+    }
+    Ok(())
+}
+
+/// The findings of a scan that ran during an import (the report is gone by then).
+pub(crate) fn record_import_findings(
+    connection: &Connection,
+    source_id: &str,
+    findings: &[crate::security_scan::SourceSecurityFinding],
+) -> Result<(), String> {
+    let rows = findings.iter().map(stored_finding).collect::<Vec<_>>();
+    write_stored_findings(connection, source_id, &rows)
+}
+
+/// Replaces what the page shows for this pack with what the latest scan found.
+pub(crate) fn record_security_findings(
+    connection: &Connection,
+    source_id: &str,
+    report: &SourceSecurityReport,
+) -> Result<(), String> {
+    write_stored_findings(connection, source_id, &stored_findings(report))
+}
+
+pub(crate) fn read_security_findings(
+    connection: &Connection,
+    source_id: &str,
+) -> Result<Vec<StoredSecurityFinding>, String> {
+    ensure_schema(connection)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT rule_id, severity, category, relative_path, line, summary, evidence,
+                    content_digest
+             FROM source_security_findings WHERE source_id = ?1 ORDER BY ordinal",
+        )
+        .map_err(|error| format!("Cannot read security findings: {error}"))?;
+    let rows = statement
+        .query_map(params![source_id], |row| {
+            Ok(StoredSecurityFinding {
+                rule_id: row.get(0)?,
+                severity: row.get(1)?,
+                category: row.get(2)?,
+                relative_path: row.get(3)?,
+                line: row.get(4)?,
+                summary: row.get(5)?,
+                evidence: row.get(6)?,
+                content_digest: row.get(7)?,
+            })
+        })
+        .map_err(|error| format!("Cannot read security findings: {error}"))?;
+    rows.collect::<Result<_, _>>()
+        .map_err(|error| format!("Cannot decode security findings: {error}"))
+}
+
+/// Runs `work` as one unit: all its writes land, or none do. A record half written
+/// (a confirmation without its allowance cleared, a result without its baseline) is a
+/// state no retry would find its way out of.
+pub(crate) fn atomically<T>(
+    connection: &Connection,
+    work: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let outermost = connection.is_autocommit();
+    connection
+        .execute_batch("SAVEPOINT security_record")
+        .map_err(|error| format!("Cannot start security record: {error}"))?;
+    let result = work().and_then(|value| {
+        connection
+            .execute_batch("RELEASE security_record")
+            .map(|_| value)
+            .map_err(|error| format!("Cannot save security record: {error}"))
+    });
+    if result.is_err() {
+        // A failed commit can leave the transaction open: anything the next call
+        // "saved" would then vanish with it.
+        let _ = connection.execute_batch("ROLLBACK TO security_record; RELEASE security_record");
+        if outermost && !connection.is_autocommit() {
+            let _ = connection.execute_batch("ROLLBACK");
+        }
+    }
+    result
+}
+
+/// A scan that could not finish. It is never a result a user could confirm: the
+/// pack stays out of delivery and the scan is retried. Nothing it said before
+/// describes the files any more, so the old findings go too.
+pub(crate) fn record_failed_scan(connection: &Connection, source_id: &str) -> Result<(), String> {
+    atomically(connection, || {
+        record_security_scan(connection, source_id, SCAN_FAILED, 0, 0, 0)?;
+        write_stored_findings(connection, source_id, &[])?;
+        clear_first_scan_grace(connection, source_id)
+    })
+}
+
+/// Whether this pack's next scan result is its one-time first scan.
+pub(crate) fn is_pending_first_scan(
+    connection: &Connection,
+    source_id: &str,
+) -> Result<bool, String> {
+    ensure_schema(connection)?;
+    connection
+        .query_row(
+            "SELECT 1 FROM source_security_state
+             WHERE source_id = ?1 AND scan_status = 'not-scanned' AND first_scan_grace = 1",
+            params![source_id],
+            |_| Ok(()),
+        )
+        .optional()
+        .map(|row| row.is_some())
+        .map_err(|error| format!("Cannot read first-scan state: {error}"))
+}
+
+/// One-time list of the packs SkillHub was already delivering without any
+/// recorded scan. Only these may keep working while their first scan's result
+/// waits to be looked at (the user's decision of 2026-11-03); a pack added later
+/// never qualifies. A target row alone proves nothing, because defaults create
+/// those: the pack must really have been delivered. Rows written by much older
+/// versions are normalized here too: `blocked` and an empty `review` could mean a
+/// scan that never ran, so they are scanned again instead of being trusted.
+pub(crate) fn register_first_scan_grace(connection: &Connection) -> Result<(), String> {
+    ensure_schema(connection)?;
+    let registered = connection
+        .query_row(
+            "SELECT value FROM operator_preferences WHERE key = ?1",
+            params![FIRST_SCAN_GRACE_PREF],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|error| format!("Cannot read first-scan state: {error}"))?;
+    if registered.is_some() {
+        return Ok(());
+    }
+    let now = super::unix_timestamp_string();
+    connection
+        .execute_batch(&format!(
+            "BEGIN IMMEDIATE;
+             INSERT OR IGNORE INTO source_security_state (source_id, scan_status, risk_level, first_scan_grace)
+             SELECT s.id, 'not-scanned', 'unknown', 1 FROM sources s
+             WHERE s.name <> 'AI-SkillHub-local-routers'
+               AND NOT EXISTS (SELECT 1 FROM source_security_state ss WHERE ss.source_id = s.id)
+               AND EXISTS (SELECT 1 FROM agent_skill_targets t
+                           WHERE t.source_id = s.id AND t.enabled = 1 AND t.status = 'synced');
+             UPDATE source_security_state SET scan_status = '{SCAN_FAILED}'
+             WHERE scan_status = 'blocked'
+                OR (scan_status = 'review' AND scanned_files = 0
+                    AND high_findings = 0 AND medium_findings = 0);
+             INSERT OR REPLACE INTO operator_preferences (key, value, updated_at)
+                VALUES ('{FIRST_SCAN_GRACE_PREF}', 'done', '{now}');
+             COMMIT;"
+        ))
+        .map_err(|error| {
+            let _ = connection.execute_batch("ROLLBACK");
+            format!("Cannot register first scans: {error}")
+        })
+}
+
+/// Packs on the one-time list whose first scan has not run yet.
+pub(crate) fn pending_first_scans(connection: &Connection) -> Result<Vec<String>, String> {
+    source_ids_with(
+        connection,
+        "scan_status = 'not-scanned' AND first_scan_grace = 1",
+    )
+}
+
+/// Packs waiting for a review whose findings were never saved: their scan ran before
+/// findings were kept, so the review page would have nothing to show.
+pub(crate) fn reviews_without_details(connection: &Connection) -> Result<Vec<String>, String> {
+    source_ids_with(
+        connection,
+        "scan_status = 'review' AND COALESCE(review_confirmed_at, '') = ''
+         AND COALESCE(first_scan_grace, 0) = 0
+         AND NOT EXISTS (SELECT 1 FROM source_security_findings f
+                         WHERE f.source_id = source_security_state.source_id)",
+    )
+}
+
+/// Packs whose last scan could not finish; every sync and delivery tries again.
+pub(crate) fn failed_scans(connection: &Connection) -> Result<Vec<String>, String> {
+    source_ids_with(connection, &format!("scan_status = '{SCAN_FAILED}'"))
+}
+
+fn source_ids_with(connection: &Connection, condition: &str) -> Result<Vec<String>, String> {
+    ensure_schema(connection)?;
+    let mut statement = connection
+        .prepare(&format!(
+            "SELECT source_id FROM source_security_state WHERE {condition}"
+        ))
+        .map_err(|error| format!("Cannot read security state: {error}"))?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|error| format!("Cannot read security state: {error}"))?;
+    rows.collect::<Result<_, _>>()
+        .map_err(|error| format!("Cannot decode security state: {error}"))
+}
+
+/// Pins the allowance to the exact files the first scan flagged. Called right
+/// after that scan was recorded; a pack with nothing to review needs no allowance
+/// and a pack that could not be checked gets none.
+pub(crate) fn open_first_scan_grace(
+    connection: &Connection,
+    source_id: &str,
+    report: &SourceSecurityReport,
+) -> Result<(), String> {
+    let status = connection
+        .query_row(
+            "SELECT scan_status FROM source_security_state WHERE source_id = ?1",
+            params![source_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|error| format!("Cannot read security state: {error}"))?;
+    let findings = stored_findings(report);
+    if status.as_deref() != Some("review") {
+        return clear_first_scan_grace(connection, source_id);
+    }
+    let mut statement = connection
+        .prepare(
+            "INSERT OR IGNORE INTO source_first_scan_baseline
+                (source_id, rule_id, relative_path, content_digest)
+             VALUES (?1, ?2, ?3, ?4)",
+        )
+        .map_err(|error| format!("Cannot store first-scan baseline: {error}"))?;
+    for finding in &findings {
+        statement
+            .execute(params![
+                source_id,
+                finding.rule_id,
+                finding.relative_path,
+                finding.content_digest
+            ])
+            .map_err(|error| format!("Cannot store first-scan baseline: {error}"))?;
+    }
+    Ok(())
+}
+
+/// The allowance covers the files the first scan flagged and nothing else: the
+/// same counts mean nothing, the same bytes do. Anything new, or any status but
+/// `review`, ends it, and the pack then follows the normal review rule.
+pub(crate) fn settle_first_scan_grace(
+    connection: &Connection,
+    source_id: &str,
+    report: &SourceSecurityReport,
+) -> Result<(), String> {
+    let row = connection
+        .query_row(
+            "SELECT scan_status, first_scan_grace FROM source_security_state WHERE source_id = ?1",
+            params![source_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .map_err(|error| format!("Cannot read security state: {error}"))?;
+    let Some((status, 1)) = row else {
+        return Ok(());
+    };
+    let mut statement = connection
+        .prepare(
+            "SELECT rule_id, relative_path, content_digest
+             FROM source_first_scan_baseline WHERE source_id = ?1",
+        )
+        .map_err(|error| format!("Cannot read first-scan baseline: {error}"))?;
+    let baseline = statement
+        .query_map(params![source_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|error| format!("Cannot read first-scan baseline: {error}"))?
+        .collect::<Result<std::collections::HashSet<_>, _>>()
+        .map_err(|error| format!("Cannot decode first-scan baseline: {error}"))?;
+    let findings = stored_findings(report);
+    let covered = status == "review"
+        && findings.iter().all(|finding| {
+            baseline.contains(&(
+                finding.rule_id.clone(),
+                finding.relative_path.clone(),
+                finding.content_digest.clone(),
+            ))
+        });
+    if covered {
+        Ok(())
+    } else {
+        clear_first_scan_grace(connection, source_id)
+    }
+}
+
+pub(crate) fn clear_first_scan_grace(
+    connection: &Connection,
+    source_id: &str,
+) -> Result<(), String> {
+    connection
+        .execute(
+            "UPDATE source_security_state SET first_scan_grace = 0 WHERE source_id = ?1",
+            params![source_id],
+        )
+        .map_err(|error| format!("Cannot clear first-scan state: {error}"))?;
+    connection
+        .execute(
+            "DELETE FROM source_first_scan_baseline WHERE source_id = ?1",
+            params![source_id],
+        )
+        .map(|_| ())
+        .map_err(|error| format!("Cannot clear first-scan baseline: {error}"))
+}
+
+/// One row of the review page: a pack whose scan result nobody has confirmed.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SecurityReviewItem {
+    pub source_id: String,
+    pub name: String,
+    pub status: String,
+    /// Still delivered: on the one-time list and not looked at yet.
+    pub in_grace: bool,
+    pub enabled: bool,
+    pub scanned_files: i64,
+    pub high_findings: i64,
+    pub medium_findings: i64,
+    pub checked_at: String,
+    pub findings: Vec<StoredSecurityFinding>,
+    pub total_findings: usize,
+}
+
+/// How many findings of one pack the page gets; the rest are counted.
+const REVIEW_FINDINGS_SHOWN: usize = 200;
+
+/// Every pack waiting to be looked at, or (with `only`) that one pack whatever
+/// its state, packs that can only be read about first in the order of urgency.
+pub(crate) fn read_security_reviews(
+    connection: &Connection,
+    only: Option<&str>,
+) -> Result<Vec<SecurityReviewItem>, String> {
+    ensure_schema(connection)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT ss.source_id, COALESCE(s.name, ''), ss.scan_status,
+                    COALESCE(ss.first_scan_grace, 0), COALESCE(so.enabled, s.enabled, 1),
+                    ss.scanned_files, ss.high_findings, ss.medium_findings, ss.checked_at
+             FROM source_security_state ss
+             JOIN sources s ON s.id = ss.source_id
+             LEFT JOIN source_overrides so ON so.source_id = s.id
+             WHERE (?1 IS NOT NULL AND ss.source_id = ?1)
+                OR (?1 IS NULL AND (ss.scan_status IN ('blocked', 'scan-failed')
+                    OR (ss.scan_status = 'review' AND COALESCE(ss.review_confirmed_at, '') = '')))
+             ORDER BY COALESCE(ss.first_scan_grace, 0),
+                      ss.high_findings DESC, lower(s.name)",
+        )
+        .map_err(|error| format!("Cannot read security reviews: {error}"))?;
+    let rows = statement
+        .query_map(params![only], |row| {
+            Ok(SecurityReviewItem {
+                source_id: row.get(0)?,
+                name: row.get(1)?,
+                status: row.get(2)?,
+                in_grace: row.get::<_, i64>(3)? != 0,
+                enabled: row.get::<_, i64>(4)? != 0,
+                scanned_files: row.get(5)?,
+                high_findings: row.get(6)?,
+                medium_findings: row.get(7)?,
+                checked_at: row.get(8)?,
+                findings: Vec::new(),
+                total_findings: 0,
+            })
+        })
+        .map_err(|error| format!("Cannot read security reviews: {error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Cannot decode security reviews: {error}"))?;
+    let mut items = Vec::with_capacity(rows.len());
+    for mut item in rows {
+        let findings = read_security_findings(connection, &item.source_id)?;
+        item.total_findings = findings.len();
+        item.findings = findings.into_iter().take(REVIEW_FINDINGS_SHOWN).collect();
+        items.push(item);
+    }
+    Ok(items)
+}
+
+/// Records that the user looked at these packs' findings. Only a `review` result
+/// can be confirmed. Returns the packs this brought back into delivery, the ones
+/// that were held until now.
+pub(crate) fn confirm_security_reviews(
+    connection: &Connection,
+    source_ids: &[String],
+) -> Result<Vec<String>, String> {
+    ensure_schema(connection)?;
+    let now = super::unix_timestamp_string();
+    atomically(connection, || {
+        let mut released = Vec::new();
+        for source_id in source_ids {
+            let row = connection
+                .query_row(
+                    "SELECT scan_status, COALESCE(first_scan_grace, 0) FROM source_security_state
+                 WHERE source_id = ?1 AND COALESCE(review_confirmed_at, '') = ''",
+                    params![source_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()
+                .map_err(|error| format!("Cannot read security state: {error}"))?;
+            let Some((status, grace)) = row else {
+                continue;
+            };
+            if status != "review" {
+                continue;
+            }
+            connection
+            .execute(
+                "UPDATE source_security_state SET review_confirmed_at = ?2 WHERE source_id = ?1",
+                params![source_id, now],
+            )
+            .map_err(|error| format!("Cannot record security review: {error}"))?;
+            clear_first_scan_grace(connection, source_id)?;
+            if grace == 0 {
+                released.push(source_id.clone());
+            }
+        }
+        Ok(released)
+    })
+}
+
 /// One pack's stored scan, kept aside while an update is checked. When the
 /// update does not land, the old files stay and so does their record (I-5:
 /// the record describes the files on disk).
@@ -1281,6 +1857,9 @@ pub(crate) struct SecurityRecord {
     medium_findings: i64,
     checked_at: String,
     review_confirmed_at: String,
+    first_scan_grace: i64,
+    findings: Vec<StoredSecurityFinding>,
+    baseline: Vec<(String, String, String)>,
 }
 
 pub(crate) fn read_security_record(
@@ -1288,10 +1867,10 @@ pub(crate) fn read_security_record(
     source_id: &str,
 ) -> Result<Option<SecurityRecord>, String> {
     ensure_schema(connection)?;
-    connection
+    let record = connection
         .query_row(
             "SELECT scan_status, risk_level, scanned_files, high_findings,
-                    medium_findings, checked_at, review_confirmed_at
+                    medium_findings, checked_at, review_confirmed_at, first_scan_grace
              FROM source_security_state WHERE source_id = ?1",
             params![source_id],
             |row| {
@@ -1303,11 +1882,32 @@ pub(crate) fn read_security_record(
                     medium_findings: row.get(4)?,
                     checked_at: row.get(5)?,
                     review_confirmed_at: row.get(6)?,
+                    first_scan_grace: row.get(7)?,
+                    findings: Vec::new(),
+                    baseline: Vec::new(),
                 })
             },
         )
         .optional()
-        .map_err(|error| format!("Cannot read source security evidence: {error}"))
+        .map_err(|error| format!("Cannot read source security evidence: {error}"))?;
+    let Some(mut record) = record else {
+        return Ok(None);
+    };
+    record.findings = read_security_findings(connection, source_id)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT rule_id, relative_path, content_digest
+             FROM source_first_scan_baseline WHERE source_id = ?1",
+        )
+        .map_err(|error| format!("Cannot read first-scan baseline: {error}"))?;
+    record.baseline = statement
+        .query_map(params![source_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|error| format!("Cannot read first-scan baseline: {error}"))?
+        .collect::<Result<_, _>>()
+        .map_err(|error| format!("Cannot decode first-scan baseline: {error}"))?;
+    Ok(Some(record))
 }
 
 /// New content that needs a review is never covered by an earlier
@@ -1315,13 +1915,15 @@ pub(crate) fn read_security_record(
 /// swap one risky file for another).
 pub(crate) fn require_fresh_review(connection: &Connection, source_id: &str) -> Result<(), String> {
     ensure_schema(connection)?;
-    connection
-        .execute(
-            "UPDATE source_security_state SET review_confirmed_at = '' WHERE source_id = ?1",
-            params![source_id],
-        )
-        .map(|_| ())
-        .map_err(|error| format!("Cannot reset security review: {error}"))
+    atomically(connection, || {
+        connection
+            .execute(
+                "UPDATE source_security_state SET review_confirmed_at = '' WHERE source_id = ?1",
+                params![source_id],
+            )
+            .map_err(|error| format!("Cannot reset security review: {error}"))?;
+        clear_first_scan_grace(connection, source_id)
+    })
 }
 
 /// Puts back what `read_security_record` returned (none: no record at all).
@@ -1331,31 +1933,53 @@ pub(crate) fn restore_security_record(
     record: Option<&SecurityRecord>,
 ) -> Result<(), String> {
     ensure_schema(connection)?;
-    let result = match record {
-        None => connection.execute(
-            "DELETE FROM source_security_state WHERE source_id = ?1",
-            params![source_id],
-        ),
-        Some(record) => connection.execute(
-            "INSERT OR REPLACE INTO source_security_state (
+    atomically(connection, || {
+        let result = match record {
+            None => connection.execute(
+                "DELETE FROM source_security_state WHERE source_id = ?1",
+                params![source_id],
+            ),
+            Some(record) => connection.execute(
+                "INSERT OR REPLACE INTO source_security_state (
                 source_id, scan_status, risk_level, scanned_files, high_findings,
-                medium_findings, checked_at, review_confirmed_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                source_id,
-                record.scan_status,
-                record.risk_level,
-                record.scanned_files,
-                record.high_findings,
-                record.medium_findings,
-                record.checked_at,
-                record.review_confirmed_at
-            ],
-        ),
-    };
-    result
-        .map(|_| ())
-        .map_err(|error| format!("Cannot restore source security evidence: {error}"))
+                medium_findings, checked_at, review_confirmed_at, first_scan_grace
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    source_id,
+                    record.scan_status,
+                    record.risk_level,
+                    record.scanned_files,
+                    record.high_findings,
+                    record.medium_findings,
+                    record.checked_at,
+                    record.review_confirmed_at,
+                    record.first_scan_grace
+                ],
+            ),
+        };
+        result.map_err(|error| format!("Cannot restore source security evidence: {error}"))?;
+        let findings = record
+            .map(|record| record.findings.as_slice())
+            .unwrap_or(&[]);
+        write_stored_findings(connection, source_id, findings)?;
+        connection
+            .execute(
+                "DELETE FROM source_first_scan_baseline WHERE source_id = ?1",
+                params![source_id],
+            )
+            .map_err(|error| format!("Cannot restore first-scan baseline: {error}"))?;
+        for (rule_id, path, digest) in record.iter().flat_map(|record| record.baseline.iter()) {
+            connection
+                .execute(
+                    "INSERT OR IGNORE INTO source_first_scan_baseline
+                    (source_id, rule_id, relative_path, content_digest)
+                 VALUES (?1, ?2, ?3, ?4)",
+                    params![source_id, rule_id, path, digest],
+                )
+                .map_err(|error| format!("Cannot restore first-scan baseline: {error}"))?;
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn remove_source_state(
@@ -1376,6 +2000,8 @@ pub(crate) fn remove_source_state(
             params![source_id],
         )
         .map_err(|error| format!("Cannot remove deleted source security metadata: {error}"))?;
+    write_stored_findings(connection, source_id, &[])?;
+    clear_first_scan_grace(connection, source_id)?;
     connection
         .execute(
             "DELETE FROM source_governance WHERE source_id = ?1",
@@ -1472,6 +2098,10 @@ fn is_git_repository(path: &Path) -> bool {
 }
 
 fn git_revision(path: &Path) -> Result<String, String> {
+    if let Some(revision) = super::git_files::head_revision(path).filter(|value| value.len() == 40)
+    {
+        return Ok(revision);
+    }
     let revision = run_git(path, &["rev-parse", "--verify", "HEAD"], GIT_TIMEOUT)?;
     let revision = revision.trim().to_lowercase();
     if revision.len() != 40
@@ -1622,6 +2252,9 @@ fn run_git(path: &Path, args: &[&str], timeout: Duration) -> Result<String, Stri
 }
 
 fn git_origin_url(path: &Path) -> Option<String> {
+    if let Some(url) = super::git_files::origin_url(path) {
+        return Some(url);
+    }
     run_git(path, &["config", "--get", "remote.origin.url"], GIT_TIMEOUT)
         .ok()
         .map(|url| url.trim().to_string())
@@ -2459,5 +3092,385 @@ mod tests {
             None
         );
         assert!(card.summary.contains("missing evidence is excluded"));
+    }
+
+    fn scan_report(
+        status: &str,
+        findings: &[(&str, &str, &str)],
+    ) -> crate::security_scan::SourceSecurityReport {
+        crate::security_scan::SourceSecurityReport {
+            status: status.to_string(),
+            risk_level: "medium".to_string(),
+            scanned_files: 3,
+            skipped_files: 0,
+            scanned_bytes: 30,
+            executable_files: 0,
+            unscanned_executables: Vec::new(),
+            findings: findings
+                .iter()
+                .map(
+                    |(rule, path, digest)| crate::security_scan::SourceSecurityFinding {
+                        id: format!("{rule}-1"),
+                        rule_id: rule.to_string(),
+                        severity: "medium".to_string(),
+                        category: "test".to_string(),
+                        relative_path: path.to_string(),
+                        line: 1,
+                        summary: "summary".to_string(),
+                        evidence: "evidence".to_string(),
+                        content_digest: digest.to_string(),
+                    },
+                )
+                .collect(),
+            blocking_reasons: Vec::new(),
+        }
+    }
+
+    fn grace_db() -> Connection {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE sources (id TEXT PRIMARY KEY, name TEXT, enabled INTEGER DEFAULT 1, local_path TEXT);
+                 CREATE TABLE source_overrides (source_id TEXT PRIMARY KEY, enabled INTEGER);
+                 CREATE TABLE operator_preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 CREATE TABLE agent_skill_targets (source_id TEXT, agent_id TEXT, enabled INTEGER, status TEXT);
+                 INSERT INTO sources (id, name) VALUES
+                    ('delivered', 'delivered'), ('default-row-only', 'default-row-only'),
+                    ('off-row', 'off-row'), ('no-row', 'no-row'), ('old-empty', 'old-empty'),
+                    ('old-blocked', 'old-blocked'), ('passed', 'passed'),
+                    ('AI-SkillHub-local-routers', 'AI-SkillHub-local-routers');
+                 INSERT INTO agent_skill_targets VALUES
+                    ('delivered', 'claude', 1, 'synced'),
+                    ('default-row-only', 'claude', 1, 'pending'),
+                    ('off-row', 'claude', 0, 'synced'),
+                    ('AI-SkillHub-local-routers', 'claude', 1, 'synced');",
+            )
+            .unwrap();
+        ensure_schema(&connection).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO source_security_state (source_id, scan_status) VALUES
+                    ('old-empty', 'review'), ('old-blocked', 'blocked');
+                 INSERT INTO source_security_state (source_id, scan_status, scanned_files, medium_findings)
+                    VALUES ('passed', 'passed', 3, 0);",
+            )
+            .unwrap();
+        connection
+    }
+
+    fn status_and_grace(connection: &Connection, id: &str) -> Option<(String, i64)> {
+        connection
+            .query_row(
+                "SELECT scan_status, first_scan_grace FROM source_security_state WHERE source_id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .unwrap()
+    }
+
+    #[test]
+    fn only_packs_really_delivered_join_the_one_time_first_scan_list() {
+        let connection = grace_db();
+        register_first_scan_grace(&connection).unwrap();
+        assert_eq!(
+            pending_first_scans(&connection).unwrap(),
+            vec!["delivered".to_string()]
+        );
+        // A default target row, a switched-off row and no row prove nothing.
+        for id in [
+            "default-row-only",
+            "off-row",
+            "no-row",
+            "AI-SkillHub-local-routers",
+        ] {
+            assert_eq!(status_and_grace(&connection, id), None, "{id}");
+        }
+        // Rows old versions wrote without a finished scan are scanned again.
+        let mut failed = failed_scans(&connection).unwrap();
+        failed.sort();
+        assert_eq!(
+            failed,
+            vec!["old-blocked".to_string(), "old-empty".to_string()]
+        );
+        assert_eq!(
+            status_and_grace(&connection, "passed"),
+            Some(("passed".to_string(), 0))
+        );
+
+        // Never a second time: a pack that shows up later does not qualify.
+        connection
+            .execute(
+                "INSERT INTO agent_skill_targets VALUES ('no-row', 'claude', 1, 'synced')",
+                [],
+            )
+            .unwrap();
+        register_first_scan_grace(&connection).unwrap();
+        assert_eq!(status_and_grace(&connection, "no-row"), None);
+    }
+
+    #[test]
+    fn the_allowance_covers_the_flagged_files_and_nothing_else() {
+        let connection = grace_db();
+        register_first_scan_grace(&connection).unwrap();
+        let first = scan_report("review", &[("remote-pipe-bash", "SKILL.md", "aaa")]);
+        record_security_scan(&connection, "delivered", "review", 3, 0, 1).unwrap();
+        record_security_findings(&connection, "delivered", &first).unwrap();
+        open_first_scan_grace(&connection, "delivered", &first).unwrap();
+        assert_eq!(
+            status_and_grace(&connection, "delivered"),
+            Some(("review".to_string(), 1))
+        );
+        // The same files scanned again: nothing changes.
+        settle_first_scan_grace(&connection, "delivered", &first).unwrap();
+        assert_eq!(status_and_grace(&connection, "delivered").unwrap().1, 1);
+        // Findings that went away are fine too.
+        settle_first_scan_grace(&connection, "delivered", &scan_report("review", &[])).unwrap();
+        assert_eq!(status_and_grace(&connection, "delivered").unwrap().1, 1);
+
+        // Same counts, other bytes: a swapped file ends the allowance.
+        let swapped = scan_report("review", &[("remote-pipe-bash", "SKILL.md", "bbb")]);
+        settle_first_scan_grace(&connection, "delivered", &swapped).unwrap();
+        assert_eq!(status_and_grace(&connection, "delivered").unwrap().1, 0);
+    }
+
+    #[test]
+    fn a_new_finding_or_a_structural_result_ends_the_allowance() {
+        for later in [
+            scan_report("review", &[("dynamic-eval", "SKILL.md", "aaa")]),
+            scan_report("review", &[("remote-pipe-bash", "other.md", "aaa")]),
+        ] {
+            let connection = grace_db();
+            register_first_scan_grace(&connection).unwrap();
+            let first = scan_report("review", &[("remote-pipe-bash", "SKILL.md", "aaa")]);
+            record_security_scan(&connection, "delivered", "review", 3, 0, 1).unwrap();
+            open_first_scan_grace(&connection, "delivered", &first).unwrap();
+            settle_first_scan_grace(&connection, "delivered", &later).unwrap();
+            assert_eq!(status_and_grace(&connection, "delivered").unwrap().1, 0);
+        }
+        let connection = grace_db();
+        register_first_scan_grace(&connection).unwrap();
+        let first = scan_report("review", &[("remote-pipe-bash", "SKILL.md", "aaa")]);
+        record_security_scan(&connection, "delivered", "review", 3, 0, 1).unwrap();
+        open_first_scan_grace(&connection, "delivered", &first).unwrap();
+        record_security_scan(&connection, "delivered", "blocked", 3, 1, 0).unwrap();
+        settle_first_scan_grace(&connection, "delivered", &first).unwrap();
+        assert_eq!(status_and_grace(&connection, "delivered").unwrap().1, 0);
+        // A first scan that finds a forbidden structure gets no allowance at all.
+        let connection = grace_db();
+        register_first_scan_grace(&connection).unwrap();
+        record_security_scan(&connection, "delivered", "blocked", 3, 1, 0).unwrap();
+        open_first_scan_grace(&connection, "delivered", &first).unwrap();
+        assert_eq!(status_and_grace(&connection, "delivered").unwrap().1, 0);
+        // A held update that needs a fresh review ends it as well.
+        let connection = grace_db();
+        register_first_scan_grace(&connection).unwrap();
+        record_security_scan(&connection, "delivered", "review", 3, 0, 1).unwrap();
+        open_first_scan_grace(&connection, "delivered", &first).unwrap();
+        require_fresh_review(&connection, "delivered").unwrap();
+        assert_eq!(status_and_grace(&connection, "delivered").unwrap().1, 0);
+    }
+
+    #[test]
+    fn a_failed_scan_cannot_be_confirmed_and_only_review_results_can() {
+        let connection = grace_db();
+        register_first_scan_grace(&connection).unwrap();
+        record_failed_scan(&connection, "delivered").unwrap();
+        assert_eq!(
+            status_and_grace(&connection, "delivered"),
+            Some((SCAN_FAILED.to_string(), 0))
+        );
+        let released = confirm_security_reviews(
+            &connection,
+            &["delivered".to_string(), "old-blocked".to_string()],
+        )
+        .unwrap();
+        assert!(released.is_empty());
+        let confirmed: String = connection
+            .query_row(
+                "SELECT review_confirmed_at FROM source_security_state WHERE source_id = 'delivered'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(confirmed, "");
+
+        // A held review comes back into delivery; a pack on the list was never out.
+        record_security_scan(&connection, "old-empty", "review", 3, 0, 1).unwrap();
+        record_security_scan(&connection, "delivered", "review", 3, 0, 1).unwrap();
+        connection
+            .execute(
+                "UPDATE source_security_state SET first_scan_grace = 1 WHERE source_id = 'delivered'",
+                [],
+            )
+            .unwrap();
+        let released = confirm_security_reviews(
+            &connection,
+            &["old-empty".to_string(), "delivered".to_string()],
+        )
+        .unwrap();
+        assert_eq!(released, vec!["old-empty".to_string()]);
+        assert_eq!(status_and_grace(&connection, "delivered").unwrap().1, 0);
+    }
+
+    #[test]
+    fn a_held_update_puts_back_the_record_its_findings_and_the_allowance() {
+        let connection = grace_db();
+        register_first_scan_grace(&connection).unwrap();
+        let first = scan_report("review", &[("remote-pipe-bash", "SKILL.md", "aaa")]);
+        record_security_scan(&connection, "delivered", "review", 3, 0, 1).unwrap();
+        record_security_findings(&connection, "delivered", &first).unwrap();
+        open_first_scan_grace(&connection, "delivered", &first).unwrap();
+        let kept = read_security_record(&connection, "delivered").unwrap();
+
+        let update = scan_report("review", &[("dynamic-eval", "new.py", "ccc")]);
+        record_security_scan(&connection, "delivered", "review", 1, 0, 1).unwrap();
+        record_security_findings(&connection, "delivered", &update).unwrap();
+        require_fresh_review(&connection, "delivered").unwrap();
+        assert_eq!(status_and_grace(&connection, "delivered").unwrap().1, 0);
+
+        restore_security_record(&connection, "delivered", kept.as_ref()).unwrap();
+        assert_eq!(status_and_grace(&connection, "delivered").unwrap().1, 1);
+        let findings = read_security_findings(&connection, "delivered").unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].relative_path, "SKILL.md");
+        // The restored allowance still covers the same bytes.
+        settle_first_scan_grace(&connection, "delivered", &first).unwrap();
+        assert_eq!(status_and_grace(&connection, "delivered").unwrap().1, 1);
+    }
+
+    #[test]
+    fn only_a_held_pack_without_saved_findings_is_scanned_again_for_details() {
+        let connection = grace_db();
+        register_first_scan_grace(&connection).unwrap();
+        record_security_scan(&connection, "old-empty", "review", 3, 0, 1).unwrap();
+        assert_eq!(
+            reviews_without_details(&connection).unwrap(),
+            vec!["old-empty".to_string()]
+        );
+        // With findings saved there is nothing left to fetch; the pack stays held.
+        let found = scan_report("review", &[("dynamic-eval", "a.py", "aaa")]);
+        record_security_findings(&connection, "old-empty", &found).unwrap();
+        assert!(reviews_without_details(&connection).unwrap().is_empty());
+        // A confirmed review or a pack on the one-time list is not asked about.
+        record_security_scan(&connection, "delivered", "review", 3, 0, 1).unwrap();
+        assert!(reviews_without_details(&connection).unwrap().is_empty());
+        connection
+            .execute(
+                "UPDATE source_security_state SET first_scan_grace = 0, review_confirmed_at = 'user:1'
+                 WHERE source_id = 'delivered'",
+                [],
+            )
+            .unwrap();
+        assert!(reviews_without_details(&connection).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_confirmation_that_cannot_finish_leaves_nothing_behind_so_a_retry_works() {
+        let connection = grace_db();
+        register_first_scan_grace(&connection).unwrap();
+        record_security_scan(&connection, "old-empty", "review", 3, 0, 1).unwrap();
+        // The second half of the confirmation fails.
+        connection
+            .execute_batch(
+                "CREATE TRIGGER block_grace BEFORE DELETE ON source_first_scan_baseline
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;
+                 INSERT INTO source_first_scan_baseline VALUES ('old-empty', 'r', 'p', 'd');",
+            )
+            .unwrap();
+        assert!(confirm_security_reviews(&connection, &["old-empty".to_string()]).is_err());
+        let confirmed: String = connection
+            .query_row(
+                "SELECT review_confirmed_at FROM source_security_state WHERE source_id = 'old-empty'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(confirmed, "");
+        connection
+            .execute_batch("DROP TRIGGER block_grace")
+            .unwrap();
+        // The retry still finds the pack, and still reports it as released.
+        assert_eq!(
+            confirm_security_reviews(&connection, &["old-empty".to_string()]).unwrap(),
+            vec!["old-empty".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_commit_that_fails_leaves_no_open_transaction_behind() {
+        let dir = std::env::temp_dir().join(format!(
+            "skillhub-atomically-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.sqlite3");
+        let writer = Connection::open(&path).unwrap();
+        writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode = DELETE; CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (0);")
+            .unwrap();
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN; SELECT * FROM t;").unwrap();
+        let mut held = reader.prepare("SELECT v FROM t").unwrap();
+        let mut rows = held.query([]).unwrap();
+        rows.next().unwrap();
+
+        let write = |value: i64| {
+            atomically(&writer, || {
+                writer
+                    .execute("INSERT INTO t VALUES (?1)", params![value])
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            })
+        };
+        assert!(write(1).is_err(), "the reader holds the commit back");
+        assert!(writer.is_autocommit(), "nothing stays open");
+        drop(rows);
+        drop(held);
+        reader.execute_batch("COMMIT").unwrap();
+        drop(reader);
+
+        write(2).unwrap();
+        drop(writer);
+        let check = Connection::open(&path).unwrap();
+        let values = check
+            .prepare("SELECT v FROM t ORDER BY v")
+            .unwrap()
+            .query_map([], |row| row.get::<_, i64>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        // The failed write is gone; the one reported as saved really is.
+        assert_eq!(values, [0, 2]);
+        drop(check);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_review_page_lists_what_waits_and_says_what_was_found() {
+        let connection = grace_db();
+        register_first_scan_grace(&connection).unwrap();
+        let first = scan_report("review", &[("remote-pipe-bash", "SKILL.md", "aaa")]);
+        record_security_scan(&connection, "delivered", "review", 3, 0, 1).unwrap();
+        record_security_findings(&connection, "delivered", &first).unwrap();
+        open_first_scan_grace(&connection, "delivered", &first).unwrap();
+        let items = read_security_reviews(&connection, None).unwrap();
+        let ids = items
+            .iter()
+            .map(|item| item.source_id.as_str())
+            .collect::<Vec<_>>();
+        // Packs that are out of the tools or cannot be used come before the ones still working.
+        assert_eq!(ids.last(), Some(&"delivered"));
+        assert!(ids.contains(&"old-blocked") && ids.contains(&"old-empty"));
+        assert!(!ids.contains(&"passed"));
+        let delivered = items.last().unwrap();
+        assert!(delivered.in_grace);
+        assert_eq!(delivered.total_findings, 1);
+        assert_eq!(delivered.findings[0].rule_id, "remote-pipe-bash");
+        // Asking for one pack works whatever its state.
+        let one = read_security_reviews(&connection, Some("passed")).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].status, "passed");
     }
 }

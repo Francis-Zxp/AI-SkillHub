@@ -54,6 +54,7 @@ export function Library({
   onMoveSourceToFolder,
   onOpenDetail,
   onOpenLibraryFolder,
+  onOpenReviews,
   onReanalyze,
   onRepair,
   onSelectFolder,
@@ -64,6 +65,7 @@ export function Library({
   onTargetClick,
   onUpdateFolder,
   paused,
+  reviewCount,
   rows
 }: {
   agents: SkillAgent[];
@@ -85,6 +87,7 @@ export function Library({
   onMoveSourceToFolder: (sourceId: string, folderId: string) => Promise<LegacySnapshot | null>;
   onOpenDetail: (key: string, tab?: "overview" | "versions" | "settings") => void;
   onOpenLibraryFolder: () => void;
+  onOpenReviews: () => void;
   onReanalyze: () => void;
   onRepair: () => void;
   onSelectFolder: (folderId: string) => void;
@@ -96,6 +99,7 @@ export function Library({
   onTargetClick: (row: LibraryRow, target: SkillTarget) => void;
   onUpdateFolder: (folderId: string, name: string, note: string, color: string) => Promise<LegacySnapshot | null>;
   paused: boolean;
+  reviewCount: number;
   rows: LibraryRow[];
 }) {
   const [filter, setFilter] = useState<LibraryFilter>("all");
@@ -260,6 +264,11 @@ export function Library({
           </span>
         </div>
         <div className="lib-head-actions">
+          {reviewCount > 0 && (
+            <button className="secondary-action small" data-testid="library-reviews" onClick={onOpenReviews} type="button">
+              <Icon name="shield" /> {t("sec.entry", { count: reviewCount })}
+            </button>
+          )}
           <button className="primary-action small" onClick={onAdd} type="button"><Icon name="add" /> {t("v33.add")}</button>
           <MoreMenu
             items={[
