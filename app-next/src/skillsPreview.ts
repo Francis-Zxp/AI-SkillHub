@@ -434,7 +434,7 @@ function buildTargets(current: PreviewEngine, units: DeliveryUnit[]): SkillTarge
         agentId: seed.id,
         desired: row?.desired ?? false,
         status,
-        mode: row?.onDisk === "ours" ? (seed.id === "coze" || seed.id === "codex" ? "shared-real" : "link") : "none",
+        mode: row?.onDisk === "ours" ? (seed.id === "coze" || seed.id === "codex" || seed.id === "antigravity" ? "shared-real" : "link") : "none",
         entryName: unit.entryName,
         targetPath: seed.skillsPath ? `${seed.skillsPath}\\${unit.entryName}` : "",
         contentHash: row?.onDisk === "ours" ? "sha256:preview" : "",

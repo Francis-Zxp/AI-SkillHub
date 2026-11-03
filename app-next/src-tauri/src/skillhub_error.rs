@@ -187,7 +187,10 @@ fn git_missing(message: &str) -> bool {
 pub(crate) fn default_action(code: &str) -> Option<&'static str> {
     Some(match code {
         "WRITE_BUSY" => "wait",
-        "NETWORK_FAILED" | "DOWNLOAD_TIMEOUT" | "DELIVERY_VERIFY_FAILED" => "retry",
+        "NETWORK_FAILED"
+        | "DOWNLOAD_TIMEOUT"
+        | "DELIVERY_VERIFY_FAILED"
+        | "AGENT_CONFIG_NOT_UPDATED" => "retry",
         "SCRIPT_TIMEOUT"
         | "INDEX_FAILED"
         | "DELIVERY_POLICY_INVALID"
@@ -218,6 +221,9 @@ pub(crate) fn default_message(code: &str) -> &'static str {
         "AGENT_NOT_TAKEN_OVER" => "请先接管这个 AI 工具。",
         "AGENT_DIR_EXTERNAL_LINK" => "这个 AI 工具的技能文件夹指向了别处，SkillHub 没有改动它。",
         "AGENT_DIR_NOT_WRITABLE" => "无法写入这个 AI 工具的技能文件夹。",
+        "AGENT_CONFIG_NOT_UPDATED" => {
+            "无法更新这个 AI 工具的 skills.json，它暂时看不到同步的技能。修正这个文件后重试。"
+        }
         "TARGET_CONFLICT" => "AI 工具里已有同名的个人技能，SkillHub 没有覆盖它。",
         "MANIFEST_INVALID" => "这个技能的 SKILL.md 缺少名称或简介。",
         "DELIVERY_VERIFY_FAILED" => "同步后核对没有通过，请重试。",

@@ -3,6 +3,7 @@
 #![allow(clippy::result_large_err)]
 
 mod adapter_doctor;
+mod antigravity_config;
 mod client_installation;
 mod codex_plugin_doctor;
 mod delivery_queue;
@@ -3100,6 +3101,17 @@ fn run_agent_link_script(root: &Path, connection: &Connection) -> Result<Deliver
             real_shared_root = Some(shared.path.clone());
         }
     }
+    // Rust writes this tool's real entries too; the script below only verifies them.
+    for recipient in plan
+        .targets
+        .recipients
+        .iter()
+        .filter(|recipient| recipient.agent_id == skill_delivery::REAL_ENTRY_AGENT)
+    {
+        if let Some(result) = deliver_real_entries(root, recipient) {
+            results.insert(recipient.agent_id.to_string(), result);
+        }
+    }
     stage_timing::mark("shared-folder");
 
     let mut command = Command::new("powershell.exe");
@@ -3174,6 +3186,99 @@ fn run_agent_link_script(root: &Path, connection: &Connection) -> Result<Deliver
     }
     skill_delivery::record_agent_results(connection, &results)?;
     Ok(DeliveryRun::Completed { results })
+}
+
+/// What SkillHub added to Antigravity's `skills.json`, so a release undoes only that.
+fn antigravity_entry_record(root: &Path) -> PathBuf {
+    user_data_root(root).join("antigravity-skills-entry.json")
+}
+
+/// The real entries of a tool that skips links, and the declaration that makes its
+/// newer versions look in that folder. A declaration that cannot be written makes the
+/// delivery partial: the entries alone would read as delivered while the tool sees
+/// nothing. It is not a failure, because the entries are right either way: a pack taken
+/// out of the folder is out, so an update waiting on that is not held up by a typo in
+/// the user's file. A leftover entry after a release points at a folder with nothing of
+/// SkillHub's in it, and is retried by the health check.
+fn deliver_real_entries(
+    root: &Path,
+    recipient: &skill_delivery::RecipientPlan,
+) -> Option<skill_delivery::AgentDeliveryResult> {
+    use skill_delivery::RecipientAction::{Deliver, Prune, Release, Skip};
+    let active_root = active_skills_dir(root);
+    // Not there, or itself someone's link: nothing of SkillHub's to take out of it.
+    let holds_entries = recipient.path.is_dir() && !external_skills::is_link(&recipient.path);
+    let report = match recipient.action {
+        Skip => return None,
+        Deliver => shared_skill_catalog::sync_shared(
+            &recipient.path,
+            &shared_skill_catalog_entries(root, &recipient.names),
+            &active_root,
+        ),
+        Release if holds_entries => {
+            shared_skill_catalog::sync_shared(&recipient.path, &[], &active_root)
+        }
+        Prune if holds_entries => {
+            shared_skill_catalog::prune_shared(&recipient.path, &recipient.names, &active_root)
+        }
+        Release | Prune => Ok(Default::default()),
+    };
+    let record = antigravity_entry_record(root);
+    let mut declared = Ok(());
+    match recipient.action {
+        Deliver if report.is_ok() => {
+            declared = antigravity_config::declare(&recipient.path, &record)
+        }
+        Release => {
+            let _ = antigravity_config::withdraw(&recipient.path, &record);
+        }
+        _ => {}
+    }
+    let mut result =
+        skill_delivery::result_from_shared(recipient.agent_id, recipient.action, &report);
+    if let Err(detail) = declared {
+        result.outcome = "partial".to_string();
+        result.errors += 1;
+        result.error = Some(
+            SkillHubError::code(skill_delivery::CONFIG_NOT_UPDATED)
+                .with_agent(recipient.agent_id)
+                .with_detail(detail),
+        );
+    }
+    Some(result)
+}
+
+/// The health side of `deliver_real_entries`.
+fn real_entries_are_healthy(
+    root: &Path,
+    recipient: &skill_delivery::RecipientPlan,
+    active_root: &Path,
+) -> bool {
+    use skill_delivery::RecipientAction::{Deliver, Prune, Release, Skip};
+    match recipient.action {
+        Skip => true,
+        Deliver => {
+            shared_skill_catalog::verify_shared(
+                &recipient.path,
+                &shared_skill_catalog_entries(root, &recipient.names),
+                active_root,
+            ) && antigravity_config::is_declared(&recipient.path)
+        }
+        Prune => !recipient.names.iter().any(|name| {
+            shared_skill_catalog::holds_managed_entry(&recipient.path, name, active_root)
+        }),
+        Release => {
+            !fs::read_dir(&recipient.path).is_ok_and(|entries| {
+                entries
+                    .flatten()
+                    .any(|entry| shared_skill_catalog::is_managed_entry(&entry.path()))
+            }) && !recipient_holds_skillhub_links(&recipient.path, active_root, active_root, &[])
+                && antigravity_config::is_withdrawn(
+                    &recipient.path,
+                    &antigravity_entry_record(root),
+                )
+        }
+    }
 }
 
 /// The meaningful lines of a failed PowerShell run: blank lines and the error
@@ -4336,6 +4441,12 @@ fn agent_delivery_links_are_healthy_for_plan_excluding(
     }
     let active_root = active_skills_dir(root);
     for recipient in &plan.targets.recipients {
+        if !failed_agents.contains(recipient.agent_id)
+            && recipient.agent_id == skill_delivery::REAL_ENTRY_AGENT
+            && !real_entries_are_healthy(root, recipient, &active_root)
+        {
+            return Ok(false);
+        }
         if failed_agents.contains(recipient.agent_id) || recipient.shared {
             continue;
         }
@@ -4501,7 +4612,29 @@ fn agent_delivery_is_current(root: &Path, connection: &Connection) -> Result<boo
     if !delivery_fingerprint_is_authoritative(&stored, &expected) {
         return Ok(false);
     }
+    if antigravity_config_report_is_out_of_date(connection, &plan)? {
+        return Ok(false);
+    }
     agent_delivery_links_are_healthy_for_plan(root, &plan)
+}
+
+/// The user's `skills.json` went bad after a good delivery, or was fixed after a bad
+/// one. Nothing on disk that SkillHub owns has changed, so only this notices it. One
+/// run brings the report up to date, and then the two agree again.
+fn antigravity_config_report_is_out_of_date(
+    connection: &Connection,
+    plan: &AgentDeliveryPlan,
+) -> Result<bool, String> {
+    let Some(recipient) = plan.targets.recipients.iter().find(|recipient| {
+        recipient.agent_id == skill_delivery::REAL_ENTRY_AGENT
+            && recipient.action == skill_delivery::RecipientAction::Deliver
+    }) else {
+        return Ok(false);
+    };
+    let reported = skill_delivery::read_takeover(connection)?
+        .get(recipient.agent_id)
+        .is_some_and(|row| row.last_error_code == skill_delivery::CONFIG_NOT_UPDATED);
+    Ok(reported == antigravity_config::is_readable(&recipient.path))
 }
 
 fn delivery_fingerprint_is_authoritative(stored: &str, expected: &str) -> bool {
@@ -27009,6 +27142,126 @@ mod tests {
                 "child unreachable from the delivered entry: {path}"
             );
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_tool_that_skips_links_gets_real_entries_and_the_originals_stay() {
+        let root = v33_temp_root("real-entries");
+        let connection = seed_agent_delivery_fixture(&root);
+        drop(connection);
+        let active = active_skills_dir(&root);
+        let original = active.join("paper-helper").join("SKILL.md");
+        let original_bytes = fs::read(&original).unwrap();
+        let home = root.join("home");
+        let skills = home.join(".gemini").join("antigravity").join("skills");
+        fs::create_dir_all(&skills).unwrap();
+        fs::create_dir_all(home.join(".gemini").join("config")).unwrap();
+        // What 3.3.1 left behind: a link into the catalog, plus entries of other kinds.
+        let entry = skills.join("paper-helper");
+        assert!(make_directory_junction(
+            &active.join("paper-helper"),
+            &entry
+        ));
+        let personal = skills.join("my-own-skill");
+        fs::create_dir_all(&personal).unwrap();
+        fs::write(personal.join("SKILL.md"), "mine\n").unwrap();
+        let plan = |action, names: &[&str]| skill_delivery::RecipientPlan {
+            id: "antigravity",
+            agent_id: "antigravity",
+            action,
+            path: skills.clone(),
+            names: names.iter().map(|name| name.to_string()).collect(),
+            shared: true,
+            link_root: None,
+        };
+        let deliver = plan(skill_delivery::RecipientAction::Deliver, &["paper-helper"]);
+        assert!(!real_entries_are_healthy(&root, &deliver, &active));
+
+        let result = deliver_real_entries(&root, &deliver).unwrap();
+        assert_eq!(result.outcome, "ok", "{result:?}");
+        assert!(
+            !external_skills::is_link(&entry),
+            "the link became a real folder"
+        );
+        assert!(shared_skill_catalog::is_managed_entry(&entry));
+        let wrapper = fs::read_to_string(entry.join("SKILL.md")).unwrap();
+        assert!(wrapper.contains("paper-helper"), "{wrapper}");
+        assert_eq!(
+            fs::read(&original).unwrap(),
+            original_bytes,
+            "the original is untouched"
+        );
+        assert!(antigravity_config::is_declared(&skills));
+        assert!(antigravity_entry_record(&root).is_file());
+        assert!(real_entries_are_healthy(&root, &deliver, &active));
+        // Nothing to do the second time.
+        let again = deliver_real_entries(&root, &deliver).unwrap();
+        assert_eq!((again.linked, again.unchanged), (0, 1), "{again:?}");
+
+        // A same-name folder of the user's is reported and left alone.
+        let conflict = plan(
+            skill_delivery::RecipientAction::Deliver,
+            &["paper-helper", "my-own-skill"],
+        );
+        let result = deliver_real_entries(&root, &conflict);
+        assert_eq!(
+            fs::read_to_string(personal.join("SKILL.md")).unwrap(),
+            "mine\n"
+        );
+        assert!(result.is_some());
+
+        // Released: our entries and the declaration go, the user's folder stays.
+        let release = plan(skill_delivery::RecipientAction::Release, &[]);
+        assert!(!real_entries_are_healthy(&root, &release, &active));
+        let result = deliver_real_entries(&root, &release).unwrap();
+        assert_eq!(result.outcome, "released", "{result:?}");
+        assert!(!entry.exists());
+        assert!(personal.join("SKILL.md").is_file());
+        assert_eq!(fs::read(&original).unwrap(), original_bytes);
+        assert!(antigravity_config::is_withdrawn(
+            &skills,
+            &antigravity_entry_record(&root)
+        ));
+        assert!(real_entries_are_healthy(&root, &release, &active));
+
+        // A declaration that cannot be written is reported, but the entries are right,
+        // so an update waiting on a withdrawal goes ahead. It does not run again until
+        // the file is fixed.
+        let config_file = home.join(".gemini").join("config").join("skills.json");
+        fs::write(&config_file, "{ not json").unwrap();
+        let result = deliver_real_entries(&root, &deliver).unwrap();
+        assert_eq!(result.outcome, "partial", "{result:?}");
+        assert_eq!(
+            result.error.as_ref().map(|error| error.code.as_str()),
+            Some(skill_delivery::CONFIG_NOT_UPDATED)
+        );
+        assert!(shared_skill_catalog::is_managed_entry(&entry));
+        assert_eq!(fs::read_to_string(&config_file).unwrap(), "{ not json");
+        assert!(real_entries_are_healthy(&root, &deliver, &active));
+        fs::remove_file(&config_file).unwrap();
+        assert!(!real_entries_are_healthy(&root, &deliver, &active));
+
+        // The folder is gone: the declaration is still withdrawn, and nothing is created.
+        assert_eq!(deliver_real_entries(&root, &deliver).unwrap().outcome, "ok");
+        assert!(config_file.is_file());
+        fs::remove_dir_all(&skills).unwrap();
+        assert!(!real_entries_are_healthy(&root, &release, &active));
+        let result = deliver_real_entries(&root, &release).unwrap();
+        assert_eq!(result.outcome, "released", "{result:?}");
+        assert!(!skills.exists());
+        assert!(!config_file.exists());
+        assert!(real_entries_are_healthy(&root, &release, &active));
+
+        // The folder is itself the user's link: left alone, and no failure to report.
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        assert!(make_directory_junction(&elsewhere, &skills));
+        let result = deliver_real_entries(&root, &release).unwrap();
+        assert_eq!(result.outcome, "released", "{result:?}");
+        assert!(external_skills::is_link(&skills));
+        fs::remove_dir(&skills).unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 

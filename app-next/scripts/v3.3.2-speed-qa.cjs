@@ -67,6 +67,103 @@ async function main() {
       for (const item of reviews) console.log(`  ${item.name}: ${item.status}${item.inGrace ? " (still delivered)" : ""} high=${item.highFindings} medium=${item.mediumFindings} shown=${item.findings.length}/${item.totalFindings}`);
     }
 
+    if (steps.includes("antigravity")) {
+      // The whole path through the app and the link script, starting from what 3.3.1 left.
+      const home = required("USERPROFILE");
+      const folder = path.join(home, ".gemini", "antigravity", "skills");
+      const configFile = path.join(home, ".gemini", "config", "skills.json");
+      const record = path.join(dataRoot, "antigravity-skills-entry.json");
+      const userEntry = "~/personal-skills";
+      const entry = path.join(folder, togglePack);
+      const original = path.join(dataRoot, "skills", togglePack);
+      const listed = () => JSON.parse(fs.readFileSync(configFile, "utf8")).entries.map(item => item.path);
+      const declared = () => listed().some(item => item.replace(/\\/g, "/").toLowerCase().endsWith("/.gemini/antigravity/skills"));
+      const links = () => fs.readdirSync(folder).filter(name => fs.lstatSync(path.join(folder, name)).isSymbolicLink());
+      const assertRealEntry = label => {
+        assert.ok(!fs.lstatSync(entry).isSymbolicLink(), `${label}: a real folder, not a link`);
+        assert.match(fs.readFileSync(path.join(entry, "SKILL.md"), "utf8"), /AI SkillHub shared-skill/, `${label}: SkillHub's sealed entry`);
+        assert.deepEqual(links(), [], `${label}: no link anywhere in the folder`);
+      };
+      const settled = async (label, action) => {
+        const started = Date.now();
+        const { jobId } = await action();
+        assert.ok(jobId, `${label}: a job was queued`);
+        // The job that carries this request, not whichever one finishes next: the app
+        // starts with a job of its own, and a timing line would be one step behind.
+        for (;;) {
+          const job = (await invoke("get_skill_delivery_state")).job;
+          if (job && job.jobId >= jobId && !["queued", "waiting", "running"].includes(job.phase)) break;
+          await page.waitForTimeout(200);
+        }
+        await lastJob();
+        console.log(`antigravity ${label}: ${((Date.now() - started) / 1000).toFixed(2)}s`);
+      };
+      const full = reason => invoke("request_skill_delivery", { reason, depth: "full" });
+
+      await settled("first delivery", () => full("qa-antigravity-first"));
+      assertRealEntry("first delivery");
+      const originalBytes = fs.readFileSync(path.join(original, "SKILL.md"));
+      assert.ok(declared(), "the folder is declared");
+      assert.equal(listed()[0], userEntry, "the user's entry stays");
+      assert.ok(fs.existsSync(record), "what was added is recorded");
+
+      // Back to what 3.3.1 left: a link into the catalog.
+      fs.rmSync(entry, { recursive: true });
+      fs.symlinkSync(original, entry, "junction");
+      assert.equal(links().length, 1);
+      await settled("link becomes a real entry", () => full("qa-antigravity-migrate"));
+      assertRealEntry("migrated");
+      assert.deepEqual(fs.readFileSync(path.join(original, "SKILL.md")), originalBytes, "the original is untouched");
+
+      const state = await invoke("get_skill_delivery_state");
+      const target = state.targets.find(item => item.agentId === "antigravity" && item.entryName === togglePack);
+      assert.ok(target, "the pack has a target for Antigravity");
+      assert.equal(target.mode, "shared-real", "read-back sees a real entry");
+      assert.equal(target.status, "synced", "read-back sees it delivered");
+
+      const change = enabled => invoke("set_skill_target", { unitId: target.unitId, agentId: "antigravity", enabled });
+      await settled("switched off for this tool", () => change(false));
+      assert.ok(!fs.existsSync(entry), "switched off: the entry is gone");
+      assert.ok(fs.existsSync(path.join(home, ".claude", "skills", togglePack)), "switched off here only: Claude keeps it");
+      await settled("switched on again", () => change(true));
+      assertRealEntry("switched on");
+
+      await settled("released", () => invoke("set_agent_takeover", { agentId: "antigravity", enabled: false, fillTargets: null }));
+      assert.ok(!fs.existsSync(entry), "released: the entry is gone");
+      assert.deepEqual(listed(), [userEntry], "released: only the user's entry stays");
+      assert.ok(!fs.existsSync(record), "released: nothing left to undo");
+      assert.deepEqual(fs.readFileSync(path.join(original, "SKILL.md")), originalBytes, "released: the original is untouched");
+
+      await settled("taken over again", () => invoke("set_agent_takeover", { agentId: "antigravity", enabled: true, fillTargets: true }));
+      assertRealEntry("taken over again");
+      assert.ok(declared(), "taken over again: declared");
+      const configProblem = async () => (await invoke("get_skill_delivery_state")).problems
+        .some(item => item.code === "AGENT_CONFIG_NOT_UPDATED" && item.agentId === "antigravity");
+      fs.writeFileSync(configFile, "{ not json");
+      await settled("unreadable skills.json", () => full("qa-antigravity-bad-file"));
+      assert.equal(fs.readFileSync(configFile, "utf8"), "{ not json", "a file SkillHub cannot read is left alone");
+      assert.ok(await configProblem(), "the user is told the tool cannot see its skills");
+      assertRealEntry("unreadable skills.json");
+      fs.writeFileSync(configFile, JSON.stringify({ entries: [{ path: userEntry }] }));
+      await settled("skills.json fixed", () => full("qa-antigravity-fixed-file"));
+      assert.ok(declared(), "fixed: declared again");
+      assert.ok(!(await configProblem()), "fixed: the problem is gone");
+
+      // The file goes bad after a good delivery, then is fixed with the entry still in it.
+      // Nothing of SkillHub's changed either time, so only the check on launch can notice.
+      const goodFile = fs.readFileSync(configFile, "utf8");
+      const verify = reason => invoke("request_skill_delivery", { reason, depth: "verify" });
+      fs.writeFileSync(configFile, "{ not json");
+      await settled("goes bad later, verify", () => verify("qa-antigravity-later-bad"));
+      assert.ok(await configProblem(), "gone bad later: the user is told");
+      assert.equal(fs.readFileSync(configFile, "utf8"), "{ not json", "gone bad later: left alone");
+      fs.writeFileSync(configFile, goodFile);
+      await settled("fixed later, verify", () => verify("qa-antigravity-later-fixed"));
+      assert.ok(!(await configProblem()), "fixed later: the problem is gone");
+
+      console.log(`antigravity: PASS, ${fs.readdirSync(folder).length} real entries, skills.json ${JSON.stringify(listed())}`);
+    }
+
     if (steps.includes("toggle")) {
       const snapshot = await invoke("load_indexed_snapshot");
       const source = snapshot.sources.find(item => item.name === togglePack || (item.localPath || "").endsWith(togglePack));

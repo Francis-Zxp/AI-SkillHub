@@ -254,6 +254,16 @@ try {
   Assert-True ($LASTEXITCODE -eq 0) '(g) legacy mode exits 0'
   Assert-True ((Linked (Join-Path $legacyHome '.claude\skills')) -join ',' -eq 'alpha,beta,gamma') '(g) legacy mode delivers every active Skill'
 
+  # (h) A recipient whose real entries Rust writes is verify-only: no link ever appears.
+  if (Test-Path -LiteralPath $antigravity) { [IO.Directory]::Delete($antigravity, $false) }
+  New-Item -ItemType Directory -Force -Path $antigravity | Out-Null
+  $report = Invoke-Targets @('alpha', 'beta') @(
+    [PSCustomObject]@{ id = 'antigravity'; action = 'deliver'; path = $antigravity; names = @('alpha', 'beta'); shared = $true }
+  ) $presence
+  Assert-True ($LastExit -eq 0) '(h) shared recipient exits 0'
+  Assert-True (@(Get-ChildItem -LiteralPath $antigravity -Force).Count -eq 0) '(h) the script writes nothing into the folder'
+  Assert-True ((Recipient $report 'antigravity').outcome -eq 'partial') '(h) entries Rust did not write are reported, not created'
+
   Write-Output 'PASS: (a) per-recipient names, (b) release only managed links, (c) conflicts preserved without backup, (d) fail-closed policy, (e) Cursor/Gemini presence + read-back, (f) per-recipient failure with exit 0, (g) legacy mode unchanged.'
 } finally {
   foreach ($key in $previous.Keys) { [Environment]::SetEnvironmentVariable($key, $previous[$key], 'Process') }

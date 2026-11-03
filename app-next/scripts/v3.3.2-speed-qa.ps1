@@ -32,6 +32,14 @@ foreach ($file in @('AgentInstallDiscovery.ps1', 'SkillHub.ps1', 'Manage-AgentSk
 }
 $utf8 = [Text.UTF8Encoding]::new($false)
 [IO.File]::WriteAllText((Join-Path $profile '.claude\settings.json'), '{}', $utf8)
+if ($Steps -contains 'antigravity') {
+  # An installed Antigravity 2.x with a skills.json of the user's. The .exe is only install evidence.
+  $antigravityInstall = Join-Path $profile 'AppData\Local\Programs\Antigravity'
+  $antigravityConfig = Join-Path $profile '.gemini\config'
+  New-Item -ItemType Directory -Path $antigravityInstall, $antigravityConfig, (Join-Path $profile '.gemini\antigravity\skills') -Force | Out-Null
+  [IO.File]::WriteAllText((Join-Path $antigravityInstall 'Antigravity.exe'), '', $utf8)
+  [IO.File]::WriteAllText((Join-Path $antigravityConfig 'skills.json'), '{ "entries": [ { "path": "~/personal-skills", "exclude": ["old-.*"] } ] }', $utf8)
+}
 [IO.File]::WriteAllText((Join-Path $data 'skillhub.config.json'), ([ordered]@{version=3;activeSkillsFolder=(Join-Path $data 'skills');githubSourcesFolder=(Join-Path $data 'sources');autoDiscoverManualRepos=$true;manageAgentLinks=$false;preferredPathFragments=6;repositories=@()} | ConvertTo-Json -Depth 5), $utf8)
 
 $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)

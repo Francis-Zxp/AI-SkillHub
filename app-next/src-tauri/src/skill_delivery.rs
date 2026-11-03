@@ -207,6 +207,20 @@ pub(crate) fn experimental_reason(spec: &AgentSpec) -> String {
     }
 }
 
+/// A tool whose scanner skips directory links and that has a folder of its own: it
+/// gets real entries like the shared Coze/Codex folder (tested against Antigravity
+/// 2.28.2, where a link in the folder was not listed and a real folder was).
+pub(crate) const REAL_ENTRY_AGENT: &str = "antigravity";
+
+/// The entries are in place but the tool's own config could not be updated, so it
+/// cannot see them. Not a failed delivery, but the user has to hear about it.
+pub(crate) const CONFIG_NOT_UPDATED: &str = "AGENT_CONFIG_NOT_UPDATED";
+
+/// Whether this tool's entries are real folders rather than links.
+fn holds_real_entries(evidence: &Evidence, agent: &str) -> bool {
+    agent == REAL_ENTRY_AGENT || (evidence.real_shared && matches!(agent, "codex" | "coze"))
+}
+
 /// Codex and Coze share `~/.agents/skills` while Coze's shared mode is active
 /// (I-9): their takeover switches and per-pack targets are one group.
 pub(crate) fn agent_group(agent_id: &str, real_shared: bool) -> Vec<&'static str> {
@@ -1532,7 +1546,7 @@ pub(crate) fn compute_targets_plan(
                 RecipientAction::Prune => prune,
                 _ => Vec::new(),
             },
-            shared: false,
+            shared: agent == REAL_ENTRY_AGENT,
             link_root: None,
         });
     }
@@ -2234,7 +2248,7 @@ pub(crate) fn read_back_at(
         let Some(path) = evidence.path(agent) else {
             continue;
         };
-        let shared_mode = evidence.real_shared && matches!(*agent, "codex" | "coze");
+        let shared_mode = holds_real_entries(evidence, agent);
         let link_roots = vec![active_root.clone()];
         let mode = if shared_mode { "shared-real" } else { "link" };
         for unit in units {
@@ -2654,7 +2668,7 @@ pub(crate) fn build_state(
                 DiskState::Absent => (String::new(), String::new(), None),
             };
             let mode = if disk.is_ours() {
-                if evidence.real_shared && matches!(*agent, "codex" | "coze") {
+                if holds_real_entries(evidence, agent) {
                     "shared-real"
                 } else {
                     "link"
@@ -2717,7 +2731,9 @@ pub(crate) fn build_state(
         });
     }
     for (agent, row) in &takeover {
-        if row.last_outcome == "failed" && row.enabled {
+        if (row.last_outcome == "failed" || row.last_error_code == CONFIG_NOT_UPDATED)
+            && row.enabled
+        {
             problems.push(DeliveryProblem {
                 id: format!("agent:{agent}"),
                 code: if row.last_error_code.is_empty() {
@@ -4400,6 +4416,19 @@ mod tests {
             .0,
             "takeover-off"
         );
+    }
+
+    #[test]
+    fn antigravity_entries_are_real_folders_in_the_plan_and_the_labels() {
+        for real_shared in [false, true] {
+            let evidence = Evidence {
+                real_shared,
+                ..Evidence::default()
+            };
+            assert!(holds_real_entries(&evidence, "antigravity"));
+            assert!(!holds_real_entries(&evidence, "claude"));
+            assert_eq!(holds_real_entries(&evidence, "codex"), real_shared);
+        }
     }
 
     #[test]
