@@ -205,7 +205,7 @@ const UI_TEXT_SCALES: Record<UiScalePreset, number> = {
   large: 1.16
 };
 const TERMINAL_PHASES = new Set(["done", "failed", "paused"]);
-const PERSON_MADE_CHANGES = new Set(["target", "takeover", "library", "child-skill", "security-review", "prompt-entry"]);
+const PERSON_MADE_CHANGES = new Set(["install", "target", "takeover", "library", "child-skill", "security-review", "prompt-entry"]);
 const SEARCH_PACK_LIMIT = 8;
 const SEARCH_SKILL_LIMIT = 12;
 

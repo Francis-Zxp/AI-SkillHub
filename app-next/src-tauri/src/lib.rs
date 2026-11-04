@@ -7018,8 +7018,11 @@ fn read_prompt_source_items(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("Cannot decode Prompt sources: {error}"))?;
     let held = sources_waiting_for_review(connection)?;
-    let folders = read_prompt_entry_folders(root);
-    let names = prompt_entry_names(root, &folders);
+    let off = read_prompt_entries_off(root);
+    let names = prompt_entry_names(
+        root,
+        &prompt_source_folders(root, &RouterDiscovery::load(root)),
+    );
     let managed = managed_sources_dir(root);
     let mut sources = Vec::new();
     for id in ids {
@@ -7031,9 +7034,7 @@ fn read_prompt_source_items(
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_default();
-        let enabled = folders
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&folder));
+        let items = prompt_items::read_items(&path);
         let taken = names.values().cloned().collect::<HashSet<_>>();
         sources.push(PromptSourceItems {
             source_name: source.name.clone(),
@@ -7041,9 +7042,11 @@ fn read_prompt_source_items(
                 .get(&folder.to_lowercase())
                 .cloned()
                 .unwrap_or_else(|| prompt_items::entry_name(&folder, &taken)),
-            entry_enabled: enabled,
+            // On only when the generator would make one, so the switch cannot say otherwise.
+            entry_enabled: names.contains_key(&folder.to_lowercase())
+                && !off.contains(&folder.to_lowercase()),
             needs_review: held.contains(&id),
-            items: prompt_items::read_items(&path),
+            items,
             source_id: id,
         });
     }
@@ -7080,7 +7083,7 @@ async fn read_prompt_item(source_id: String, item_id: String) -> Result<String, 
     .await
 }
 
-/// Turns a Prompt source's entry in AI tools on or off. The entry is SkillHub's own
+/// Turns a Prompt source's entry in AI tools off, or back on. The entry is SkillHub's own
 /// generated Skill; the source stays material and nothing in it runs. A source with no
 /// recognised prompts gets none: its README is not a prompt.
 #[tauri::command]
@@ -7102,12 +7105,13 @@ async fn set_prompt_entry(source_id: String, enabled: bool) -> Result<Value, Str
         let _one_at_a_time = PROMPT_ENTRIES
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut folders = read_prompt_entry_folders(&root);
-        folders.retain(|existing| !existing.eq_ignore_ascii_case(&folder));
+        let mut off = read_prompt_entries_off(&root);
         if enabled {
-            folders.insert(folder);
+            off.remove(&folder.to_lowercase());
+        } else {
+            off.insert(folder.to_lowercase());
         }
-        let body = serde_json::to_string_pretty(&serde_json::json!({ "folders": folders }))
+        let body = serde_json::to_string_pretty(&serde_json::json!({ "off": off }))
             .map_err(|error| format!("无法保存提示词入口：{error}"))?;
         let file = prompt_entries_file(&root);
         let temporary = file.with_extension("json.skillhub-new");
@@ -21320,28 +21324,50 @@ struct RouterDiscovery {
     configured: HashMap<String, SourceConfig>,
     auto_discover: bool,
     disabled: HashSet<String>,
-    /// Lowercase folder of a Prompt source the user asked to call from AI tools, and the
-    /// entry's name.
-    prompt_entries: BTreeMap<String, String>,
 }
 
 fn prompt_entries_file(root: &Path) -> PathBuf {
     private_state_dir(root).join("prompt-entries.json")
 }
 
-/// The Prompt source folders the user asked to call from AI tools.
-fn read_prompt_entry_folders(root: &Path) -> BTreeSet<String> {
+/// The Prompt sources switched off in AI tools, in lower case. Everything else is on:
+/// whoever adds a source wants to use it. An older file lists what was switched on, under
+/// `folders`, which says nothing about what is off.
+fn read_prompt_entries_off(root: &Path) -> BTreeSet<String> {
     read_json(&prompt_entries_file(root))
-        .and_then(|value| value.get("folders").cloned())
+        .and_then(|value| value.get("off").cloned())
         .and_then(|value| value.as_array().cloned())
         .map(|items| {
             items
                 .iter()
                 .filter_map(Value::as_str)
-                .map(str::to_string)
+                .map(str::to_lowercase)
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Source folders with prompts a person can call: no skill of their own, which is what
+/// makes a source a Prompt source when it is indexed, and prompts recognised by shape.
+fn prompt_source_folders(root: &Path, discovery: &RouterDiscovery) -> BTreeSet<String> {
+    fs::read_dir(active_sources_dir(root))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let folder = entry.file_name().to_string_lossy().to_string();
+            if folder == ROUTER_HUB_FOLDER || folder.starts_with('.') {
+                return None;
+            }
+            let path = entry.path();
+            let prompt_source = match discovery.config(&folder) {
+                Some(config) => config.source_type.eq_ignore_ascii_case("prompt"),
+                None => !has_skill_md_descendant(&path),
+            };
+            (prompt_source && !prompt_items::read_items(&path).is_empty()).then_some(folder)
+        })
+        .collect()
 }
 
 /// Names are given in a fixed order, so the same folders always get the same names. A
@@ -21373,7 +21399,6 @@ impl RouterDiscovery {
             configured: HashMap::new(),
             auto_discover: true,
             disabled: HashSet::new(),
-            prompt_entries: BTreeMap::new(),
         }
     }
 
@@ -21387,7 +21412,6 @@ impl RouterDiscovery {
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
             disabled: read_disabled_child_skills(root),
-            prompt_entries: prompt_entry_names(root, &read_prompt_entry_folders(root)),
         }
     }
 
@@ -21649,6 +21673,9 @@ fn plan_or_write_router_hubs(
     // Bug #18 (§3.7): a child whose own switch is off leaves the parent's child
     // list; a pack with no enabled children gets no parent at all.
     let discovery = RouterDiscovery::load(legacy_root);
+    let prompt_entries_off = read_prompt_entries_off(legacy_root);
+    let prompt_entries =
+        prompt_entry_names(legacy_root, &prompt_source_folders(legacy_root, &discovery));
 
     if !sources_dir.exists() {
         return Ok(RouterHubReport {
@@ -21706,9 +21733,9 @@ fn plan_or_write_router_hubs(
         }
 
         if children.is_empty() {
-            let prompt_entry = discovery
-                .prompt_entries
+            let prompt_entry = prompt_entries
                 .get(&collection_name.to_lowercase())
+                .filter(|_| !prompt_entries_off.contains(&collection_name.to_lowercase()))
                 .filter(|_| !external_skills::is_link(&collection_dir))
                 .map(|name| (name.clone(), prompt_items::read_items(&collection_dir)))
                 .filter(|(_, items)| !items.is_empty());
@@ -24376,7 +24403,7 @@ fn install_result(
     let synced_to = targets.iter().filter(|target| target.desired).count();
     let summary = match outcome {
         "library-only" => "已加入技能库并保持停用 · 可在这一行「查看风险并启用」".to_string(),
-        "prompt-library" => "已加入资料库".to_string(),
+        "prompt-library" => "已加入 · 能识别出单条提示词时，可以在 AI 工具里按名字调用".to_string(),
         _ if synced_to > 0 => format!("已加入技能库 · 正在同步到 {synced_to} 个 AI 工具"),
         _ => "已加入技能库".to_string(),
     };
@@ -28109,7 +28136,7 @@ mod tests {
     }
 
     #[test]
-    fn a_prompt_entry_exists_only_when_asked_for_and_only_with_prompts() {
+    fn a_prompt_source_is_on_by_default_when_it_has_prompts() {
         let (root, sources) = router_fixture("prompt-entry");
         let long = "Please rewrite the text below clearly and keep every fact as it is, without adding anything new at all.";
         let collection = sources.join("research-writing--someone");
@@ -28125,17 +28152,11 @@ mod tests {
         let name = "prompt-research-writing";
         let entry = sources.join(ROUTER_HUB_FOLDER).join(name);
 
-        let off = plan_or_write_router_hubs(&root, true, true).unwrap();
-        assert!(off
-            .plans
-            .iter()
-            .all(|plan| plan.router_skill_name.is_empty()));
-
+        // Nobody asks for it. A file from when entries were opt-in changes nothing.
         fs::create_dir_all(private_state_dir(&root)).unwrap();
         fs::write(
             prompt_entries_file(&root),
-            serde_json::json!({ "folders": ["research-writing--someone", "links--someone"] })
-                .to_string(),
+            serde_json::json!({ "folders": ["links--someone"] }).to_string(),
         )
         .unwrap();
         let on = plan_or_write_router_hubs(&root, true, true).unwrap();
@@ -28183,14 +28204,22 @@ mod tests {
         let again = plan_or_write_router_hubs(&root, true, true).unwrap();
         assert_eq!(again.written_count, 0);
 
+        // Switched off, whatever the folder's case, and back on.
         fs::write(
             prompt_entries_file(&root),
-            serde_json::json!({ "folders": [] }).to_string(),
+            serde_json::json!({ "off": ["Research-Writing--Someone"] }).to_string(),
         )
         .unwrap();
         plan_or_write_router_hubs(&root, true, true).unwrap();
         assert!(!entry.exists(), "the entry and its files leave together");
         assert!(collection.join("README.md").is_file(), "the source stays");
+        fs::write(
+            prompt_entries_file(&root),
+            serde_json::json!({ "off": [] }).to_string(),
+        )
+        .unwrap();
+        plan_or_write_router_hubs(&root, true, true).unwrap();
+        assert!(entry.join("SKILL.md").is_file(), "and it comes back");
         let _ = fs::remove_dir_all(&root);
     }
 

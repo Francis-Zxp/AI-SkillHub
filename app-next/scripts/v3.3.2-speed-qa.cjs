@@ -26,7 +26,7 @@ async function main() {
       if (!page) await new Promise(resolve => setTimeout(resolve, 150));
     }
     assert.ok(page, "native Tauri page must be present");
-    page.setDefaultTimeout(600000);
+    page.setDefaultTimeout(60000);
     await page.waitForFunction(() => typeof window.__TAURI_INTERNALS__?.invoke === "function");
     const invoke = async (command, args = {}) => {
       for (let attempt = 0; ; attempt++) {
@@ -191,6 +191,19 @@ async function main() {
           await page.waitForTimeout(200);
         }
       };
+      // Nobody turns these on: whoever adds a source wants to use it.
+      assert.ok(writing.entryEnabled, "the writing prompts are on by default");
+      assert.ok(named("autoresearch").entryEnabled, "one prompt is enough");
+      assert.ok(!named("product-design").entryEnabled, "no prompts, no entry");
+      assert.ok(fs.existsSync(entry(writing.entryName)), "the entry is there without asking");
+      assert.ok(fs.existsSync(entry(named("autoresearch").entryName)), "for every source with prompts");
+      // Already in the tools: nobody should need a second sync to find it.
+      for (const source of [writing, named("autoresearch")]) {
+        assert.ok(
+          fs.existsSync(path.join(home, ".claude", "skills", source.entryName, "SKILL.md")),
+          `${source.entryName} reaches the tools in the first job`
+        );
+      }
       const started = Date.now();
       const on = await invoke("set_prompt_entry", { sourceId: writing.sourceId, enabled: true });
       const job = await settledJob(on.jobId);
@@ -254,6 +267,12 @@ async function main() {
       assert.ok(!fs.existsSync(claudeEntry), "off: it left the tools");
       const after = await invoke("get_skill_delivery_state");
       assert.equal(after.units.find(item => item.sourceId === writing.sourceId).libraryOnlyReason, "prompt-only");
+      const listedOff = (await invoke("list_prompt_items")).find(item => item.sourceId === writing.sourceId);
+      assert.equal(listedOff.entryEnabled, false, "switched off stays off");
+      const back = await invoke("set_prompt_entry", { sourceId: writing.sourceId, enabled: true });
+      const backJob = await settledJob(back.jobId);
+      assert.notEqual(backJob.phase, "failed", JSON.stringify(backJob.error));
+      assert.ok(fs.existsSync(entry(writing.entryName)), "back on: the entry returns");
       console.log("prompts: PASS");
     }
 
