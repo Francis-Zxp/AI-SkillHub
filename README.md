@@ -53,7 +53,7 @@
 ## Skills、Prompts 与 MCP
 
 - **Skills** 包含 `SKILL.md`，描述 Agent 可以加载的能力。父入口组织同一来源下的子 Skills。
-- **Prompts** 是可复用的指令或参考资料。只有 Markdown 文件的 Prompt 仓库不会因此被安装成 Skill。
+- **Prompts** 是可复用的指令或参考资料。只有 Markdown 文件的 Prompt 仓库不会因此被安装成 Skill。 单条提示词可以一键复制（在应用里按 Ctrl+Shift+P 搜索），也可以在来源详情里打开“在 AI 工具里调用”，之后用 `/prompt-名字` 调用；入口只在你点名时使用。
 - **MCP** 将 AI 客户端连接到外部服务器或应用。导入配置不代表服务器依赖已全部安装，也不代表服务已运行；受支持的集成可使用应用中的连接检测。
 
 ## 更新与数据
