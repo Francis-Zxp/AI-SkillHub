@@ -1325,7 +1325,9 @@ pub(crate) fn record_security_scan(
     // with a different result needs a fresh confirmation before the pack can
     // be enabled again.
     let unchanged = previous.is_some_and(|(status, high, medium)| {
-        status == scan_status && high == high_findings as i64 && medium == medium_findings as i64
+        (status == scan_status || (status == "review" && scan_status == "noted"))
+            && high == high_findings as i64
+            && medium == medium_findings as i64
     });
     if !unchanged {
         connection
@@ -1336,6 +1338,100 @@ pub(crate) fn record_security_scan(
             .map_err(|error| format!("Cannot reset security review: {error}"))?;
     }
     Ok(())
+}
+
+/// What becomes of a confirmation when a new scan is recorded.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ConfirmationAfterScan {
+    /// The findings it covered are all it has to cover; puts this time back.
+    Keep(String),
+    /// Something needing a look is not what was looked at.
+    Reset,
+    /// Nothing to compare: `record_security_scan` decides from the counts.
+    ByCounts,
+}
+
+/// What a confirmation covers is the findings that had to be looked at, in the files as
+/// they were. When a new scan has no other such finding, what changed needs no look and
+/// the confirmation stands. A count would not do: one risky file can leave as another
+/// arrives, and not every file that changes passes the update gate.
+///
+/// A confirmation from before findings were saved has nothing to compare with. Calling
+/// it out of date would hold every such pack at its next update.
+pub(crate) fn confirmation_after_scan(
+    connection: &Connection,
+    source_id: &str,
+    report: &SourceSecurityReport,
+) -> Result<ConfirmationAfterScan, String> {
+    ensure_schema(connection)?;
+    let row = connection
+        .query_row(
+            "SELECT scan_status, COALESCE(review_confirmed_at, '')
+             FROM source_security_state WHERE source_id = ?1",
+            params![source_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(|error| format!("Cannot read security state: {error}"))?;
+    let Some((status, confirmed_at)) = row else {
+        return Ok(ConfirmationAfterScan::ByCounts);
+    };
+    if status != "review" || confirmed_at.is_empty() {
+        return Ok(ConfirmationAfterScan::ByCounts);
+    }
+    let saved = read_security_findings(connection, source_id)?;
+    if saved.is_empty() {
+        return Ok(ConfirmationAfterScan::ByCounts);
+    }
+    let needing_a_look = |findings: Vec<StoredSecurityFinding>| {
+        findings
+            .into_iter()
+            .filter(|finding| {
+                crate::security_scan::finding_needs_confirmation(
+                    &finding.rule_id,
+                    &finding.severity,
+                    &finding.relative_path,
+                )
+            })
+            .map(|finding| {
+                (
+                    finding.rule_id,
+                    finding.relative_path,
+                    finding.content_digest,
+                )
+            })
+            .collect::<std::collections::HashSet<_>>()
+    };
+    let before = needing_a_look(saved);
+    let after = needing_a_look(stored_findings(report));
+    if after.is_empty() {
+        // A result that needs a look and names nothing is not one to judge here.
+        Ok(ConfirmationAfterScan::ByCounts)
+    } else if after.is_subset(&before) {
+        Ok(ConfirmationAfterScan::Keep(confirmed_at))
+    } else {
+        Ok(ConfirmationAfterScan::Reset)
+    }
+}
+
+/// Applies what `confirmation_after_scan` said, once the new result is recorded.
+pub(crate) fn settle_confirmation(
+    connection: &Connection,
+    source_id: &str,
+    decision: ConfirmationAfterScan,
+) -> Result<(), String> {
+    let confirmed_at = match decision {
+        ConfirmationAfterScan::ByCounts => return Ok(()),
+        ConfirmationAfterScan::Keep(confirmed_at) => confirmed_at,
+        ConfirmationAfterScan::Reset => String::new(),
+    };
+    connection
+        .execute(
+            "UPDATE source_security_state SET review_confirmed_at = ?2 WHERE source_id = ?1",
+            params![source_id, confirmed_at],
+        )
+        .map(|_| ())
+        .map_err(|error| format!("Cannot record security review: {error}"))
 }
 
 /// A finding as the review page shows it. `severity` "note" marks an executable
@@ -1698,13 +1794,22 @@ pub(crate) fn settle_first_scan_grace(
         .map_err(|error| format!("Cannot decode first-scan baseline: {error}"))?;
     let findings = stored_findings(report);
     let covered = status == "review"
-        && findings.iter().all(|finding| {
-            baseline.contains(&(
-                finding.rule_id.clone(),
-                finding.relative_path.clone(),
-                finding.content_digest.clone(),
-            ))
-        });
+        && findings
+            .iter()
+            .filter(|finding| {
+                crate::security_scan::finding_needs_confirmation(
+                    &finding.rule_id,
+                    &finding.severity,
+                    &finding.relative_path,
+                )
+            })
+            .all(|finding| {
+                baseline.contains(&(
+                    finding.rule_id.clone(),
+                    finding.relative_path.clone(),
+                    finding.content_digest.clone(),
+                ))
+            });
     if covered {
         Ok(())
     } else {
@@ -1738,7 +1843,7 @@ pub(crate) struct SecurityReviewItem {
     pub source_id: String,
     pub name: String,
     pub status: String,
-    /// Still delivered: on the one-time list and not looked at yet.
+    /// Still delivered and not looked at yet: on the one-time list, or `noted`.
     pub in_grace: bool,
     pub enabled: bool,
     pub scanned_files: i64,
@@ -1762,15 +1867,19 @@ pub(crate) fn read_security_reviews(
     let mut statement = connection
         .prepare(
             "SELECT ss.source_id, COALESCE(s.name, ''), ss.scan_status,
-                    COALESCE(ss.first_scan_grace, 0), COALESCE(so.enabled, s.enabled, 1),
+                    CASE WHEN ss.scan_status = 'noted' THEN 1
+                         ELSE COALESCE(ss.first_scan_grace, 0) END,
+                    COALESCE(so.enabled, s.enabled, 1),
                     ss.scanned_files, ss.high_findings, ss.medium_findings, ss.checked_at
              FROM source_security_state ss
              JOIN sources s ON s.id = ss.source_id
              LEFT JOIN source_overrides so ON so.source_id = s.id
              WHERE (?1 IS NOT NULL AND ss.source_id = ?1)
                 OR (?1 IS NULL AND (ss.scan_status IN ('blocked', 'scan-failed')
-                    OR (ss.scan_status = 'review' AND COALESCE(ss.review_confirmed_at, '') = '')))
-             ORDER BY COALESCE(ss.first_scan_grace, 0),
+                    OR (ss.scan_status IN ('review', 'noted')
+                        AND COALESCE(ss.review_confirmed_at, '') = '')))
+             ORDER BY CASE WHEN ss.scan_status = 'noted' THEN 1
+                           ELSE COALESCE(ss.first_scan_grace, 0) END,
                       ss.high_findings DESC, lower(s.name)",
         )
         .map_err(|error| format!("Cannot read security reviews: {error}"))?;
@@ -1803,8 +1912,8 @@ pub(crate) fn read_security_reviews(
     Ok(items)
 }
 
-/// Records that the user looked at these packs' findings. Only a `review` result
-/// can be confirmed. Returns the packs this brought back into delivery, the ones
+/// Records that the user looked at these packs' findings. Only a `review` or `noted`
+/// result can be confirmed. Returns the packs this brought back into delivery, the ones
 /// that were held until now.
 pub(crate) fn confirm_security_reviews(
     connection: &Connection,
@@ -1827,7 +1936,7 @@ pub(crate) fn confirm_security_reviews(
             let Some((status, grace)) = row else {
                 continue;
             };
-            if status != "review" {
+            if status != "review" && status != "noted" {
                 continue;
             }
             connection
@@ -1837,7 +1946,7 @@ pub(crate) fn confirm_security_reviews(
             )
             .map_err(|error| format!("Cannot record security review: {error}"))?;
             clear_first_scan_grace(connection, source_id)?;
-            if grace == 0 {
+            if status == "review" && grace == 0 {
                 released.push(source_id.clone());
             }
         }
@@ -3112,7 +3221,7 @@ mod tests {
                     |(rule, path, digest)| crate::security_scan::SourceSecurityFinding {
                         id: format!("{rule}-1"),
                         rule_id: rule.to_string(),
-                        severity: "medium".to_string(),
+                        severity: "high".to_string(),
                         category: "test".to_string(),
                         relative_path: path.to_string(),
                         line: 1,
@@ -3232,6 +3341,144 @@ mod tests {
         let swapped = scan_report("review", &[("remote-pipe-bash", "SKILL.md", "bbb")]);
         settle_first_scan_grace(&connection, "delivered", &swapped).unwrap();
         assert_eq!(status_and_grace(&connection, "delivered").unwrap().1, 0);
+    }
+
+    /// A scan of one pack with findings of this rule and severity.
+    fn scan_of(findings: &[(&str, &str)]) -> crate::security_scan::SourceSecurityReport {
+        let mut report = scan_report("review", &[]);
+        report.findings = findings
+            .iter()
+            .enumerate()
+            .map(
+                |(index, (rule, severity))| crate::security_scan::SourceSecurityFinding {
+                    id: format!("{rule}-{index}"),
+                    rule_id: rule.to_string(),
+                    severity: severity.to_string(),
+                    category: "test".to_string(),
+                    relative_path: format!("docs/{index}.md"),
+                    line: 1,
+                    summary: "summary".to_string(),
+                    evidence: "evidence".to_string(),
+                    content_digest: format!("{rule}-{index}"),
+                },
+            )
+            .collect();
+        report
+    }
+
+    #[test]
+    fn what_needs_no_look_does_not_end_the_allowance() {
+        let connection = grace_db();
+        register_first_scan_grace(&connection).unwrap();
+        let first = scan_of(&[("remote-pipe-bash", "high")]);
+        record_security_scan(&connection, "delivered", "review", 3, 1, 0).unwrap();
+        open_first_scan_grace(&connection, "delivered", &first).unwrap();
+
+        let later = scan_of(&[
+            ("remote-pipe-bash", "high"),
+            ("process-execution", "medium"),
+        ]);
+        settle_first_scan_grace(&connection, "delivered", &later).unwrap();
+        assert_eq!(status_and_grace(&connection, "delivered").unwrap().1, 1);
+    }
+
+    #[test]
+    fn noted_packs_are_delivered_listed_and_can_be_marked_as_seen() {
+        let connection = grace_db();
+        record_security_scan(&connection, "delivered", "noted", 3, 0, 1).unwrap();
+        record_security_findings(
+            &connection,
+            "delivered",
+            &scan_of(&[("process-execution", "medium")]),
+        )
+        .unwrap();
+        let held = connection
+            .prepare(crate::skill_delivery::SECURITY_HELD_SOURCES_SQL)
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(!held.contains(&"delivered".to_string()), "{held:?}");
+        let listed = read_security_reviews(&connection, None).unwrap();
+        let item = listed
+            .iter()
+            .find(|item| item.source_id == "delivered")
+            .unwrap();
+        assert_eq!(item.status, "noted");
+        assert!(item.in_grace, "shown with what is still in use");
+
+        // Nothing was held, so nothing comes back; and it leaves the list.
+        let released = confirm_security_reviews(&connection, &["delivered".to_string()]).unwrap();
+        assert!(released.is_empty());
+        assert!(read_security_reviews(&connection, None)
+            .unwrap()
+            .iter()
+            .all(|item| item.source_id != "delivered"));
+        // The same result again stays seen. Something new comes back to the list.
+        record_security_scan(&connection, "delivered", "noted", 3, 0, 1).unwrap();
+        assert!(read_security_reviews(&connection, None)
+            .unwrap()
+            .iter()
+            .all(|item| item.source_id != "delivered"));
+        record_security_scan(&connection, "delivered", "noted", 3, 0, 2).unwrap();
+        assert!(read_security_reviews(&connection, None)
+            .unwrap()
+            .iter()
+            .any(|item| item.source_id == "delivered"));
+    }
+
+    #[test]
+    fn a_confirmation_covers_what_needed_a_look() {
+        let connection = grace_db();
+        let reviewed = scan_of(&[
+            ("remote-pipe-bash", "high"),
+            ("process-execution", "medium"),
+        ]);
+        record_security_scan(&connection, "delivered", "review", 3, 1, 1).unwrap();
+        record_security_findings(&connection, "delivered", &reviewed).unwrap();
+        let after = |report: &crate::security_scan::SourceSecurityReport| {
+            confirmation_after_scan(&connection, "delivered", report).unwrap()
+        };
+        use ConfirmationAfterScan::{ByCounts, Keep, Reset};
+        assert_eq!(after(&reviewed), ByCounts, "nobody has confirmed it yet");
+        confirm_security_reviews(&connection, &["delivered".to_string()]).unwrap();
+        let confirmed_at = connection
+            .query_row(
+                "SELECT review_confirmed_at FROM source_security_state WHERE source_id = 'delivered'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap();
+
+        // Something new that needs no look: the confirmation stands.
+        let more = scan_of(&[
+            ("remote-pipe-bash", "high"),
+            ("process-execution", "medium"),
+            ("remote-pipe-shell", "medium"),
+        ]);
+        assert_eq!(after(&more), Keep(confirmed_at.clone()));
+        // What it covered going away changes nothing.
+        let same_or_less = scan_of(&[("remote-pipe-bash", "high")]);
+        assert_eq!(after(&same_or_less), Keep(confirmed_at));
+        // One more that does: it does not.
+        let worse = scan_of(&[("remote-pipe-bash", "high"), ("dynamic-eval", "medium")]);
+        assert_eq!(after(&worse), Reset);
+        // As many as before is not enough: the old one left and a new one arrived.
+        let swapped = scan_of(&[("dynamic-eval", "medium")]);
+        assert_eq!(after(&swapped), Reset);
+        // The same rule and file with other bytes is not what was looked at.
+        let mut changed = scan_of(&[("remote-pipe-bash", "high")]);
+        changed.findings[0].content_digest = "other bytes".to_string();
+        assert_eq!(after(&changed), Reset);
+        let worse_too = scan_of(&[("remote-pipe-bash", "high"), ("remote-pipe-shell", "high")]);
+        assert_eq!(after(&worse_too), Reset);
+
+        // A confirmation from before findings were saved has nothing to compare with.
+        connection
+            .execute("DELETE FROM source_security_findings", [])
+            .unwrap();
+        assert_eq!(after(&worse_too), ByCounts);
     }
 
     #[test]

@@ -721,7 +721,7 @@ export function ReviewSecurityDialog({
   const [busy, setBusy] = useState(false);
   const { item, reload } = useSecurityReview(source.id);
   const security = signals?.factors.find(factor => factor.key === "security");
-  const refused = item !== null && item.status !== "review" && item.status !== "passed";
+  const refused = item !== null && !["review", "noted", "passed"].includes(item.status);
   return (
     <Dialog
       className="review-dialog sec-center"

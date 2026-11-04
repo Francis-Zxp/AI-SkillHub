@@ -18,7 +18,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SKILL_FILE: &str = "SKILL.md";
-const EXTRACTED: &str = ".skillhub-extracted";
+pub(crate) const EXTRACTED: &str = ".skillhub-extracted";
 const ZIP_MANIFEST: &str = ".skillhub-zip-manifest.json";
 const ZIP_MARKER: &str = ".skillhub-zip-cache.json";
 const ZIP_STAGING_PREFIX: &str = ".staging-";

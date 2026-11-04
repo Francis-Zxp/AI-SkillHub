@@ -70,7 +70,7 @@ function PackRow({
         <Icon name="chevron" />
         <span className="sec-pack-name">{item.name}</span>
         <span className="sec-pack-count">{reviewSummary(item)}</span>
-        {item.status === "review" ? (
+        {item.status === "review" || item.status === "noted" ? (
           <button
             className="secondary-action small"
             disabled={busy}
@@ -146,8 +146,8 @@ export function SecurityReviewCenter({
   const groups = useMemo(
     () => ({
       held: items.filter(item => item.status === "review" && !item.inGrace),
-      refused: items.filter(item => item.status !== "review"),
-      working: items.filter(item => item.status === "review" && item.inGrace)
+      refused: items.filter(item => item.status !== "review" && item.status !== "noted"),
+      working: items.filter(item => item.status === "noted" || (item.status === "review" && item.inGrace))
     }),
     [items]
   );

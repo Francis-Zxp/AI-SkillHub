@@ -762,7 +762,7 @@ export function App() {
       setSecurityReviews(items);
       // The first scan of packs already in use is listed once, without asking anyone to
       // go looking for it (the owner's decision of 2026-11-03); the entry stays on the page.
-      if (items.some(item => item.inGrace) && !firstScanListShown()) {
+      if (items.some(item => item.inGrace && item.status === "review") && !firstScanListShown()) {
         rememberFirstScanListShown();
         setReviewCenterOpen(true);
       }

@@ -696,7 +696,7 @@ function ProbePreview({
       </div>
 
       <section className={`import-security tone-${security.status}`} data-testid="import-security-card" data-status={security.status}>
-        <Icon name={security.status === "passed" ? "shield" : "alert"} />
+        <Icon name={security.status === "passed" || security.status === "noted" ? "shield" : "alert"} />
         <div>
           <strong>
             {security.status === "passed"
@@ -704,6 +704,8 @@ function ProbePreview({
                 // Duplicate fast path: nothing was downloaded now, so "0 files checked" would mislead.
                 ? t("v33.securityCheckedBefore")
                 : t("v33.securityPassed", { n: security.scannedFiles })
+              : security.status === "noted"
+                ? t("v33.securityNoted", { n: security.findingCount })
               : security.status === "review"
                 ? t("v33.securityReview", { n: security.findingCount })
                 : t("v33.securityBlocked", { summary: security.plainSummary })}

@@ -480,7 +480,7 @@ pub(crate) fn read_targets(
 /// `scan-failed` can never be confirmed.
 macro_rules! security_allows_delivery_sql {
     () => {
-        "(ss.scan_status IN ('passed', 'clean')
+        "(ss.scan_status IN ('passed', 'clean', 'noted')
           OR (ss.scan_status = 'review' AND COALESCE(ss.review_confirmed_at, '') <> '')
           OR (ss.scan_status IN ('review', 'not-scanned') AND COALESCE(ss.first_scan_grace, 0) = 1))"
     };

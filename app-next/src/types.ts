@@ -1132,7 +1132,7 @@ export type ProbeSkillGroup = {
   children: ProbeSkillNode[];
 };
 export type ProbeSecurity = {
-  status: "passed" | "review" | "blocked";
+  status: "passed" | "noted" | "review" | "blocked";
   scannedFiles: number;
   findingCount: number;
   /** At most 8, most severe first. */
@@ -1141,7 +1141,7 @@ export type ProbeSecurity = {
   plainSummary: string;
   /** false for structural blocks. */
   canAddToLibrary: boolean;
-  /** false whenever status !== "passed" (I-5). */
+  /** false unless status is "passed" or "noted" (I-5). */
   canSyncToAgents: boolean;
 };
 export type ProbeAgentChip = {
@@ -1182,7 +1182,7 @@ export type InstallSkillSourceRequest = {
   probeId: string;
   /** Empty = all valid skills. Unselected valid children are imported but child-disabled. */
   selectedSkillPaths: string[];
-  /** May be empty (= library only). Ignored and forced empty when security.status !== "passed". */
+  /** May be empty (= library only). Ignored and forced empty unless security.status is "passed" or "noted". */
   agentIds: AgentId[];
   /** Must be true when security.status === "review"; the result is then library-only (I-5). */
   securityReviewConfirmed: boolean;
@@ -1289,7 +1289,7 @@ export type SecurityFinding = {
 export type SecurityReviewItem = {
   sourceId: string;
   name: string;
-  status: "review" | "blocked" | "scan-failed" | string;
+  status: "noted" | "review" | "blocked" | "scan-failed" | string;
   inGrace: boolean;
   enabled: boolean;
   scannedFiles: number;

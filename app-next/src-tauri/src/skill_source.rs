@@ -701,12 +701,16 @@ pub(crate) fn probe_security(
     // never treated as clean (I-5 fails closed).
     let status = match status {
         "passed" => "passed",
+        "noted" => "noted",
         "blocked" | "not-run" if structural => "blocked",
         _ => "review",
     };
     let finding_count = findings.len();
     let plain_summary = match status {
         "passed" => format!("检查了 {scanned_files} 个文件，没有发现需要注意的内容"),
+        "noted" => {
+            format!("检查了 {scanned_files} 个文件，发现 {finding_count} 处可以之后再看（不会被执行），不影响使用")
+        }
         "review" => {
             format!("检查了 {scanned_files} 个文件，发现 {finding_count} 处需要注意（不会被执行）")
         }
@@ -719,8 +723,13 @@ pub(crate) fn probe_security(
         findings: findings.iter().take(8).cloned().collect(),
         plain_summary,
         can_add_to_library: status != "blocked",
-        can_sync_to_agents: status == "passed",
+        can_sync_to_agents: may_reach_tools(status),
     }
+}
+
+/// Whether a scan's result lets a pack reach AI tools without anybody looking first.
+pub(crate) fn may_reach_tools(status: &str) -> bool {
+    matches!(status, "passed" | "noted")
 }
 
 /// Library skills by normalized name → set of SKILL.md content hashes.
