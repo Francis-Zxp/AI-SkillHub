@@ -290,6 +290,17 @@ try {
   $row = @((Recipient $report 'claude').entries | Where-Object name -eq 'prompt-demo')[0]
   Assert-True ($row.state -eq 'invalid-manifest') "(i) a file outside the sources is refused: $($row.state)"
 
+  # (j) A line can quote its author, who may mention the heading or show a file line. Only a
+  # heading on its own line ends the generated part, and a line's own file comes last.
+  if (Test-Path -LiteralPath (Join-Path $claude 'prompt-demo')) { [IO.Directory]::Delete((Join-Path $claude 'prompt-demo'), $false) }
+  $quoted = "Explains Original parent Skill content preserved from source: and $fileLabel``C:/outside/one.md``"
+  [IO.File]::WriteAllText((Join-Path $promptEntry 'SKILL.md'), ($promptBody -replace ' - one ', " - $quoted "), [Text.UTF8Encoding]::new($false))
+  $report = Invoke-Targets @('prompt-demo') @(
+    [PSCustomObject]@{ id = 'claude'; action = 'deliver'; path = $claude; names = @('prompt-demo') }
+  ) $presence
+  $row = @((Recipient $report 'claude').entries | Where-Object name -eq 'prompt-demo')[0]
+  Assert-True ($row.state -eq 'linked') "(j) a quoted heading and file line change nothing: $($row.state) $($row.detail)"
+
   Write-Output 'PASS: (a) per-recipient names, (b) release only managed links, (c) conflicts preserved without backup, (d) fail-closed policy, (e) Cursor/Gemini presence + read-back, (f) per-recipient failure with exit 0, (g) legacy mode unchanged.'
 } finally {
   foreach ($key in $previous.Keys) { [Environment]::SetEnvironmentVariable($key, $previous[$key], 'Process') }

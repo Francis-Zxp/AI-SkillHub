@@ -4421,11 +4421,12 @@ fn delivery_manifest_is_valid(skill_dir: &Path, canonical_sources_root: Option<&
     let collection_path = Path::new(&collection);
     let mut components = collection_path.components();
     // Only the generated part counts: what a pack's own skill says below it is the author's
-    // text, and may well show such lines as examples.
+    // text, and may well show such lines as examples. The heading has a line of its own,
+    // because a child's line above it can quote its author, who may mention these words.
     let generated = raw
-        .split(ORIGINAL_PARENT_HEADING)
-        .next()
-        .unwrap_or(raw.as_str());
+        .split_inclusive('\n')
+        .take_while(|line| line.trim_end() != ORIGINAL_PARENT_HEADING)
+        .collect::<String>();
     // A prompt entry's name is not derived from the folder alone: two sources may share
     // a repository name. Everything else about it is held to the same rules.
     let prompt_entry = generated
@@ -20585,24 +20586,7 @@ fn build_router_hub_skill_md(
             CHILD_SKILL_MARKER, label, summary, child.absolute_path
         ));
     }
-    let mut seen_capabilities = BTreeSet::new();
-    let capabilities = children
-        .iter()
-        .filter_map(|child| {
-            let capability = router_capability_label(&child.name, &child.description);
-            if seen_capabilities.insert(capability.clone()) {
-                Some(capability)
-            } else {
-                None
-            }
-        })
-        .take(5)
-        .collect::<Vec<_>>();
-    let capability_summary = if capabilities.is_empty() {
-        "自动选择能力".to_string()
-    } else {
-        capabilities.join("、")
-    };
+    let capability_summary = router_capability_summary(children);
     let capability_count = children
         .iter()
         .map(|child| normalize_skill_lookup(&child.name))
@@ -20724,166 +20708,349 @@ fn yaml_double_quoted(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn router_capability_label(name: &str, description: &str) -> String {
-    let text = format!("{name} {description}").to_lowercase();
-    const LABELS: &[(&[&str], &str)] = &[
-        (
-            &[
-                "figure",
-                "plot",
-                "chart",
-                "diagram",
-                "visualization",
-                "科研图",
-                "绘图",
-                "图表",
-                "可视化",
-            ],
-            "科研绘图",
-        ),
-        (
-            &[
-                "citation",
-                "reference",
-                "bibliography",
-                "doi",
-                "参考文献",
-                "引用",
-            ],
+/// What a child skill is for. The parent's line and the child's line read one table, so
+/// they cannot disagree. `localizedDescriptions.ts` holds the same words for the app.
+struct RouterCapability {
+    label: &'static str,
+    summary: &'static str,
+    keywords: &'static [&'static str],
+}
+
+/// A keyword is a whole word or phrase, and `*` also takes longer words. Words that mean
+/// something else too often stay out: `design` is also an experiment's or a primer's,
+/// `review` also a code review, `audit` also an audit of results. A skill none of these
+/// describes keeps its author's words, which beats a confident wrong answer.
+const ROUTER_CAPABILITIES: &[RouterCapability] = &[
+    RouterCapability {
+        label: "科研绘图",
+        summary: "用于科研图表的规划、生成、编辑与质量优化",
+        keywords: &[
+            "figure*",
+            "plot*",
+            "chart*",
+            "diagram*",
+            "visualization*",
+            "visualisation*",
+            "visualize*",
+            "科研图",
+            "绘图",
+            "图表",
+            "可视化",
+        ],
+    },
+    RouterCapability {
+        label: "参考文献",
+        summary: "用于引用、参考文献与证据的核验和整理",
+        keywords: &[
+            "citation*",
+            "cite",
+            "references",
+            "bibliography",
+            "bibtex",
+            "doi",
             "参考文献",
-        ),
-        (
-            &[
-                "review",
-                "reviewer",
-                "rebuttal",
-                "peer-review",
-                "审稿",
-                "评审",
-                "审查",
-            ],
-            "论文审查",
-        ),
-        (
-            &[
-                "paper",
-                "manuscript",
-                "writing",
-                "draft",
-                "academic",
-                "润色",
-                "论文写作",
-                "科研论文",
-            ],
-            "论文撰写与润色",
-        ),
-        (
-            &[
-                "literature",
-                "research",
-                "search",
-                "survey",
-                "arxiv",
-                "文献检索",
-                "综述",
-            ],
-            "文献检索与综述",
-        ),
-        (
-            &[
-                "security",
-                "secure",
-                "audit",
-                "vulnerability",
-                "threat",
-                "安全检查",
-                "风险分析",
-            ],
-            "安全审计",
-        ),
-        (
-            &[
-                "browser",
-                "web",
-                "scrape",
-                "crawl",
-                "playwright",
-                "网页浏览",
-                "浏览器自动化",
-            ],
-            "网页与浏览器自动化",
-        ),
-        (
-            &["slide", "presentation", "ppt", "deck", "演示文稿"],
+            "引用",
+            "引文",
+        ],
+    },
+    RouterCapability {
+        label: "论文审查",
+        summary: "用于论文评审、修改建议与审稿回复",
+        keywords: &[
+            "reviewer*",
+            "rebuttal*",
+            "peer review*",
+            "paper review*",
+            "manuscript review*",
+            "grant review*",
+            "审稿",
+            "评审",
+            "审查",
+        ],
+    },
+    RouterCapability {
+        label: "论文撰写与润色",
+        summary: "用于科研论文的写作、润色与结构优化",
+        keywords: &[
+            "paper",
+            "papers",
+            "manuscript*",
+            "writing",
+            "draft*",
+            "academic*",
+            "thesis",
+            "润色",
+            "论文",
+            "撰写",
+            "写作",
+        ],
+    },
+    RouterCapability {
+        label: "文献检索与综述",
+        summary: "用于文献检索、研究分析与综述整理",
+        keywords: &[
+            "literature",
+            "research*",
+            "search*",
+            "survey*",
+            "arxiv",
+            "pubmed",
+            "文献",
+            "综述",
+            "检索",
+        ],
+    },
+    RouterCapability {
+        label: "安全审计",
+        summary: "用于安全检查、风险分析与修复建议",
+        keywords: &[
+            "security",
+            "secure",
+            "vulnerabilit*",
+            "threat*",
+            "pentest*",
+            "安全",
+        ],
+    },
+    RouterCapability {
+        label: "网页与浏览器自动化",
+        summary: "用于网页浏览、信息提取与浏览器自动化",
+        keywords: &[
+            "browser*",
+            "web",
+            "website*",
+            "scrape*",
+            "scraping",
+            "crawl*",
+            "playwright",
+            "网页",
+            "浏览器",
+        ],
+    },
+    RouterCapability {
+        label: "演示文稿",
+        summary: "用于演示文稿的规划、制作与视觉优化",
+        keywords: &[
+            "slide*",
+            "presentation*",
+            "ppt",
+            "pptx",
+            "powerpoint",
+            "deck",
+            "decks",
             "演示文稿",
-        ),
-        (
-            &[
-                "database",
-                "dataset",
-                "analysis",
-                "statistics",
-                "omics",
-                "数据分析",
-                "统计",
-            ],
+            "幻灯片",
+        ],
+    },
+    RouterCapability {
+        label: "文档处理",
+        summary: "用于文档解析、格式转换与内容提取",
+        keywords: &[
+            "pdf",
+            "pdfs",
+            "docx",
+            "ocr",
+            "document extraction",
+            "document parsing",
+            "文档解析",
+        ],
+    },
+    RouterCapability {
+        label: "数据分析",
+        summary: "用于数据检索、处理、分析与结果解释",
+        keywords: &[
+            "database*",
+            "dataset*",
+            "analysis",
+            "statistic*",
+            "omics",
+            "genomic*",
+            "proteomic*",
+            "transcriptomic*",
+            "metabolomic*",
             "数据分析",
-        ),
-        (
-            &[
-                "image",
-                "photo",
-                "illustration",
-                "render",
-                "图像生成",
-                "视觉内容",
-            ],
-            "图像设计",
-        ),
-        (
-            &[
-                "design",
-                "ui",
-                "ux",
-                "frontend",
-                "layout",
-                "界面设计",
-                "前端实现",
-            ],
-            "界面设计",
-        ),
-        (
-            &[
-                "code",
-                "debug",
-                "test",
-                "developer",
-                "android",
-                "ios",
-                "代码实现",
-                "调试",
-            ],
-            "代码工程",
-        ),
-    ];
-    if let Some((_, label)) = LABELS
-        .iter()
-        .find(|(keywords, _)| keywords.iter().any(|keyword| text.contains(keyword)))
-    {
-        return (*label).to_string();
+            "统计",
+        ],
+    },
+    RouterCapability {
+        label: "图像设计",
+        summary: "用于图像生成、编辑与视觉内容制作",
+        keywords: &[
+            "image",
+            "images",
+            "photo",
+            "photos",
+            "illustration*",
+            "render*",
+            "图像",
+            "插画",
+            "配图",
+        ],
+    },
+    RouterCapability {
+        label: "界面设计",
+        summary: "用于界面设计、前端实现与体验优化",
+        keywords: &[
+            "ui",
+            "ux",
+            "frontend",
+            "front end",
+            "layout*",
+            "ui design",
+            "web design",
+            "visual design",
+            "graphic design",
+            "design system*",
+            "landing page*",
+            "界面",
+            "前端",
+        ],
+    },
+    RouterCapability {
+        label: "代码工程",
+        summary: "用于代码实现、调试、测试与工程质量改进",
+        keywords: &[
+            "code",
+            "codes",
+            "coding",
+            "codebase*",
+            "debug*",
+            "test",
+            "tests",
+            "testing",
+            "developer*",
+            "android",
+            "ios",
+            "kotlin",
+            "代码",
+            "调试",
+        ],
+    },
+];
+
+/// Every keyword in a text: (start, end, capability). Lower case with each ASCII mark a
+/// single space, so `peer-review` and `Peer Review` read alike.
+fn router_capability_hits(text: &str) -> Vec<(usize, usize, usize)> {
+    let text = text
+        .to_lowercase()
+        .split(|ch: char| ch.is_ascii() && !ch.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let at_edge = |ch: Option<char>| !ch.is_some_and(|ch| ch.is_ascii_alphanumeric());
+    let mut hits = Vec::new();
+    for (index, capability) in ROUTER_CAPABILITIES.iter().enumerate() {
+        for keyword in capability.keywords {
+            let word = keyword.trim_end_matches('*');
+            for (start, _) in text.match_indices(word) {
+                let end = start + word.len();
+                if !word.is_ascii()
+                    || (at_edge(text[..start].chars().next_back())
+                        && (keyword.ends_with('*') || at_edge(text[end..].chars().next())))
+                {
+                    hits.push((start, end, index));
+                }
+            }
+        }
     }
-    let readable = name.replace(['-', '_'], " ");
-    let readable = readable.trim();
-    let mut chars = readable.chars();
-    let clipped = chars.by_ref().take(16).collect::<String>();
-    if chars.next().is_some() {
-        format!("{clipped}…")
+    hits
+}
+
+/// Where a description stops saying what the skill does. What follows lists triggers and
+/// examples, which touch everything.
+fn router_first_sentence(description: &str) -> &str {
+    const LIMIT: usize = 240;
+    let description = description.trim();
+    for (count, (position, ch)) in description.char_indices().enumerate() {
+        let head = &description[..position];
+        let ends = match ch {
+            '。' | '！' | '？' => true,
+            '.' | '!' | '?' => {
+                // `CSV.` ends a sentence. `U.S.`, `e.g.` and a few abbreviations do not.
+                let word = head
+                    .rsplit(|last: char| last.is_whitespace() || last == '.')
+                    .next()
+                    .unwrap_or_default();
+                description[position + ch.len_utf8()..]
+                    .chars()
+                    .next()
+                    .is_none_or(char::is_whitespace)
+                    && (word.chars().count() > 1
+                        || word.ends_with(|last: char| last.is_ascii_digit()))
+                    && !matches!(
+                        word.to_ascii_lowercase().as_str(),
+                        "vs" | "fig" | "figs" | "cf"
+                    )
+            }
+            _ => false,
+        };
+        if ends || count == LIMIT {
+            return head;
+        }
+    }
+    description
+}
+
+fn router_capability(name: &str, description: &str) -> Option<usize> {
+    // A name ends with what it is: `paper-search` searches and `paper-figure` draws.
+    router_capability_hits(name)
+        .into_iter()
+        .max_by_key(|&(_, end, _)| end)
+        .or_else(|| {
+            router_capability_hits(router_first_sentence(description))
+                .into_iter()
+                .min_by_key(|&(start, end, _)| (start, std::cmp::Reverse(end)))
+        })
+        .map(|(_, _, index)| index)
+}
+
+/// What a parent offers: what most of its children do. A child nothing describes counts
+/// only when none of them has an answer, or the line turns into a list of names.
+fn router_capability_summary(children: &[RouterChildLink]) -> String {
+    let mut counts = vec![0usize; ROUTER_CAPABILITIES.len()];
+    let mut seen = BTreeSet::new();
+    let mut names = Vec::new();
+    for child in children {
+        if !seen.insert(normalize_skill_lookup(&child.name)) {
+            continue;
+        }
+        match router_capability(&child.name, &child.description) {
+            Some(index) => counts[index] += 1,
+            None => {
+                let readable = child.name.replace(['-', '_'], " ");
+                let mut chars = readable.trim().chars();
+                let clipped = chars.by_ref().take(16).collect::<String>();
+                let shown = if chars.next().is_some() {
+                    format!("{clipped}…")
+                } else {
+                    clipped
+                };
+                if !names.contains(&shown) {
+                    names.push(shown);
+                }
+            }
+        }
+    }
+    let mut known = (0..counts.len())
+        .filter(|&index| counts[index] > 0)
+        .collect::<Vec<_>>();
+    known.sort_by_key(|&index| std::cmp::Reverse(counts[index]));
+    let labels = if known.is_empty() {
+        names
     } else {
-        clipped
+        known
+            .into_iter()
+            .map(|index| ROUTER_CAPABILITIES[index].label.to_string())
+            .collect()
+    };
+    if labels.is_empty() {
+        return "自动选择能力".to_string();
     }
+    labels.into_iter().take(5).collect::<Vec<_>>().join("、")
 }
 
 fn localized_router_child_summary(name: &str, description: &str) -> String {
+    const LIMIT: usize = 160;
     let description = description.trim();
     if description
         .chars()
@@ -20893,64 +21060,21 @@ fn localized_router_child_summary(name: &str, description: &str) -> String {
             .trim_end_matches(['。', '；', ';', '.'])
             .to_string();
     }
-    let text = format!("{name} {description}").to_lowercase();
-    const SUMMARIES: &[(&[&str], &str)] = &[
-        (
-            &["figure", "plot", "chart", "diagram", "visual"],
-            "用于科研图表的规划、生成、编辑与质量优化",
-        ),
-        (
-            &["citation", "reference", "verify", "evidence", "doi"],
-            "用于引用、参考文献与证据的核验和整理",
-        ),
-        (
-            &["review", "reviewer", "rebuttal", "peer-review"],
-            "用于论文评审、修改建议与审稿回复",
-        ),
-        (
-            &["paper", "manuscript", "writing", "draft", "academic"],
-            "用于科研论文的写作、润色与结构优化",
-        ),
-        (
-            &["literature", "research", "search", "survey", "arxiv"],
-            "用于文献检索、研究分析与综述整理",
-        ),
-        (
-            &["security", "secure", "audit", "vulnerability", "threat"],
-            "用于安全检查、风险分析与修复建议",
-        ),
-        (
-            &["browser", "web", "scrape", "crawl", "playwright"],
-            "用于网页浏览、信息提取与浏览器自动化",
-        ),
-        (
-            &["slide", "presentation", "ppt", "deck"],
-            "用于演示文稿的规划、制作与视觉优化",
-        ),
-        (
-            &["database", "dataset", "analysis", "statistics", "omics"],
-            "用于数据检索、处理、分析与结果解释",
-        ),
-        (
-            &["image", "photo", "illustration", "render"],
-            "用于图像生成、编辑与视觉内容制作",
-        ),
-        (
-            &["design", "ui", "ux", "frontend", "layout"],
-            "用于界面设计、前端实现与体验优化",
-        ),
-        (
-            &["code", "debug", "test", "developer", "android", "ios"],
-            "用于代码实现、调试、测试与工程质量改进",
-        ),
-    ];
-    SUMMARIES
-        .iter()
-        .find(|(keywords, _)| keywords.iter().any(|keyword| text.contains(keyword)))
-        .map_or_else(
-            || format!("用于处理“{name}”相关任务"),
-            |(_, summary)| (*summary).to_string(),
-        )
+    if let Some(index) = router_capability(name, description) {
+        return ROUTER_CAPABILITIES[index].summary.to_string();
+    }
+    let sentence = router_first_sentence(description)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if sentence.is_empty() {
+        return format!("用于处理“{name}”相关任务");
+    }
+    if sentence.chars().count() > LIMIT {
+        let clipped = sentence.chars().take(LIMIT).collect::<String>();
+        return format!("{clipped}…");
+    }
+    sentence
 }
 
 fn write_generated_skill_safely(path: &Path, body: &str) -> Result<(), String> {
@@ -27085,6 +27209,171 @@ mod tests {
         assert!(!skills[0].is_router_hub);
     }
 
+    fn labelled_child(name: &str, description: &str) -> RouterChildLink {
+        RouterChildLink {
+            name: name.to_string(),
+            absolute_path: format!("C:/sources/{name}/SKILL.md"),
+            relative_path: format!("{name}/SKILL.md"),
+            description: description.to_string(),
+            source_bytes: None,
+        }
+    }
+
+    fn router_label(name: &str, description: &str) -> Option<&'static str> {
+        router_capability(name, description).map(|index| ROUTER_CAPABILITIES[index].label)
+    }
+
+    #[test]
+    fn a_childs_name_says_what_it_is_and_ends_with_it() {
+        // Seen on a real library: a frontend skill was described as reviewing papers.
+        let long = "Preview a page and review the preferences it references.";
+        assert_eq!(
+            router_label("design-taste-frontend", long),
+            Some("界面设计")
+        );
+        assert_eq!(
+            router_label("academic-humanizer", long),
+            Some("论文撰写与润色")
+        );
+        assert_eq!(router_label("oil-ui", long), Some("界面设计"));
+
+        assert_eq!(
+            router_label("bgpt-paper-search", ""),
+            Some("文献检索与综述")
+        );
+        assert_eq!(
+            router_label("paper-framework-figure-studio-pro", ""),
+            Some("科研绘图")
+        );
+        assert_eq!(
+            router_label("scientific-writing", ""),
+            Some("论文撰写与润色")
+        );
+        assert_eq!(router_label("scientific-slides", ""), Some("演示文稿"));
+        assert_eq!(router_label("code-review", ""), Some("代码工程"));
+        assert_eq!(
+            router_label("literature-review", ""),
+            Some("文献检索与综述")
+        );
+        // A longer phrase beats the word inside it.
+        assert_eq!(router_label("paper-review", ""), Some("论文审查"));
+        assert_eq!(router_label("web-design-engineer", ""), Some("界面设计"));
+    }
+
+    #[test]
+    fn otherwise_its_first_sentence_does_and_what_comes_first_counts() {
+        assert_eq!(
+            router_label(
+                "skills",
+                "MinerU document extraction: convert PDFs and images."
+            ),
+            Some("文档处理")
+        );
+        assert_eq!(
+            router_label(
+                "impeccable",
+                "Use for frontend work, then check its security."
+            ),
+            Some("界面设计")
+        );
+        assert_eq!(
+            router_label("nsfc-proposal", "撰写国家自然科学基金申请书"),
+            Some("论文撰写与润色")
+        );
+        // An abbreviation does not end the sentence.
+        assert_eq!(
+            router_label("tool", "Helpers, e.g. for plotting results."),
+            Some("科研绘图")
+        );
+        assert_eq!(
+            router_label("tool", "U.S. patents vs. their plots."),
+            Some("科研绘图")
+        );
+    }
+
+    #[test]
+    fn parts_of_words_and_later_sentences_say_nothing() {
+        let parts = "Build previews while doing scenarios with the latest decoded output.";
+        assert_eq!(router_label("tool", parts), None);
+        assert_eq!(
+            router_label(
+                "rdkit",
+                "Cheminformatics toolkit. Use for figures, papers and code review."
+            ),
+            None
+        );
+        // A sentence can end with a word in capitals.
+        assert_eq!(
+            router_label("csv-helper", "Reads CSV. Examples include security logs."),
+            None
+        );
+        // Words that mean something else in a research library.
+        assert_eq!(router_label("experimental-design", ""), None);
+        assert_eq!(router_label("experiment-audit", "Audit results."), None);
+    }
+
+    #[test]
+    fn a_child_nothing_describes_keeps_its_authors_words() {
+        assert_eq!(
+            localized_router_child_summary(
+                "rdkit",
+                "Cheminformatics toolkit\n  for molecules. Use for figures."
+            ),
+            "Cheminformatics toolkit for molecules"
+        );
+        assert_eq!(
+            localized_router_child_summary("empty", ""),
+            "用于处理“empty”相关任务"
+        );
+        let long = "word ".repeat(100);
+        let clipped = localized_router_child_summary("long", &long);
+        assert_eq!(clipped.chars().count(), 161);
+        assert!(clipped.ends_with('…'));
+        // What has an answer says it, and Chinese stays the author's own.
+        assert_eq!(
+            localized_router_child_summary("design-taste-frontend", "Preview pages."),
+            "用于界面设计、前端实现与体验优化"
+        );
+        assert_eq!(
+            localized_router_child_summary("x", "用于润色。"),
+            "用于润色"
+        );
+    }
+
+    #[test]
+    fn a_parents_line_lists_what_most_of_its_children_do() {
+        let children = [
+            labelled_child("rdkit", "Cheminformatics toolkit."),
+            labelled_child("figure-spec", ""),
+            labelled_child("chembl-database", ""),
+            labelled_child("kegg-database", ""),
+            // A second copy of one skill is still one skill.
+            labelled_child("figure-spec", ""),
+            labelled_child("FIGURE_SPEC", ""),
+        ];
+        assert_eq!(router_capability_summary(&children), "数据分析、科研绘图");
+        assert_eq!(
+            router_capability_summary(&[labelled_child("humanizer", "Rewrites text.")]),
+            "humanizer"
+        );
+        assert_eq!(
+            router_capability_summary(&[labelled_child(
+                "a-rather-long-skill-name",
+                "Rewrites text."
+            )]),
+            "a rather long sk…"
+        );
+        // Names that clip to the same words say them once.
+        assert_eq!(
+            router_capability_summary(&[
+                labelled_child("planning-with-files-zh", "Plans."),
+                labelled_child("planning-with-files-ko", "Plans."),
+            ]),
+            "planning with fi…"
+        );
+        assert_eq!(router_capability_summary(&[]), "自动选择能力");
+    }
+
     #[test]
     fn generated_router_hub_skill_resolves_to_original_source() {
         let mut source_ids = HashMap::new();
@@ -27782,6 +28071,35 @@ mod tests {
         let entry = sources.join(ROUTER_HUB_FOLDER).join("writer");
         let body = fs::read_to_string(entry.join("SKILL.md")).unwrap();
         assert!(body.contains("[PROMPT] an example title"), "kept: {body}");
+        let sources_root = sources.canonicalize().unwrap();
+        assert!(delivery_manifest_is_valid(
+            &entry,
+            Some(sources_root.as_path())
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_description_that_mentions_the_heading_does_not_end_the_generated_part() {
+        let (root, sources) = router_fixture("router-heading-words");
+        let description = format!("Explains the words {ORIGINAL_PARENT_HEADING} to readers.");
+        write_router_skill(
+            &sources.join("explainer"),
+            "explainer",
+            &description,
+            "Body.",
+        );
+        plan_or_write_router_hubs(&root, true, true).unwrap();
+        let entry = sources.join(ROUTER_HUB_FOLDER).join("explainer");
+        let body = fs::read_to_string(entry.join("SKILL.md")).unwrap();
+        assert!(
+            body.lines().any(|line| {
+                line.contains(CHILD_SKILL_MARKER)
+                    && line.contains(ORIGINAL_PARENT_HEADING)
+                    && line.contains("文件：")
+            }),
+            "the child's line quotes its author: {body}"
+        );
         let sources_root = sources.canonicalize().unwrap();
         assert!(delivery_manifest_is_valid(
             &entry,

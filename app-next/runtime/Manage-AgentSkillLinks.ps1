@@ -607,11 +607,13 @@ function Sync-TargetSkillDirectory(
       if ($body.Contains('[ROUTER-HUB]')) {
         $declaredCount = 0
         # Only the generated part: a pack's own text below it may show such lines as examples.
-        $generatedPart = ($body -split 'Original parent Skill content preserved from source:', 2)[0]
+        # The heading has a line of its own, and a line's own file comes last, because a child's
+        # line can quote its author, who may mention either.
+        $generatedPart = ($body -split '(?m)^Original parent Skill content preserved from source:\s*$', 2)[0]
         $itemPattern = if ($generatedPart -match '(?m)^# ◈ 提示词入口 · ') { '^\s*-\s+\[PROMPT\]' } else { '^\s*-\s+\[CHILD-SKILL\]' }
         foreach ($line in ($generatedPart -split "`r?`n")) {
           if ($line -notmatch $itemPattern) { continue }
-          $match = [regex]::Match($line, '文件：`([^`]+)`')
+          $match = [regex]::Match($line, '文件：`([^`]+)`', [System.Text.RegularExpressions.RegexOptions]::RightToLeft)
           if (-not $match.Success) { $problem = '父 Skill 子项声明格式无效'; break }
           $declaredCount++
           $declaredPath = [string]$match.Groups[1].Value
