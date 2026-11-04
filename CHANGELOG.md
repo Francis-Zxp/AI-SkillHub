@@ -8,6 +8,7 @@ All notable changes to AI SkillHub are documented here.
 - Prompts: search and copy a single prompt from anywhere with Ctrl+Shift+P, or turn on an entry to call it as `/prompt-<name>` in your AI tools. It only runs when you call it, and a source with no recognisable prompts gets no entry.
 - Antigravity 2.x sees your skills: real folders plus a declaration in its `skills.json`. SkillHub adds and removes only its own entry there. Antigravity reads skills at startup, so restart it after a change; SkillHub now tells you when.
 - A source whose upstream rewrote its history updates again, when it is certain that nobody committed locally. The change still passes the security scan, and the old version is kept.
+- What a skill is for now comes from its name and the first sentence of its description, matched as whole words. A frontend skill is no longer described as reviewing papers because its text mentions a "preview". When nothing fits, the skill keeps its author's own words instead of a wrong label, in the app and in the parent entries.
 - Fixed: a single pack's switch could rewrite its parent entry with worse names; content from a zip could be published before it was scanned; a removed zip's skills stayed published; one badly named skill folder could stop a whole sync; a GitHub rate limit showed as a failure; a refresh of GitHub stats held up your switches; old Prompt launchers ignored their source's security review.
 
 ## 3.3.1 — Uninstalled tools stay quiet, honest call names, safer re-adds and updates (local candidate, 2026-10-22)
