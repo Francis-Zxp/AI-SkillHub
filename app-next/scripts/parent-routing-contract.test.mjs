@@ -78,6 +78,5 @@ test("Codex Claude and Antigravity use the same curated per-entry delivery", () 
   assert.match(links, /父 Skill 子项文件不可读/);
   assert.match(links, /Test-UnderRoot \$resolvedChild \$SourceRoot/);
   assert.match(links, /if \(\$recipientFailures\.Count -gt 0\)/);
-  assert.match(rust, /routed-via-parent/);
   assert.match(rust, /Some\(GeneratedAgentSkillDependency::Skill \{ \.\. \}\) => false/);
 });

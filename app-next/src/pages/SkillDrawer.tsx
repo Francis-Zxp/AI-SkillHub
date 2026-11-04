@@ -333,7 +333,7 @@ function OverviewTab({
 
   return (
     <div className="drawer-section-stack" data-testid="drawer-overview">
-      {row.kind === "prompt" && row.source && <PromptPanel onCreated={onReloadLibrary} sourceId={row.source.id} />}
+      {row.kind === "prompt" && row.source && <PromptPanel sourceId={row.source.id} />}
       {reason === "security-review" && row.source && (
         <section className="drawer-notice warn">
           <Icon name="shield" />
@@ -379,7 +379,7 @@ function OverviewTab({
           <strong>{t("v33.syncTargets")}</strong>
           {paused && <span className="chip"><Icon name="pause" /> {t("sync.paused")}</span>}
         </header>
-        {row.kind === "prompt" ? (
+        {row.kind === "prompt" && reason === "prompt-only" ? (
           <p className="muted">{t("v33.promptNotSynced")}</p>
         ) : managed.length === 0 ? (
           <p className="muted">{t("v33.noManagedTools")}</p>

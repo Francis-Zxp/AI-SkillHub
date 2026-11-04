@@ -1362,6 +1362,10 @@ async function dispatch(command: string, args: Record<string, unknown>): Promise
       const ticket = current.paused ? null : request("full", "unpause");
       return { paused: current.paused, onboarding: current.onboarding, jobId: ticket?.jobId ?? null };
     }
+    case "list_prompt_items":
+    case "read_prompt_item":
+    case "set_prompt_entry":
+      return (command === "list_prompt_items" ? [] : command === "read_prompt_item" ? "" : { jobId: 0 }) as never;
     case "set_skill_target":
       return setTargets([{ unitId: String(args.unitId), agentId: args.agentId as AgentId, enabled: Boolean(args.enabled) }]);
     case "set_skill_targets_batch":

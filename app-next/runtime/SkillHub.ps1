@@ -227,26 +227,67 @@ if (-not [string]::IsNullOrWhiteSpace([string]$env:AI_SKILLHUB_UNCHANGED_REPOS))
 function New-GitResult([int]$ExitCode, [string]$Stdout, [string]$Stderr) {
   return [PSCustomObject]@{ Label = ''; ExitCode = $ExitCode; TimedOut = $false; Stdout = $Stdout; Stderr = $Stderr }
 }
-function Invoke-SourceUpdate([string]$RepoPath, [string]$Label, [int]$TimeoutMilliseconds) {
+# One gated step, within the update window every other Git command shares, leaving what
+# the sources still to come were promised.
+function Invoke-GatedGitStep([string[]]$Arguments, [string]$Label, [double]$ReservedAfterSeconds) {
+  $timeout = Get-BoundedGitCommandTimeoutMilliseconds 15 $ReservedAfterSeconds
+  if ($timeout -lt 1) {
+    $result = New-GitResult 1 '' 'Git update budget exhausted.'
+    $result.TimedOut = $true
+    return $result
+  }
+  return Invoke-GitCommandWithTimeout $Arguments $Label $timeout
+}
+
+# A branch off its upstream's history: the upstream rewrote it, or somebody committed here.
+# A HEAD the remote-tracking branch itself once pointed at came from upstream, whatever else
+# happened; its log records each value it held, and the fetch just now recorded the last.
+# Anything less than that proof counts as somebody having committed: moving the branch
+# would take those commits out of it.
+function Test-HeadCameFromUpstream([string]$RepoPath, [string]$Label, [string]$Head, [double]$ReservedAfterSeconds) {
+  $tracking = Invoke-GatedGitStep @('-C', $RepoPath, 'rev-parse', '--symbolic-full-name', '@{upstream}') $Label $ReservedAfterSeconds
+  if ($tracking.ExitCode -ne 0) { return $false }
+  $logPath = Join-Path (Join-Path $RepoPath '.git\logs') ($tracking.Stdout.Trim() -replace '/', '\')
+  if (-not (Test-Path -LiteralPath $logPath -PathType Leaf)) { return $false }
+  try {
+    foreach ($line in [IO.File]::ReadLines($logPath)) {
+      $values = $line.Split(' ', 3)
+      if ($values.Count -ge 2 -and ($values[0] -eq $Head -or $values[1] -eq $Head)) { return $true }
+    }
+  } catch {
+    return $false
+  }
+  return $false
+}
+
+function Invoke-SourceUpdate([string]$RepoPath, [string]$Label, [int]$TimeoutMilliseconds, [double]$ReservedAfterSeconds = 0) {
   if (-not $GatedUpdates) {
     return Invoke-GitCommandWithTimeout @('-C', $RepoPath, 'pull', '--ff-only') $Label $TimeoutMilliseconds
   }
   $fetch = Invoke-GitCommandWithTimeout @('-C', $RepoPath, 'fetch', '--quiet') $Label $TimeoutMilliseconds
   if ($fetch.ExitCode -ne 0) { return $fetch }
-  $head = Invoke-GitCommandWithTimeout @('-C', $RepoPath, 'rev-parse', '--verify', 'HEAD') $Label 15000
-  $upstream = Invoke-GitCommandWithTimeout @('-C', $RepoPath, 'rev-parse', '--verify', '@{upstream}') $Label 15000
+  $head = Invoke-GatedGitStep @('-C', $RepoPath, 'rev-parse', '--verify', 'HEAD') $Label $ReservedAfterSeconds
+  if ($head.TimedOut) { return $head }
+  $upstream = Invoke-GatedGitStep @('-C', $RepoPath, 'rev-parse', '--verify', '@{upstream}') $Label $ReservedAfterSeconds
+  if ($upstream.TimedOut) { return $upstream }
   if ($head.ExitCode -ne 0 -or $upstream.ExitCode -ne 0) {
     return New-GitResult 1 '' 'No upstream branch to update from.'
   }
   $from = $head.Stdout.Trim()
   $to = $upstream.Stdout.Trim()
   if ($from -eq $to) { return New-GitResult 0 'Already up to date.' '' }
-  $ancestor = Invoke-GitCommandWithTimeout @('-C', $RepoPath, 'merge-base', '--is-ancestor', $from, $to) $Label 15000
+  $range = $from.Substring(0, [Math]::Min(8, $from.Length)) + '..' + $to.Substring(0, [Math]::Min(8, $to.Length))
+  $ancestor = Invoke-GatedGitStep @('-C', $RepoPath, 'merge-base', '--is-ancestor', $from, $to) $Label $ReservedAfterSeconds
+  if ($ancestor.TimedOut) { return $ancestor }
   if ($ancestor.ExitCode -ne 0) {
-    return New-GitResult 1 '' 'Not possible to fast-forward.'
+    if ($ancestor.ExitCode -ne 1 -or -not (Test-HeadCameFromUpstream $RepoPath $Label $from $ReservedAfterSeconds)) {
+      return New-GitResult 1 '' 'Not possible to fast-forward: this copy has commits that did not come from upstream.'
+    }
+    $PendingFastForwards.Add([PSCustomObject]@{ name = $Label; path = $RepoPath; from = $from; to = $to; rewritten = $true }) | Out-Null
+    return New-GitResult 0 ('Upstream rewrote its history. Fetched ' + $range + '; applied after the security scan.') ''
   }
   $PendingFastForwards.Add([PSCustomObject]@{ name = $Label; path = $RepoPath; from = $from; to = $to }) | Out-Null
-  return New-GitResult 0 ('Fetched ' + $from.Substring(0, [Math]::Min(8, $from.Length)) + '..' + $to.Substring(0, [Math]::Min(8, $to.Length)) + '; applied after the security scan.') ''
+  return New-GitResult 0 ('Fetched ' + $range + '; applied after the security scan.') ''
 }
 
 function Invoke-GitCommandWithTimeout([string[]]$Arguments, [string]$Label, [int]$TimeoutMilliseconds) {
@@ -1495,7 +1536,7 @@ foreach ($repo in $ConfiguredRepositoriesForUpdate) {
         Add-RepoUpdateLog ([string]$repo.name) 'pull' 'skipped' 'Git update budget exhausted; deferred by the persistent rotation.'
         continue
       }
-      $gitResult = Invoke-SourceUpdate $target ([string]$repo.name) $pullTimeout
+      $gitResult = Invoke-SourceUpdate $target ([string]$repo.name) $pullTimeout $ManualGitUpdateReserveSeconds
       if ($gitResult.ExitCode -eq 0) {
         Add-RepoUpdateLog ([string]$repo.name) 'pull' 'ok' (($gitResult.Stdout + ' ' + $gitResult.Stderr).Trim())
       } elseif ($gitResult.TimedOut) {

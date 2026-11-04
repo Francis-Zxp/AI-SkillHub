@@ -12,6 +12,7 @@ import type {
   DeliveryControlState,
   DeliveryDepth,
   DeliveryJobStatus,
+  PromptSourceItems,
   DeliveryJobTicket,
   InstallSkillSourceRequest,
   InstallSkillSourceResult,
@@ -86,6 +87,23 @@ export async function getSkillDeliveryState(): Promise<SkillDeliveryState> {
 export async function listSkillAgents(): Promise<SkillAgentList> {
   if (!desktop()) return preview("list_skill_agents");
   return wrap(invoke<SkillAgentList>("list_skill_agents"));
+}
+
+/* ---------- prompts ---------- */
+
+export async function listPromptItems(): Promise<PromptSourceItems[]> {
+  if (!desktop()) return preview("list_prompt_items");
+  return wrap(invoke<PromptSourceItems[]>("list_prompt_items"));
+}
+
+export async function readPromptItem(sourceId: string, itemId: string): Promise<string> {
+  if (!desktop()) return preview("read_prompt_item", { sourceId, itemId });
+  return wrap(invoke<string>("read_prompt_item", { sourceId, itemId }));
+}
+
+export async function setPromptEntry(sourceId: string, enabled: boolean): Promise<{ jobId: number }> {
+  if (!desktop()) return preview("set_prompt_entry", { sourceId, enabled });
+  return wrap(invoke<{ jobId: number }>("set_prompt_entry", { sourceId, enabled }));
 }
 
 /* ---------- takeover, pause, targets ---------- */

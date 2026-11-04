@@ -264,6 +264,32 @@ try {
   Assert-True (@(Get-ChildItem -LiteralPath $antigravity -Force).Count -eq 0) '(h) the script writes nothing into the folder'
   Assert-True ((Recipient $report 'antigravity').outcome -eq 'partial') '(h) entries Rust did not write are reported, not created'
 
+  # (i) A generated prompt entry passes the check after linking, on the same rules as a
+  # parent: its files must exist under the sources folder.
+  $promptEntry = Join-Path $sources 'AI-SkillHub-local-routers\prompt-demo'
+  New-Item -ItemType Directory -Force -Path (Join-Path $promptEntry 'prompts') | Out-Null
+  [IO.File]::WriteAllText((Join-Path $promptEntry 'prompts\one.md'), 'do this', [Text.UTF8Encoding]::new($false))
+  $promptFile = (Join-Path $promptEntry 'prompts\one.md') -replace '\\', '/'
+  # Written by code point: this test file is not read as UTF-8 by every PowerShell.
+  $fileLabel = -join ([char]0x6587, [char]0x4EF6, [char]0xFF1A)
+  $promptHeading = '# ' + (-join ([char]0x25C8, ' ', [char]0x63D0, [char]0x793A, [char]0x8BCD, [char]0x5165, [char]0x53E3, ' ', [char]0x00B7))
+  $promptBody = "---`nname: prompt-demo`ndescription: `"prompts`"`ndisable-model-invocation: true`n---`n`n<!-- [ROUTER-HUB] -->`n`n$promptHeading demo`n`n- [PROMPT] ``one`` - one $fileLabel``$promptFile```n"
+  $linkedEntry = Join-Path $shared 'prompt-demo'
+  New-Item -ItemType Junction -Path $linkedEntry -Target $promptEntry | Out-Null
+  [IO.File]::WriteAllText((Join-Path $promptEntry 'SKILL.md'), $promptBody, [Text.UTF8Encoding]::new($false))
+  $report = Invoke-Targets @('prompt-demo') @(
+    [PSCustomObject]@{ id = 'claude'; action = 'deliver'; path = $claude; names = @('prompt-demo') }
+  ) $presence
+  $row = @((Recipient $report 'claude').entries | Where-Object name -eq 'prompt-demo')[0]
+  Assert-True ($row.state -eq 'linked') "(i) the entry is linked, not refused: $($row.state) $($row.detail)"
+  [IO.Directory]::Delete((Join-Path $claude 'prompt-demo'), $false)
+  [IO.File]::WriteAllText((Join-Path $promptEntry 'SKILL.md'), ($promptBody -replace [regex]::Escape($promptFile), 'C:/outside/one.md'), [Text.UTF8Encoding]::new($false))
+  $report = Invoke-Targets @('prompt-demo') @(
+    [PSCustomObject]@{ id = 'claude'; action = 'deliver'; path = $claude; names = @('prompt-demo') }
+  ) $presence
+  $row = @((Recipient $report 'claude').entries | Where-Object name -eq 'prompt-demo')[0]
+  Assert-True ($row.state -eq 'invalid-manifest') "(i) a file outside the sources is refused: $($row.state)"
+
   Write-Output 'PASS: (a) per-recipient names, (b) release only managed links, (c) conflicts preserved without backup, (d) fail-closed policy, (e) Cursor/Gemini presence + read-back, (f) per-recipient failure with exit 0, (g) legacy mode unchanged.'
 } finally {
   foreach ($key in $previous.Keys) { [Environment]::SetEnvironmentVariable($key, $previous[$key], 'Process') }

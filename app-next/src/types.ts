@@ -17,7 +17,6 @@ export type LegacySnapshot = {
   skills: SkillCard[];
   sources: SourceCard[];
   agents: AgentCard[];
-  agentSkillStatuses: AgentSkillStatusCard[];
   agentAdapters: AgentAdapterCard[];
   agentDoctors: AgentDoctorCard[];
   adapterSafetyChecks: AdapterSafetyCheckCard[];
@@ -54,7 +53,6 @@ export type LegacySnapshot = {
 
 export type RuntimeSnapshotHydration = Pick<
   LegacySnapshot,
-  | "agentSkillStatuses"
   | "agentDoctors"
   | "sourceGovernance"
   | "operationRunners"
@@ -397,18 +395,6 @@ export type AgentCard = {
   managed: boolean;
   enabled: boolean;
   skillCount: number;
-};
-
-export type AgentSkillStatusCard = {
-  id: string;
-  agentId: string;
-  agentName: string;
-  skillName: string;
-  skillFolderName: string;
-  status: "installed" | "missing" | "agent-missing" | "agent-disabled" | "skill-disabled" | "invalid-manifest" | string;
-  expectedPath: string;
-  targetPath: string;
-  summary: string;
 };
 
 export type AgentAdapterCard = {
@@ -1041,6 +1027,25 @@ export type TargetMutationResult = {
   rejected: TargetRejection[];
   jobId: number | null;
 };
+/** One prompt inside a Prompt source. */
+export type PromptItem = {
+  id: string;
+  title: string;
+  kind: "section" | "file" | "reference";
+  relativePath: string;
+  line: number;
+  preview: string;
+};
+export type PromptSourceItems = {
+  sourceId: string;
+  sourceName: string;
+  /** The name to type in an AI tool: what it is, or would be once turned on. */
+  entryName: string;
+  entryEnabled: boolean;
+  needsReview: boolean;
+  items: PromptItem[];
+};
+
 export type TakeoverResult = {
   agents: SkillAgent[];
   linkedAgentIds: AgentId[];

@@ -2,6 +2,7 @@
 // only travels on cold error paths to the UI; boxing it would add noise, not speed.
 #![allow(clippy::result_large_err)]
 
+mod active_catalog;
 mod adapter_doctor;
 mod antigravity_config;
 mod client_installation;
@@ -25,7 +26,7 @@ mod mcp_templates;
 mod memory_saver;
 mod metadata;
 mod migration_v4;
-mod prompt_launcher;
+mod prompt_items;
 mod prompt_library;
 mod security_scan;
 mod shared_skill_catalog;
@@ -120,7 +121,6 @@ struct LegacySnapshot {
     skills: Vec<SkillCard>,
     sources: Vec<SourceCard>,
     agents: Vec<AgentCard>,
-    agent_skill_statuses: Vec<AgentSkillStatusCard>,
     agent_adapters: Vec<AgentAdapterCard>,
     agent_doctors: Vec<adapter_doctor::AgentDoctorCard>,
     adapter_safety_checks: Vec<AdapterSafetyCheckCard>,
@@ -159,7 +159,6 @@ struct LegacySnapshot {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RuntimeSnapshotHydration {
-    agent_skill_statuses: Vec<AgentSkillStatusCard>,
     agent_doctors: Vec<adapter_doctor::AgentDoctorCard>,
     source_governance: Vec<source_governance::SourceGovernanceCard>,
     operation_runners: Vec<OperationRunnerCard>,
@@ -269,6 +268,7 @@ struct SkillConflictChoiceState {
 /// Mark string used in SKILL.md frontmatter to identify a parent / hub Skill.
 const ROUTER_HUB_MARKER: &str = "[ROUTER-HUB]";
 const CHILD_SKILL_MARKER: &str = "[CHILD-SKILL]";
+const ORIGINAL_PARENT_HEADING: &str = "Original parent Skill content preserved from source:";
 const CONFLICT_DISPATCHER_MARKER: &str = "[CONFLICT-DISPATCHER]";
 /// Folder under app-next/data/github_sources/ where AI SkillHub writes generated parent SKILL.md files.
 /// The folder name lives OUTSIDE the upstream author's repository, per skill-router-standard.md rule 1.
@@ -703,20 +703,6 @@ struct AgentCard {
     managed: bool,
     enabled: bool,
     skill_count: usize,
-}
-
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-struct AgentSkillStatusCard {
-    id: String,
-    agent_id: String,
-    agent_name: String,
-    skill_name: String,
-    skill_folder_name: String,
-    status: String,
-    expected_path: String,
-    target_path: String,
-    summary: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -1204,6 +1190,7 @@ struct SourceConfig {
     mode: String,
     category_id: String,
     note: String,
+    skill_paths: Vec<String>,
 }
 
 #[derive(Default)]
@@ -1686,7 +1673,6 @@ fn scan_index_under_write_guard(rehydrate: bool) -> Result<LegacySnapshot, Strin
         skills,
         sources,
         agents,
-        agent_skill_statuses: Vec::new(),
         agent_adapters,
         agent_doctors,
         adapter_safety_checks,
@@ -1739,8 +1725,6 @@ fn scan_index_under_write_guard(rehydrate: bool) -> Result<LegacySnapshot, Strin
         let enabled_state = load_enabled_state(&connection);
         apply_enabled_state(&mut snapshot, &enabled_state);
     }
-    snapshot.agent_skill_statuses =
-        derive_agent_skill_statuses(&root, &snapshot.skills, &snapshot.agents);
     snapshot.backup_targets = derive_backup_targets(&root, &snapshot.agent_adapters);
     snapshot.backup_dry_run = derive_backup_dry_run(&snapshot.backup_targets);
     snapshot.restore_dry_run = derive_restore_dry_run(&snapshot.backup_targets);
@@ -1793,8 +1777,6 @@ fn scan_index_under_write_guard(rehydrate: bool) -> Result<LegacySnapshot, Strin
             &snapshot.skills,
             &read_skill_conflict_choice_state(&connection).unwrap_or_default(),
         );
-        snapshot.agent_skill_statuses =
-            derive_agent_skill_statuses(&root, &snapshot.skills, &snapshot.agents);
         snapshot.snapshots = read_indexed_snapshots(&connection).unwrap_or_default();
         snapshot.backup_targets = read_indexed_backup_targets(&connection).unwrap_or_default();
         snapshot.backup_dry_run = read_indexed_backup_dry_run(&connection).unwrap_or_default();
@@ -1885,10 +1867,7 @@ fn hydrate_runtime_snapshot_blocking() -> Result<RuntimeSnapshotHydration, Strin
         return Err("本地索引尚未就绪；运行态补充已跳过，未触发重新扫描。".to_string());
     }
     let connection = open_index_database(&root)?;
-    let skills = read_indexed_skills(&connection)?;
     let sources = read_indexed_sources(&connection)?;
-    let agents = read_indexed_agents(&connection)?;
-    let agent_skill_statuses = derive_agent_skill_statuses(&root, &skills, &agents);
     let agent_adapters = read_indexed_agent_adapters(&connection)?;
     let diagnostics_json = read_json(&diagnostics_file(&root));
     let agent_doctors = derive_agent_doctors(diagnostics_json.as_ref(), &agent_adapters);
@@ -1922,7 +1901,6 @@ fn hydrate_runtime_snapshot_blocking() -> Result<RuntimeSnapshotHydration, Strin
     );
 
     Ok(RuntimeSnapshotHydration {
-        agent_skill_statuses,
         agent_doctors,
         source_governance,
         operation_runners,
@@ -2061,7 +2039,11 @@ fn run_skillhub_sync_blocking(
             .map_err(|error| format!("Cannot serialize probe result: {error}"))?,
     )
     .map_err(|error| format!("Cannot write probe result: {error}"))?;
-    let script_result = run_skillhub_script_gated(&root, &pending_path, &unchanged_path);
+    let script_result = if update_needs_no_script(&root, &connection, &unchanged)? {
+        write_all_unchanged_report(&root, &unchanged)
+    } else {
+        run_skillhub_script_gated(&root, &pending_path, &unchanged_path)
+    };
     let _ = fs::remove_file(&unchanged_path);
     script_result?;
     stage_timing::mark("update-script");
@@ -2124,6 +2106,72 @@ fn run_skillhub_sync_blocking(
         return read_snapshot_from_database(&root, &connection);
     }
     reconcile_agent_skill_delivery(&root, &connection, false, false)
+}
+
+/// True when every source is a plain clone already at its remote ref: nothing to fetch,
+/// clone, or report as pinned. The script's only job then is writing that down.
+fn update_needs_no_script(
+    root: &Path,
+    connection: &Connection,
+    unchanged: &[String],
+) -> Result<bool, String> {
+    let config = read_json(&skillhub_config_file(root));
+    let configured = config
+        .as_ref()
+        .and_then(|config| config.get("repositories"))
+        .and_then(Value::as_array)
+        .is_some_and(|repositories| !repositories.is_empty());
+    if configured || !source_governance::pinned_folders(connection)?.is_empty() {
+        return Ok(false);
+    }
+    let unchanged = unchanged
+        .iter()
+        .map(|name| name.to_lowercase())
+        .collect::<HashSet<_>>();
+    let Ok(entries) = fs::read_dir(managed_sources_dir(root)) else {
+        return Ok(false);
+    };
+    Ok(entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.file_name().to_string_lossy().to_lowercase())
+        .filter(|name| !name.eq_ignore_ascii_case(ROUTER_HUB_FOLDER))
+        .all(|name| unchanged.contains(&name)))
+}
+
+fn write_all_unchanged_report(root: &Path, unchanged: &[String]) -> Result<(), String> {
+    let reports = reports_dir(root);
+    let path = reports.join("last-sync.json");
+    let active_skills = read_json(&path)
+        .and_then(|last| last.get("activeSkills").and_then(Value::as_u64))
+        .unwrap_or_default();
+    let repositories = unchanged
+        .iter()
+        .map(|name| {
+            serde_json::json!({
+                "Repository": name,
+                "Action": "pull",
+                "Status": "ok",
+                "Message": "Already up to date.",
+            })
+        })
+        .collect::<Vec<_>>();
+    let body = serde_json::to_string_pretty(&serde_json::json!({
+        "schemaVersion": 1,
+        "generatedAt": sparse_scope::now_utc(),
+        "status": "ok",
+        "total": repositories.len(),
+        "succeeded": repositories.len(),
+        "failed": 0,
+        "skipped": 0,
+        "activeSkills": active_skills,
+        "timings": [],
+        "repositories": repositories,
+    }))
+    .map_err(|error| format!("Cannot serialize the update report: {error}"))?;
+    fs::create_dir_all(&reports)
+        .and_then(|_| fs::write(&path, body))
+        .map_err(|error| format!("Cannot write the update report: {error}"))
 }
 
 /// A folder in `sources/` the index does not know (a clone the script just made,
@@ -2197,7 +2245,7 @@ fn rescan_updated_sources(
         .map_err(|error| format!("Cannot read sources: {error}"))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("Cannot decode sources: {error}"))?;
-    let mut rescanned = Vec::new();
+    let mut updated = Vec::new();
     for (source_id, local_path) in sources {
         let path = PathBuf::from(local_path.trim());
         let folder = path
@@ -2214,7 +2262,14 @@ fn rescan_updated_sources(
         {
             continue;
         }
-        match security_scan::scan_source_tree(&path) {
+        updated.push((source_id, path));
+    }
+    let scanned = parallel_map(updated, |(source_id, path)| {
+        (source_id, security_scan::scan_source_tree(&path))
+    });
+    let mut rescanned = Vec::new();
+    for (source_id, scan) in scanned {
+        match scan {
             Ok(report) => record_scan_report(connection, &source_id, &report)?,
             Err(_) => source_governance::record_failed_scan(connection, &source_id)?,
         }
@@ -2550,9 +2605,9 @@ fn reconcile_agent_skill_delivery(
     }
 }
 
-/// The `full` depth (§3.4): routers → dispatchers → `SkillHub.ps1 -NoPull` →
-/// scan → link step → health → fingerprint. Routers, the script and the scan
-/// only touch SkillHub-owned UserData, so they also run while blocked (§3.6).
+/// The `full` depth (§3.4): zip packages → routers → dispatchers → active catalog →
+/// scan → link step → health → fingerprint. Routers, the catalog and the scan only
+/// touch SkillHub-owned UserData, so they also run while blocked (§3.6).
 fn reconcile_agent_skill_delivery_run(
     root: &Path,
     audit_connection: &Connection,
@@ -2564,15 +2619,148 @@ fn reconcile_agent_skill_delivery_run(
     // ever being paired with stale dispatchers, active links, or an old
     // transaction snapshot.
     stage_timing::mark("before-rebuild");
+    refresh_zip_packages(root, audit_connection)?;
+    stage_timing::mark("zip-packages");
     write_disabled_child_skills(root, audit_connection)?;
     let report = plan_or_write_router_hubs(root, true, true)?;
-    let _ = record_router_hub_audit(audit_connection, &report);
+    if report.written_count > 0 {
+        let _ = record_router_hub_audit(audit_connection, &report);
+    }
     stage_timing::mark("routers");
     sync_skill_conflict_dispatchers(root, audit_connection)?;
     stage_timing::mark("dispatchers");
-    run_skillhub_script_no_pull(root)?;
-    stage_timing::mark("script-no-pull");
+    publish_active_catalog(root, &report)?;
+    stage_timing::mark("active-catalog");
     finalize_agent_skill_delivery_run(root, refresh_diagnostics)
+}
+
+/// One junction per generated parent, and the record the index reads them from.
+fn publish_active_catalog(root: &Path, report: &RouterHubReport) -> Result<(), String> {
+    let routers_root = active_sources_dir(root).join(ROUTER_HUB_FOLDER);
+    let entries = report
+        .plans
+        .iter()
+        .filter(|plan| !plan.router_skill_name.is_empty())
+        .map(|plan| {
+            let target = routers_root.join(&plan.router_skill_name);
+            active_catalog::CatalogEntry {
+                skill: plan.router_skill_name.clone(),
+                repo: plan.collection_name.clone(),
+                description: read_skill_description(&target),
+                target,
+            }
+        })
+        .collect::<Vec<_>>();
+    let state = private_state_dir(root);
+    active_catalog::publish(
+        &active_catalog::CatalogPaths {
+            skills_root: active_skills_dir(root),
+            sources_root: active_sources_dir(root),
+            archive_root: state.join("archives").join(format!(
+                "replaced_active_skill_copies_{}",
+                unix_timestamp_string()
+            )),
+            state_file: state.join("sync-state").join("managed-links.json"),
+        },
+        &entries,
+    )?;
+    // Status only: a report that cannot be written must not undo a finished publish.
+    let _ =
+        active_catalog::write_sync_report(&reports_dir(root), &entries, &sparse_scope::now_utc());
+    Ok(())
+}
+
+/// Sources with no skill of their own whose zips changed. What a zip brings is checked
+/// before anything can read it, as with an update (I-5): it waits beside the live files,
+/// clean content goes in, and content that needs a review goes in only after the pack
+/// has left every AI tool. A failed check or withdrawal keeps the old files for a later
+/// rebuild.
+fn refresh_zip_packages(root: &Path, connection: &Connection) -> Result<(), String> {
+    let discovery = RouterDiscovery::load(root);
+    let Ok(entries) = fs::read_dir(active_sources_dir(root)) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let folder = entry.file_name().to_string_lossy().to_string();
+        if folder == ROUTER_HUB_FOLDER || folder.starts_with('.') || !discovery.walks(&folder) {
+            continue;
+        }
+        let repo = entry.path();
+        if active_catalog::has_native_skill(&repo) {
+            continue;
+        }
+        let Some(refresh) = active_catalog::plan_zip_refresh(&repo) else {
+            continue;
+        };
+        let brought_content = refresh.brings_content();
+        if !brought_content || zip_content_may_land(root, connection, &folder, &refresh) {
+            refresh.apply()?;
+            // What is on disk now, under the paths it will keep.
+            let source_id = stable_id("source", &folder);
+            if brought_content && source_local_path(connection, &source_id).is_some() {
+                match security_scan::scan_source_tree(&repo) {
+                    Ok(report) => record_scan_report(connection, &source_id, &report)?,
+                    Err(_) => source_governance::record_failed_scan(connection, &source_id)?,
+                }
+            }
+        } else {
+            refresh.discard();
+        }
+    }
+    Ok(())
+}
+
+fn zip_content_may_land(
+    root: &Path,
+    connection: &Connection,
+    folder: &str,
+    refresh: &active_catalog::ZipRefresh,
+) -> bool {
+    let source_id = stable_id("source", folder);
+    // Not indexed yet: its first scan runs before the link step that could deliver it.
+    if source_local_path(connection, &source_id).is_none() {
+        return true;
+    }
+    let mut needs_review = None;
+    for staged in refresh.staged_folders() {
+        let Ok(report) = security_scan::scan_source_tree(staged) else {
+            return false;
+        };
+        let status = skill_source::probe_security(
+            &report.status,
+            report.scanned_files,
+            &report.findings,
+            &report.blocking_reasons,
+        )
+        .status;
+        if status == "blocked" {
+            return false;
+        }
+        if status != "passed" && needs_review.is_none() {
+            needs_review = Some(report);
+        }
+    }
+    let Some(report) = needs_review else {
+        return true;
+    };
+    let Ok(previous) = source_governance::read_security_record(connection, &source_id) else {
+        return false;
+    };
+    let withdrawn = record_scan_report(connection, &source_id, &report)
+        .and_then(|_| source_governance::require_fresh_review(connection, &source_id))
+        .is_ok()
+        && withdrawn_from_every_tool(run_agent_link_script(root, connection))
+        && sources_waiting_for_review(connection)
+            .unwrap_or_default()
+            .contains(&source_id);
+    if !withdrawn {
+        let _ =
+            source_governance::restore_security_record(connection, &source_id, previous.as_ref());
+    }
+    withdrawn
 }
 
 fn finalize_agent_skill_delivery_run(
@@ -2626,10 +2814,11 @@ fn read_back_delivery_targets(
     connection: &Connection,
 ) -> Result<Vec<skill_delivery::SkillTargetKey>, String> {
     let before = skill_delivery::read_targets(connection)?;
-    let recipients = delivery_recipient_states(connection)?;
+    let evidence = delivery_evidence(connection, true)?;
+    stage_timing::mark("read-back:detection");
     let allowlist = expected_agent_skill_allowlist(root, connection)?;
     let units = skill_delivery::read_delivery_units(root, connection, &allowlist)?;
-    let evidence = skill_delivery::Evidence::from_recipients(&recipients);
+    stage_timing::mark("read-back:units");
     skill_delivery::read_back(root, connection, &units, &evidence)?;
     let after = skill_delivery::read_targets(connection)?;
     Ok(after
@@ -2733,16 +2922,11 @@ fn read_disabled_child_skills(root: &Path) -> HashSet<String> {
         .unwrap_or_default()
 }
 
-fn run_skillhub_script_no_pull(root: &Path) -> Result<(), String> {
-    run_skillhub_script_with_options(root, true)
-}
-
 /// The full sync's script run: Git sources are fetched, not pulled, and the
 /// fast-forwards they could take are listed in `pending` for update_gate.
 fn run_skillhub_script_gated(root: &Path, pending: &Path, unchanged: &Path) -> Result<(), String> {
     run_skillhub_script_with_env(
         root,
-        false,
         &[
             ("AI_SKILLHUB_GATED_UPDATES", "1".to_string()),
             ("AI_SKILLHUB_UPDATE_ONLY", "1".to_string()),
@@ -2900,7 +3084,12 @@ fn gate_pending_fast_forwards(
         held.push((item, source_id, previous));
     }
     let move_branch = |item: &update_gate::PendingFastForward, outcome: &mut GateOutcome| {
-        match update_gate::fast_forward(&item.path, &item.from, &item.to) {
+        let landed = if item.rewritten {
+            update_gate::follow_rewritten_history(&item.path, &item.from, &item.to)
+        } else {
+            update_gate::fast_forward(&item.path, &item.from, &item.to)
+        };
+        match landed {
             Ok(()) => {
                 outcome.applied += 1;
                 true
@@ -2951,15 +3140,7 @@ fn gate_pending_fast_forwards(
 
 const SKILLHUB_SCRIPT_FAILED_PREFIX: &str = "同步未完成，但本地来源和未提交内容均未删除。";
 
-fn run_skillhub_script_with_options(root: &Path, no_pull: bool) -> Result<(), String> {
-    run_skillhub_script_with_env(root, no_pull, &[])
-}
-
-fn run_skillhub_script_with_env(
-    root: &Path,
-    no_pull: bool,
-    env: &[(&str, String)],
-) -> Result<(), String> {
+fn run_skillhub_script_with_env(root: &Path, env: &[(&str, String)]) -> Result<(), String> {
     let script = skillhub_script_file(root);
     if !script.exists() {
         return Err(format!("找不到同步脚本：{}", script.display()));
@@ -2970,9 +3151,6 @@ fn run_skillhub_script_with_env(
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script);
     configure_user_data_command(&mut command, root);
-    if no_pull {
-        command.arg("-NoPull");
-    }
     for (key, value) in env {
         command.env(key, value);
     }
@@ -3021,6 +3199,7 @@ fn run_agent_link_script(root: &Path, connection: &Connection) -> Result<Deliver
         return Err(format!("找不到 AI 工具链接脚本：{}", script.display()));
     }
 
+    stage_timing::mark("before-link-step");
     run_first_scans(connection)?;
     retry_failed_scans(connection)?;
     scan_new_unscanned_sources(connection)?;
@@ -3487,38 +3666,6 @@ fn collect_active_agent_skill_entries(
 
     active_entries.sort_by_key(|entry| entry.name.to_lowercase());
     Ok(active_entries)
-}
-
-fn active_agent_entry_names_for_skill(
-    skill: &SkillCard,
-    active_entries: &[ActiveAgentSkillEntry],
-) -> Vec<String> {
-    let direct_name = skill.folder_name.to_lowercase();
-    let identity = source_skill_identity_key(&skill.source, &skill.name);
-    let source_key = normalize_skill_lookup(&skill.source);
-    let mut names = active_entries
-        .iter()
-        .filter_map(|entry| {
-            let matches = match &entry.dependency {
-                Some(GeneratedAgentSkillDependency::Skill { source, skill }) => {
-                    source_skill_identity_key(source, skill) == identity
-                }
-                Some(GeneratedAgentSkillDependency::Source(source)) => {
-                    normalize_skill_lookup(source) == source_key
-                }
-                None => entry.name.eq_ignore_ascii_case(&direct_name),
-            };
-            matches.then(|| entry.name.clone())
-        })
-        .collect::<Vec<_>>();
-    names.sort_by_key(|name| {
-        (
-            !name.eq_ignore_ascii_case(&skill.folder_name),
-            name.to_lowercase(),
-        )
-    });
-    names.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
-    names
 }
 
 fn select_agent_skill_allowlist_entries(
@@ -4273,9 +4420,35 @@ fn delivery_manifest_is_valid(skill_dir: &Path, canonical_sources_root: Option<&
         .unwrap_or_else(|| name.clone());
     let collection_path = Path::new(&collection);
     let mut components = collection_path.components();
+    // Only the generated part counts: what a pack's own skill says below it is the author's
+    // text, and may well show such lines as examples.
+    let generated = raw
+        .split(ORIGINAL_PARENT_HEADING)
+        .next()
+        .unwrap_or(raw.as_str());
+    // A prompt entry's name is not derived from the folder alone: two sources may share
+    // a repository name. Everything else about it is held to the same rules.
+    let prompt_entry = generated
+        .lines()
+        .any(|line| line.starts_with(prompt_items::ENTRY_HEADING));
+    let item_marker = if prompt_entry {
+        prompt_items::PROMPT_LINE_MARKER
+    } else {
+        CHILD_SKILL_MARKER
+    };
+    let is_item_line = |line: &&str| {
+        line.trim_start()
+            .strip_prefix('-')
+            .is_some_and(|tail| tail.trim_start().starts_with(item_marker))
+    };
+    let name_fits = if prompt_entry {
+        name.starts_with(prompt_items::ENTRY_PREFIX)
+    } else {
+        router_hub_skill_name(&collection) == name
+    };
     if !matches!(components.next(), Some(Component::Normal(_)))
         || components.next().is_some()
-        || router_hub_skill_name(&collection) != name
+        || !name_fits
     {
         return false;
     }
@@ -4289,13 +4462,11 @@ fn delivery_manifest_is_valid(skill_dir: &Path, canonical_sources_root: Option<&
     if canonical_collection.parent() != Some(canonical_sources_root) {
         return false;
     }
+    // A section of a prompt source has no file of its own: its text sits beside the entry.
+    let own_folder = skill_dir.canonicalize().ok().filter(|_| prompt_entry);
     let mut child_count = 0usize;
-    for line in raw.lines().filter(|line| {
-        line.trim_start()
-            .strip_prefix('-')
-            .is_some_and(|tail| tail.trim_start().starts_with(CHILD_SKILL_MARKER))
-    }) {
-        let Some(tail) = line.split("来源文件：").nth(1) else {
+    for line in generated.lines().filter(is_item_line) {
+        let Some((_, tail)) = line.rsplit_once("文件：") else {
             return false;
         };
         let Some(start) = tail.find('`').map(|index| index + 1) else {
@@ -4315,8 +4486,12 @@ fn delivery_manifest_is_valid(skill_dir: &Path, canonical_sources_root: Option<&
         let Ok(canonical_child) = declared.canonicalize() else {
             return false;
         };
+        let inside = canonical_child.starts_with(&canonical_collection)
+            || own_folder
+                .as_ref()
+                .is_some_and(|folder| canonical_child.starts_with(folder));
         if external_skills::is_link(declared)
-            || !canonical_child.starts_with(&canonical_collection)
+            || !inside
             || !canonical_child.is_file()
             || fs::File::open(&canonical_child).is_err()
         {
@@ -6816,42 +6991,140 @@ fn load_prompt_invocation(
     prompt_library::build_prompt_invocation(&managed_sources_dir(&root), source, hosts)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PromptSourceItems {
+    source_id: String,
+    source_name: String,
+    /// The name to type in an AI tool: what it is, or would be once turned on.
+    entry_name: String,
+    entry_enabled: bool,
+    /// Waiting for a security review: the entry stays out of AI tools until then.
+    needs_review: bool,
+    items: Vec<prompt_items::PromptItem>,
+}
+
+fn read_prompt_source_items(
+    root: &Path,
+    connection: &Connection,
+) -> Result<Vec<PromptSourceItems>, String> {
+    let mut statement = connection
+        .prepare("SELECT id FROM sources WHERE LOWER(source_type) = 'prompt' ORDER BY name")
+        .map_err(|error| format!("Cannot prepare Prompt sources: {error}"))?;
+    let ids = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|error| format!("Cannot read Prompt sources: {error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Cannot decode Prompt sources: {error}"))?;
+    let held = sources_waiting_for_review(connection)?;
+    let folders = read_prompt_entry_folders(root);
+    let names = prompt_entry_names(root, &folders);
+    let managed = managed_sources_dir(root);
+    let mut sources = Vec::new();
+    for id in ids {
+        let source = read_prompt_source_record(connection, &id)?;
+        let Ok(path) = prompt_library::managed_prompt_source_path(&managed, &source) else {
+            continue;
+        };
+        let folder = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let enabled = folders
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&folder));
+        let taken = names.values().cloned().collect::<HashSet<_>>();
+        sources.push(PromptSourceItems {
+            source_name: source.name.clone(),
+            entry_name: names
+                .get(&folder.to_lowercase())
+                .cloned()
+                .unwrap_or_else(|| prompt_items::entry_name(&folder, &taken)),
+            entry_enabled: enabled,
+            needs_review: held.contains(&id),
+            items: prompt_items::read_items(&path),
+            source_id: id,
+        });
+    }
+    Ok(sources)
+}
+
 #[tauri::command]
-async fn create_prompt_launcher(source_id: String) -> Result<Value, String> {
+async fn list_prompt_items() -> Result<Vec<PromptSourceItems>, String> {
     run_blocking_task(move || {
-        let _guard = acquire_background_write_guard("创建 Prompt 调用入口")?;
+        let root = resolve_legacy_root()?;
+        let connection = open_index_database(&root)?;
+        read_prompt_source_items(&root, &connection)
+    })
+    .await
+}
+
+/// The text a person copies. Read again from the source each time, so it is what the
+/// source holds now and never what a list showed earlier.
+#[tauri::command]
+async fn read_prompt_item(source_id: String, item_id: String) -> Result<String, String> {
+    run_blocking_task(move || {
         let root = resolve_legacy_root()?;
         let connection = open_index_database(&root)?;
         let source = read_prompt_source_record(&connection, &source_id)?;
-        if source.source_type != "prompt" {
-            return Err("请选择 Prompt 来源。".into());
-        }
-        let original =
+        let path =
             prompt_library::managed_prompt_source_path(&managed_sources_dir(&root), &source)?;
-        let path = prompt_launcher::create_prompt_launcher(
-            &managed_sources_dir(&root),
-            &source.id,
-            &source.name,
-            &original,
-        )?;
-        let mut warning = reconcile_agent_skill_delivery(&root, &connection, false, false).err();
-        let name = path
+        let items = prompt_items::read_items(&path);
+        let item = items
+            .iter()
+            .find(|item| item.id == item_id)
+            .ok_or_else(|| "这条提示词已不在来源里，请刷新后重试。".to_string())?;
+        prompt_items::item_text(&path, item)
+    })
+    .await
+}
+
+/// Turns a Prompt source's entry in AI tools on or off. The entry is SkillHub's own
+/// generated Skill; the source stays material and nothing in it runs. A source with no
+/// recognised prompts gets none: its README is not a prompt.
+#[tauri::command]
+async fn set_prompt_entry(source_id: String, enabled: bool) -> Result<Value, String> {
+    run_blocking_task(move || {
+        let root = resolve_legacy_root()?;
+        let connection = open_index_database(&root)?;
+        let source = read_prompt_source_record(&connection, &source_id)?;
+        let path =
+            prompt_library::managed_prompt_source_path(&managed_sources_dir(&root), &source)?;
+        let folder = path
             .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        if let Err(error) = write_audit_event(
-            &connection,
-            "prompt_launcher_created",
-            "Created a separate Skill entry for a Prompt source",
-            serde_json::json!({"sourceId":source.id,"launcher":path,"originalUnchanged":true}),
-        ) {
-            warning = Some(format!(
-                "{}调用入口已创建，但日志写入失败：{error}",
-                warning.map(|text| format!("{text}；")).unwrap_or_default()
-            ));
+            .map(|name| name.to_string_lossy().to_string())
+            .ok_or_else(|| "提示词来源路径无效。".to_string())?;
+        if enabled && prompt_items::read_items(&path).is_empty() {
+            return Err("这个来源没有识别出单条提示词，不能生成入口。".to_string());
         }
-        Ok(serde_json::json!({"name":name,"path":path,"warning":warning}))
+        static PROMPT_ENTRIES: Mutex<()> = Mutex::new(());
+        let _one_at_a_time = PROMPT_ENTRIES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut folders = read_prompt_entry_folders(&root);
+        folders.retain(|existing| !existing.eq_ignore_ascii_case(&folder));
+        if enabled {
+            folders.insert(folder);
+        }
+        let body = serde_json::to_string_pretty(&serde_json::json!({ "folders": folders }))
+            .map_err(|error| format!("无法保存提示词入口：{error}"))?;
+        let file = prompt_entries_file(&root);
+        let temporary = file.with_extension("json.skillhub-new");
+        fs::write(&temporary, body)
+            .and_then(|_| fs::rename(&temporary, &file))
+            .map_err(|error| format!("无法保存提示词入口：{error}"))?;
+        write_audit_event(
+            &connection,
+            "prompt_entry_changed",
+            if enabled {
+                "Added an AI tool entry for a Prompt source"
+            } else {
+                "Removed the AI tool entry of a Prompt source"
+            },
+            serde_json::json!({ "sourceId": source_id, "enabled": enabled }),
+        )?;
+        let ticket = delivery_queue::request(delivery_queue::Depth::Full, "prompt-entry", false);
+        Ok(serde_json::json!({ "jobId": ticket.job_id }))
     })
     .await
 }
@@ -7021,7 +7294,6 @@ async fn record_usage_event(
 }
 
 fn refresh_source_popularity_blocking() -> Result<SourcePopularityRefreshResult, String> {
-    let _write_guard = acquire_background_write_guard("来源热度刷新")?;
     let root = resolve_legacy_root()?;
     let connection = open_index_database(&root)?;
     let mut sources = read_indexed_sources(&connection)?;
@@ -7032,43 +7304,47 @@ fn refresh_source_popularity_blocking() -> Result<SourcePopularityRefreshResult,
     let mut deferred = 0usize;
     let mut failed = 0usize;
     let mut skipped_recent = 0usize;
-    let mut batch_deferred_reason: Option<String> = None;
 
+    let mut wanted = Vec::new();
     for source in &sources {
         let Some((owner, repo)) = parse_github_repo(&source.url) else {
             continue;
         };
-
         if source_popularity_cache_is_recent(&connection, &source.id, fetched_at_nanos)? {
             skipped_recent += 1;
             continue;
         }
+        wanted.push((source, owner, repo));
+    }
 
-        if let Some(reason) = batch_deferred_reason.as_deref() {
-            let fallback = GithubPopularityFetch {
-                created_at: String::new(),
-                stars: 0,
-                forks: 0,
-                open_issues: 0,
-                last_updated_at: String::new(),
-                repo_id: None,
-                full_name: String::new(),
-            };
-            upsert_source_popularity_cache(
-                &connection,
-                source,
-                &owner,
-                &repo,
-                &fallback,
-                &fetched_at,
-                "deferred",
-                reason,
-            )?;
-            deferred += 1;
-            continue;
-        }
+    // Asking GitHub holds no lock: a person's switch must not wait for the network. Once
+    // GitHub defers one request, the rest of this round is not asked for.
+    let deferred_reason: Mutex<Option<String>> = Mutex::new(None);
+    let answers = parallel_map(wanted, |(source, owner, repo)| {
+        let paused = deferred_reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let answer = match paused {
+            Some(reason) => Err(("deferred", reason)),
+            None => fetch_github_popularity(&owner, &repo).map_err(|error| {
+                if source_popularity_error_should_pause_batch(&error) {
+                    *deferred_reason
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(format!(
+                        "Skipped this refresh after GitHub deferred an earlier request: {}",
+                        compact_note(&error)
+                    ));
+                }
+                (source_popularity_cache_status_for_error(&error), error)
+            }),
+        };
+        (source, owner, repo, answer)
+    });
 
-        match fetch_github_popularity(&owner, &repo) {
+    let _write_guard = acquire_background_write_guard("来源热度刷新")?;
+    for (source, owner, repo, answer) in answers {
+        match answer {
             Ok(popularity) => {
                 upsert_source_popularity_cache(
                     &connection,
@@ -7082,8 +7358,7 @@ fn refresh_source_popularity_blocking() -> Result<SourcePopularityRefreshResult,
                 )?;
                 refreshed += 1;
             }
-            Err(error) => {
-                let cache_status = source_popularity_cache_status_for_error(&error);
+            Err((cache_status, error)) => {
                 let fallback = GithubPopularityFetch {
                     created_at: String::new(),
                     stars: 0,
@@ -7107,12 +7382,6 @@ fn refresh_source_popularity_blocking() -> Result<SourcePopularityRefreshResult,
                     failed += 1;
                 } else {
                     deferred += 1;
-                    if source_popularity_error_should_pause_batch(&error) {
-                        batch_deferred_reason = Some(format!(
-                            "Skipped this refresh after GitHub deferred an earlier request: {}",
-                            compact_note(&error)
-                        ));
-                    }
                 }
             }
         }
@@ -8015,11 +8284,6 @@ fn read_snapshot_from_database_with_runtime(
         hydrate_source_urls_from_git(root, &mut sources);
     }
     let agents = read_indexed_agents(connection)?;
-    let agent_skill_statuses = if hydrate_runtime_statuses {
-        derive_agent_skill_statuses(root, &skills, &agents)
-    } else {
-        Vec::new()
-    };
     let agent_adapters = read_indexed_agent_adapters(connection)?;
     let agent_doctors = if hydrate_runtime_statuses {
         derive_agent_doctors(read_json(&diagnostics_file(root)).as_ref(), &agent_adapters)
@@ -8133,7 +8397,6 @@ fn read_snapshot_from_database_with_runtime(
         skills,
         sources,
         agents,
-        agent_skill_statuses,
         agent_adapters,
         agent_doctors,
         adapter_safety_checks,
@@ -16118,6 +16381,14 @@ fn source_popularity_cache_status_for_error(error: &str) -> &'static str {
         || text.contains("status code 403")
         || text.contains("status 429")
         || text.contains("status code 429")
+        || text.contains("http 403")
+        || text.contains("http 429")
+        || text.contains("http 500")
+        || text.contains("http 502")
+        || text.contains("http 503")
+        || text.contains("http 504")
+        || text.contains("请求额度已用尽")
+        || text.contains("无法连接")
         || text.contains("rate limit")
         || text.contains("api rate limit")
         || text.contains("too many requests")
@@ -17969,180 +18240,6 @@ fn derive_agent_doctors(
         .collect()
 }
 
-fn derive_agent_skill_statuses(
-    root: &Path,
-    skills: &[SkillCard],
-    agents: &[AgentCard],
-) -> Vec<AgentSkillStatusCard> {
-    let mut statuses = Vec::new();
-    let active_root = active_skills_dir(root);
-    let active_entries = collect_active_agent_skill_entries(&active_root).unwrap_or_default();
-
-    for agent in agents {
-        for skill in skills {
-            let active_entry_names = active_agent_entry_names_for_skill(skill, &active_entries);
-            let manifest_eligible = active_entry_names.is_empty()
-                || active_entry_names.iter().any(|entry_name| {
-                    let skill_dir = active_root.join(entry_name);
-                    read_skill_name(&skill_dir.join("SKILL.md")).is_some()
-                        && !read_skill_description(&skill_dir).trim().is_empty()
-                });
-            let preferred_entry_name = active_entry_names
-                .first()
-                .cloned()
-                .unwrap_or_else(|| skill.folder_name.clone());
-            let agent_skills_path = expand_user_home_path(&agent.path);
-            let expected_path = if agent_skills_path.as_os_str().is_empty() {
-                PathBuf::new()
-            } else {
-                agent_skills_path.join(&preferred_entry_name)
-            };
-            let expected_path_text = if expected_path.as_os_str().is_empty() {
-                String::new()
-            } else {
-                expected_path.display().to_string()
-            };
-            let installed_path = if agent_skills_path.as_os_str().is_empty() {
-                None
-            } else {
-                active_entry_names
-                    .iter()
-                    .map(|entry_name| agent_skills_path.join(entry_name))
-                    .find(|path| path.join("SKILL.md").is_file())
-            };
-            let installed = installed_path.is_some();
-            let installed_entry_name = installed_path
-                .as_ref()
-                .and_then(|path| path.file_name())
-                .and_then(|value| value.to_str())
-                .unwrap_or(&preferred_entry_name)
-                .to_string();
-            let routed_via_parent = !skill.is_router_hub
-                && installed
-                && active_entries.iter().any(|entry| {
-                    entry.name.eq_ignore_ascii_case(&installed_entry_name)
-                        && matches!(
-                            &entry.dependency,
-                            Some(GeneratedAgentSkillDependency::Source(source))
-                                if normalize_skill_lookup(source)
-                                    == normalize_skill_lookup(&skill.source)
-                        )
-                });
-            let target_path = if let Some(installed_path) = installed_path {
-                installed_path
-                    .canonicalize()
-                    .unwrap_or_else(|_| installed_path.clone())
-                    .display()
-                    .to_string()
-            } else {
-                String::new()
-            };
-            let (status, summary) = if !skill.enabled {
-                (
-                    "skill-disabled",
-                    format!("{} 已停用，不会发布到 {}。", skill.name, agent.name),
-                )
-            } else if !manifest_eligible {
-                (
-                    "invalid-manifest",
-                    format!(
-                        "{} 的 SKILL.md 缺少有效 name 或 description，已停止发布。",
-                        skill.name
-                    ),
-                )
-            } else if !agent.detected {
-                (
-                    "agent-missing",
-                    format!("{} 未检测到，暂不能判断此 Skill。", agent.name),
-                )
-            } else if !agent.enabled {
-                (
-                    "agent-disabled",
-                    format!("{} 已检测但未启用接管。", agent.name),
-                )
-            } else if routed_via_parent {
-                (
-                    "routed-via-parent",
-                    format!(
-                        "{} 已归入父 Skill {}；Agent 调用父入口后会按来源路径加载此子 Skill。",
-                        skill.name, installed_entry_name
-                    ),
-                )
-            } else if installed {
-                (
-                    "installed",
-                    if agent.id.to_lowercase().contains("codex")
-                        || agent.name.to_lowercase().contains("codex")
-                    {
-                        format!(
-                            "{} 已交付；Codex 用 /skills 或 ${}，ChatGPT 用 @{}。",
-                            agent.name, installed_entry_name, installed_entry_name
-                        )
-                    } else {
-                        format!("{} 已能看到 {}。", agent.name, installed_entry_name)
-                    },
-                )
-            } else if active_entry_names.is_empty() {
-                (
-                    "missing",
-                    format!(
-                        "{} 尚未形成可交付的活动入口；同步后会重新计算路由。",
-                        skill.name
-                    ),
-                )
-            } else {
-                (
-                    "missing",
-                    format!(
-                        "{} 尚未收到 {}；点击同步可重建托管链接。",
-                        agent.name, preferred_entry_name
-                    ),
-                )
-            };
-
-            statuses.push(AgentSkillStatusCard {
-                id: stable_id(
-                    "agent-skill-status",
-                    &format!("{}::{}", agent.id, skill.folder_name),
-                ),
-                agent_id: agent.id.clone(),
-                agent_name: agent.name.clone(),
-                skill_name: skill.name.clone(),
-                skill_folder_name: skill.folder_name.clone(),
-                status: status.to_string(),
-                expected_path: expected_path_text,
-                target_path,
-                summary,
-            });
-        }
-    }
-
-    statuses
-}
-
-fn expand_user_home_path(value: &str) -> PathBuf {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return PathBuf::new();
-    }
-    let home = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .unwrap_or_default();
-    if home.is_empty() {
-        return PathBuf::from(trimmed);
-    }
-    if trimmed == "~" {
-        return PathBuf::from(home);
-    }
-    if let Some(relative) = trimmed
-        .strip_prefix("~\\")
-        .or_else(|| trimmed.strip_prefix("~/"))
-    {
-        return PathBuf::from(home).join(relative);
-    }
-    PathBuf::from(trimmed)
-}
-
 fn derive_adapter_safety_checks(adapters: &[AgentAdapterCard]) -> Vec<AdapterSafetyCheckCard> {
     let mut checks = Vec::new();
 
@@ -19725,91 +19822,139 @@ fn parse_configured_sources(config: Option<&Value>) -> HashMap<String, SourceCon
                 mode: json_string(item, "mode"),
                 category_id: json_string(item, "categoryId"),
                 note: compact_note(&json_string(item, "note")),
+                skill_paths: item
+                    .get("skillPaths")
+                    .and_then(Value::as_array)
+                    .map(|paths| {
+                        paths
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             },
         );
     }
     result
 }
 
+/// `work` over every item on a few threads, in no particular order.
+fn parallel_map<T: Send, R: Send>(items: Vec<T>, work: impl Fn(T) -> R + Sync) -> Vec<R> {
+    let workers = thread::available_parallelism()
+        .map_or(2, |count| count.get())
+        .clamp(1, 8);
+    let queue = Mutex::new(items.into_iter());
+    let results = Mutex::new(Vec::new());
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let next = queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .next();
+                let Some(item) = next else {
+                    break;
+                };
+                let result = work(item);
+                results
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(result);
+            });
+        }
+    });
+    results
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn scan_sources(
     sources_dir: &Path,
     configured_sources: &HashMap<String, SourceConfig>,
 ) -> Vec<SourceCard> {
-    let mut sources = Vec::new();
+    let folders = fs::read_dir(sources_dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|entry| {
+                    (
+                        entry.file_name().to_string_lossy().to_string(),
+                        entry.path(),
+                    )
+                })
+                .filter(|(name, _)| !name.eq_ignore_ascii_case(ROUTER_HUB_FOLDER))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    // Reading files, most of the time waiting on the disk.
+    parallel_map(folders, |(folder_name, path)| {
+        let config = configured_sources.get(&folder_name.to_lowercase());
+        let inferred = metadata::analyze_source(&path);
+        let has_skill = has_skill_md_descendant(&path);
+        let configured_prompt =
+            config.is_some_and(|item| item.source_type.eq_ignore_ascii_case("prompt"));
+        let source_type = config.map_or_else(
+            || if has_skill { "skill" } else { "prompt" }.to_string(),
+            |item| item.source_type.clone(),
+        );
+        let configured_category = config
+            .map(|item| item.category_id.trim())
+            .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("auto"));
+        let configured_note = config
+            .map(|item| item.note.trim())
+            .filter(|value| !value.is_empty());
+        let has_configured_metadata = configured_category.is_some() || configured_note.is_some();
+        let inferred_note = inferred.summary.clone();
 
-    if let Ok(entries) = fs::read_dir(sources_dir) {
-        for entry in entries.flatten() {
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if !file_type.is_dir() {
-                continue;
+        SourceCard {
+            id: stable_id("source", &folder_name),
+            name: config
+                .map(|item| item.name.clone())
+                .unwrap_or(folder_name.clone()),
+            source_type,
+            health: match (configured_prompt, has_skill) {
+                (true, _) => "info",
+                (false, true) => "ok",
+                (false, false) => "warn",
             }
-
-            let folder_name = entry.file_name().to_string_lossy().to_string();
-            if folder_name.eq_ignore_ascii_case(ROUTER_HUB_FOLDER) {
-                continue;
-            }
-            let config = configured_sources.get(&folder_name.to_lowercase());
-            let inferred = metadata::analyze_source(&entry.path());
-            let source_type = config
-                .map(|item| item.source_type.clone())
-                .unwrap_or_else(|| infer_source_type(&entry.path()));
-            let configured_category = config
-                .map(|item| item.category_id.trim())
-                .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("auto"));
-            let configured_note = config
-                .map(|item| item.note.trim())
-                .filter(|value| !value.is_empty());
-            let has_configured_metadata =
-                configured_category.is_some() || configured_note.is_some();
-            let inferred_note = inferred.summary.clone();
-
-            sources.push(SourceCard {
-                id: stable_id("source", &folder_name),
-                name: config
-                    .map(|item| item.name.clone())
-                    .unwrap_or(folder_name.clone()),
-                source_type,
-                health: source_health(&entry.path(), config),
-                url: config
-                    .map(|item| item.url.clone())
-                    .filter(|value| !value.trim().is_empty())
-                    .unwrap_or_else(|| inferred.git_origin.clone()),
-                skill_count: 0,
-                mode: config
-                    .map(|item| item.mode.clone())
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or_else(|| "scan".to_string()),
-                category_id: configured_category
-                    .map(str::to_string)
-                    .unwrap_or_else(|| inferred.category.clone()),
-                note: configured_note.map(str::to_string).unwrap_or(inferred_note),
-                manual_note: false,
-                local_path: entry.path().display().to_string(),
-                enabled: true,
-                rating: 0,
-                tags: inferred.tags,
-                created_at: source_created_at(&entry.path()),
-                usage_guide: inferred.usage_guide,
-                metadata_origin: if has_configured_metadata {
-                    format!("configured+{}", inferred.origin)
-                } else {
-                    inferred.origin
-                },
-                metadata_confidence: if has_configured_metadata {
-                    inferred.confidence.max(0.95)
-                } else {
-                    inferred.confidence
-                },
-                user_folder_id: String::new(),
-                user_folder_name: String::new(),
-                user_folder_color: String::new(),
-            });
+            .to_string(),
+            url: config
+                .map(|item| item.url.clone())
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| inferred.git_origin.clone()),
+            skill_count: 0,
+            mode: config
+                .map(|item| item.mode.clone())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "scan".to_string()),
+            category_id: configured_category
+                .map(str::to_string)
+                .unwrap_or_else(|| inferred.category.clone()),
+            note: configured_note.map(str::to_string).unwrap_or(inferred_note),
+            manual_note: false,
+            local_path: path.display().to_string(),
+            enabled: true,
+            rating: 0,
+            tags: inferred.tags,
+            created_at: source_created_at(&path),
+            usage_guide: inferred.usage_guide,
+            metadata_origin: if has_configured_metadata {
+                format!("configured+{}", inferred.origin)
+            } else {
+                inferred.origin
+            },
+            metadata_confidence: if has_configured_metadata {
+                inferred.confidence.max(0.95)
+            } else {
+                inferred.confidence
+            },
+            user_folder_id: String::new(),
+            user_folder_name: String::new(),
+            user_folder_color: String::new(),
         }
-    }
-
-    sources
+    })
 }
 
 fn scan_skills(
@@ -20282,28 +20427,6 @@ fn infer_source_name(target: &str, sources_dir: &Path) -> Option<String> {
     relative.split('\\').next().map(|part| part.to_string())
 }
 
-fn infer_source_type(path: &Path) -> String {
-    if has_skill_md_descendant(path) {
-        "skill".to_string()
-    } else {
-        "prompt".to_string()
-    }
-}
-
-fn source_health(path: &Path, config: Option<&SourceConfig>) -> String {
-    if config
-        .map(|item| item.source_type.eq_ignore_ascii_case("prompt"))
-        .unwrap_or(false)
-    {
-        return "info".to_string();
-    }
-    if has_skill_md_descendant(path) {
-        "ok".to_string()
-    } else {
-        "warn".to_string()
-    }
-}
-
 fn source_created_at(path: &Path) -> String {
     fs::metadata(path)
         .ok()
@@ -20344,20 +20467,7 @@ fn skill_health(path: &Path, diagnostic: Option<&SkillDiagnostic>) -> String {
 }
 
 fn has_skill_md_descendant(path: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(path) else {
-        return false;
-    };
-
-    for entry in entries.flatten() {
-        let entry_path = entry.path();
-        if entry_path.file_name().and_then(|name| name.to_str()) == Some("SKILL.md") {
-            return true;
-        }
-        if entry_path.is_dir() && has_skill_md_descendant(&entry_path) {
-            return true;
-        }
-    }
-    false
+    active_catalog::has_any_skill(path)
 }
 
 fn read_skill_description(path: &Path) -> String {
@@ -20449,7 +20559,7 @@ fn build_router_hub_skill_md(
 
     let mut child_lines = String::new();
     for child in children {
-        let summary = localized_router_child_summary(&child.name, &child.summary);
+        let summary = localized_router_child_summary(&child.name, &child.description);
         let ambiguous = name_counts
             .get(&normalize_skill_lookup(&child.name))
             .copied()
@@ -20471,7 +20581,7 @@ fn build_router_hub_skill_md(
             format!("`${}`", child.name)
         };
         child_lines.push_str(&format!(
-            "- {} {} — {} 来源文件：`{}`\n",
+            "- {} {} — {}；来源文件：`{}`\n",
             CHILD_SKILL_MARKER, label, summary, child.absolute_path
         ));
     }
@@ -20479,7 +20589,7 @@ fn build_router_hub_skill_md(
     let capabilities = children
         .iter()
         .filter_map(|child| {
-            let capability = router_capability_label(&child.name, &child.summary);
+            let capability = router_capability_label(&child.name, &child.description);
             if seen_capabilities.insert(capability.clone()) {
                 Some(capability)
             } else {
@@ -20527,13 +20637,86 @@ fn build_router_hub_skill_md(
         - 只有在任务存在实质性歧义或安全风险时才向用户提问。\n\
         - 使用与用户相同的语言回答；子 Skill 原文为英文时也要给出自然中文说明。\n\n\
         此父 Skill 包含的子 Skill：\n\
-        {children}",
+        {children}{parent_section}",
         name = router_name,
         description = yaml_double_quoted(&description),
         marker = ROUTER_HUB_MARKER,
         child_marker = CHILD_SKILL_MARKER,
         collection = collection,
         children = child_lines,
+        parent_section = original_parent_section(collection, children),
+    )
+}
+
+/// How strongly a copy's location says it is the author's main one.
+fn router_child_location_rank(relative_path: &str) -> (u8, u8) {
+    let location = format!("/{}", relative_path.to_lowercase());
+    const PREFERRED: &[&str] = &[
+        "/.claude/skills/",
+        "/skills/",
+        "/dist/codex/skills/",
+        "/dist/claude/skills/",
+        "/dist/openclaw/skills/",
+        "/.agents/skills/",
+    ];
+    let preferred = PREFERRED
+        .iter()
+        .position(|fragment| location.contains(fragment))
+        .map_or(50, |index| index as u8 + 1);
+    let tie_breaker = match () {
+        _ if location.starts_with("/.skillhub-extracted/") => 20,
+        _ if location.starts_with("/skills/") => 0,
+        _ if location.starts_with("/.claude/skills/") => 1,
+        _ if location.starts_with("/.agents/skills/") => 2,
+        _ if location.starts_with("/dist/codex/skills/") => 3,
+        _ if location.starts_with("/dist/claude/skills/") => 4,
+        _ if location.starts_with("/dist/openclaw/skills/") => 5,
+        _ => 10u8.saturating_add(relative_path.split('/').count().min(200) as u8),
+    };
+    (preferred, tie_breaker)
+}
+
+/// A pack whose own skill carries the pack's name: that skill is the parent's own
+/// instructions, so they stay available from the entry.
+fn original_parent_section(collection: &str, children: &[RouterChildLink]) -> String {
+    const LIMIT: usize = 16_000;
+    let key = normalize_skill_lookup(collection);
+    let Some(parent) = children
+        .iter()
+        .filter(|child| normalize_skill_lookup(&child.name) == key)
+        .min_by_key(|child| {
+            (
+                router_child_location_rank(&child.relative_path),
+                child.relative_path.to_lowercase(),
+            )
+        })
+    else {
+        return String::new();
+    };
+    let text = parent
+        .source_bytes
+        .as_deref()
+        .map(String::from_utf8_lossy)
+        .unwrap_or_default();
+    let text = text.trim_start_matches('\u{feff}');
+    let body = text
+        .strip_prefix("---")
+        .and_then(|rest| rest.find("---").map(|end| &rest[end + 3..]))
+        .unwrap_or(text)
+        .trim();
+    if body.is_empty() {
+        return String::new();
+    }
+    let mut chars = body.chars();
+    let mut kept = chars.by_ref().take(LIMIT).collect::<String>();
+    if chars.next().is_some() {
+        kept.push_str(&format!(
+            "\n[TRUNCATED: original parent Skill content is longer than {LIMIT} characters.]"
+        ));
+    }
+    format!(
+        "\n{ORIGINAL_PARENT_HEADING}\n{}\n\n{kept}\n",
+        parent.absolute_path
     )
 }
 
@@ -20541,208 +20724,233 @@ fn yaml_double_quoted(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn router_capability_label(name: &str, raw: &str) -> String {
-    let text = format!("{} {}", name, raw).to_lowercase();
-    let contains_any = |keywords: &[&str]| keywords.iter().any(|keyword| text.contains(keyword));
-    if contains_any(&[
-        "figure",
-        "plot",
-        "chart",
-        "diagram",
-        "visualization",
-        "科研图",
-        "绘图",
-        "图表",
-        "可视化",
-    ]) {
-        "科研绘图".to_string()
-    } else if contains_any(&[
-        "citation",
-        "reference",
-        "bibliography",
-        "doi",
-        "参考文献",
-        "引用",
-    ]) {
-        "参考文献".to_string()
-    } else if contains_any(&[
-        "review",
-        "reviewer",
-        "rebuttal",
-        "peer-review",
-        "审稿",
-        "评审",
-        "审查",
-    ]) {
-        "论文审查".to_string()
-    } else if contains_any(&[
-        "paper",
-        "manuscript",
-        "writing",
-        "draft",
-        "academic",
-        "润色",
-        "论文写作",
-        "科研论文",
-    ]) {
-        "论文撰写与润色".to_string()
-    } else if contains_any(&[
-        "literature",
-        "research",
-        "search",
-        "survey",
-        "arxiv",
-        "文献检索",
-        "综述",
-    ]) {
-        "文献检索与综述".to_string()
-    } else if contains_any(&[
-        "security",
-        "secure",
-        "audit",
-        "vulnerability",
-        "threat",
-        "安全检查",
-        "风险分析",
-    ]) {
-        "安全审计".to_string()
-    } else if contains_any(&[
-        "browser",
-        "web",
-        "scrape",
-        "crawl",
-        "playwright",
-        "网页浏览",
-        "浏览器自动化",
-    ]) {
-        "网页与浏览器自动化".to_string()
-    } else if contains_any(&["slide", "presentation", "ppt", "deck", "演示文稿"]) {
-        "演示文稿".to_string()
-    } else if contains_any(&[
-        "database",
-        "dataset",
-        "analysis",
-        "statistics",
-        "omics",
-        "数据分析",
-        "统计",
-    ]) {
-        "数据分析".to_string()
-    } else if contains_any(&[
-        "image",
-        "photo",
-        "illustration",
-        "render",
-        "图像生成",
-        "视觉内容",
-    ]) {
-        "图像设计".to_string()
-    } else if contains_any(&[
-        "design",
-        "ui",
-        "ux",
-        "frontend",
-        "layout",
-        "界面设计",
-        "前端实现",
-    ]) {
-        "界面设计".to_string()
-    } else if contains_any(&[
-        "code",
-        "debug",
-        "test",
-        "developer",
-        "android",
-        "ios",
-        "代码实现",
-        "调试",
-    ]) {
-        "代码工程".to_string()
+fn router_capability_label(name: &str, description: &str) -> String {
+    let text = format!("{name} {description}").to_lowercase();
+    const LABELS: &[(&[&str], &str)] = &[
+        (
+            &[
+                "figure",
+                "plot",
+                "chart",
+                "diagram",
+                "visualization",
+                "科研图",
+                "绘图",
+                "图表",
+                "可视化",
+            ],
+            "科研绘图",
+        ),
+        (
+            &[
+                "citation",
+                "reference",
+                "bibliography",
+                "doi",
+                "参考文献",
+                "引用",
+            ],
+            "参考文献",
+        ),
+        (
+            &[
+                "review",
+                "reviewer",
+                "rebuttal",
+                "peer-review",
+                "审稿",
+                "评审",
+                "审查",
+            ],
+            "论文审查",
+        ),
+        (
+            &[
+                "paper",
+                "manuscript",
+                "writing",
+                "draft",
+                "academic",
+                "润色",
+                "论文写作",
+                "科研论文",
+            ],
+            "论文撰写与润色",
+        ),
+        (
+            &[
+                "literature",
+                "research",
+                "search",
+                "survey",
+                "arxiv",
+                "文献检索",
+                "综述",
+            ],
+            "文献检索与综述",
+        ),
+        (
+            &[
+                "security",
+                "secure",
+                "audit",
+                "vulnerability",
+                "threat",
+                "安全检查",
+                "风险分析",
+            ],
+            "安全审计",
+        ),
+        (
+            &[
+                "browser",
+                "web",
+                "scrape",
+                "crawl",
+                "playwright",
+                "网页浏览",
+                "浏览器自动化",
+            ],
+            "网页与浏览器自动化",
+        ),
+        (
+            &["slide", "presentation", "ppt", "deck", "演示文稿"],
+            "演示文稿",
+        ),
+        (
+            &[
+                "database",
+                "dataset",
+                "analysis",
+                "statistics",
+                "omics",
+                "数据分析",
+                "统计",
+            ],
+            "数据分析",
+        ),
+        (
+            &[
+                "image",
+                "photo",
+                "illustration",
+                "render",
+                "图像生成",
+                "视觉内容",
+            ],
+            "图像设计",
+        ),
+        (
+            &[
+                "design",
+                "ui",
+                "ux",
+                "frontend",
+                "layout",
+                "界面设计",
+                "前端实现",
+            ],
+            "界面设计",
+        ),
+        (
+            &[
+                "code",
+                "debug",
+                "test",
+                "developer",
+                "android",
+                "ios",
+                "代码实现",
+                "调试",
+            ],
+            "代码工程",
+        ),
+    ];
+    if let Some((_, label)) = LABELS
+        .iter()
+        .find(|(keywords, _)| keywords.iter().any(|keyword| text.contains(keyword)))
+    {
+        return (*label).to_string();
+    }
+    let readable = name.replace(['-', '_'], " ");
+    let readable = readable.trim();
+    let mut chars = readable.chars();
+    let clipped = chars.by_ref().take(16).collect::<String>();
+    if chars.next().is_some() {
+        format!("{clipped}…")
     } else {
-        let readable = name.replace(['-', '_'], " ");
-        let mut chars = readable.chars();
-        let clipped = chars.by_ref().take(16).collect::<String>();
-        if chars.next().is_some() {
-            format!("{}…", clipped)
-        } else {
-            clipped
-        }
+        clipped
     }
 }
 
-fn localized_router_child_summary(name: &str, raw: &str) -> String {
-    if raw
+fn localized_router_child_summary(name: &str, description: &str) -> String {
+    let description = description.trim();
+    if description
         .chars()
-        .any(|ch| matches!(ch as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff))
+        .any(|ch| matches!(ch as u32, 0x3400..=0x9fff))
     {
-        return raw.trim().to_string();
+        return description
+            .trim_end_matches(['。', '；', ';', '.'])
+            .to_string();
     }
-
-    let text = format!("{} {}", name, raw).to_lowercase();
-    let summary = if ["figure", "plot", "chart", "diagram", "visualization"]
+    let text = format!("{name} {description}").to_lowercase();
+    const SUMMARIES: &[(&[&str], &str)] = &[
+        (
+            &["figure", "plot", "chart", "diagram", "visual"],
+            "用于科研图表的规划、生成、编辑与质量优化",
+        ),
+        (
+            &["citation", "reference", "verify", "evidence", "doi"],
+            "用于引用、参考文献与证据的核验和整理",
+        ),
+        (
+            &["review", "reviewer", "rebuttal", "peer-review"],
+            "用于论文评审、修改建议与审稿回复",
+        ),
+        (
+            &["paper", "manuscript", "writing", "draft", "academic"],
+            "用于科研论文的写作、润色与结构优化",
+        ),
+        (
+            &["literature", "research", "search", "survey", "arxiv"],
+            "用于文献检索、研究分析与综述整理",
+        ),
+        (
+            &["security", "secure", "audit", "vulnerability", "threat"],
+            "用于安全检查、风险分析与修复建议",
+        ),
+        (
+            &["browser", "web", "scrape", "crawl", "playwright"],
+            "用于网页浏览、信息提取与浏览器自动化",
+        ),
+        (
+            &["slide", "presentation", "ppt", "deck"],
+            "用于演示文稿的规划、制作与视觉优化",
+        ),
+        (
+            &["database", "dataset", "analysis", "statistics", "omics"],
+            "用于数据检索、处理、分析与结果解释",
+        ),
+        (
+            &["image", "photo", "illustration", "render"],
+            "用于图像生成、编辑与视觉内容制作",
+        ),
+        (
+            &["design", "ui", "ux", "frontend", "layout"],
+            "用于界面设计、前端实现与体验优化",
+        ),
+        (
+            &["code", "debug", "test", "developer", "android", "ios"],
+            "用于代码实现、调试、测试与工程质量改进",
+        ),
+    ];
+    SUMMARIES
         .iter()
-        .any(|keyword| text.contains(keyword))
-    {
-        "用于科研图表的规划、生成、编辑与质量优化。"
-    } else if ["citation", "reference", "verify", "evidence"]
-        .iter()
-        .any(|keyword| text.contains(keyword))
-    {
-        "用于引用、参考文献与证据的核验和整理。"
-    } else if ["review", "reviewer", "rebuttal"]
-        .iter()
-        .any(|keyword| text.contains(keyword))
-    {
-        "用于论文评审、修改建议与审稿回复。"
-    } else if ["paper", "manuscript", "writing", "draft", "academic"]
-        .iter()
-        .any(|keyword| text.contains(keyword))
-    {
-        "用于科研论文的写作、润色与结构优化。"
-    } else if ["literature", "research", "search", "survey"]
-        .iter()
-        .any(|keyword| text.contains(keyword))
-    {
-        "用于文献检索、研究分析与综述整理。"
-    } else if ["security", "secure", "audit", "vulnerability"]
-        .iter()
-        .any(|keyword| text.contains(keyword))
-    {
-        "用于安全检查、风险分析与修复建议。"
-    } else if ["browser", "web", "scrape", "crawl"]
-        .iter()
-        .any(|keyword| text.contains(keyword))
-    {
-        "用于网页浏览、信息提取与浏览器自动化。"
-    } else if ["slide", "presentation", "ppt", "deck"]
-        .iter()
-        .any(|keyword| text.contains(keyword))
-    {
-        "用于演示文稿的规划、制作与视觉优化。"
-    } else if ["database", "data", "dataset", "analysis"]
-        .iter()
-        .any(|keyword| text.contains(keyword))
-    {
-        "用于数据检索、处理、分析与结果解释。"
-    } else if ["image", "photo", "illustration"]
-        .iter()
-        .any(|keyword| text.contains(keyword))
-    {
-        "用于图像生成、编辑与视觉内容制作。"
-    } else if ["design", "ui", "ux", "frontend", "layout"]
-        .iter()
-        .any(|keyword| text.contains(keyword))
-    {
-        "用于界面设计、前端实现与体验优化。"
-    } else if ["code", "debug", "test", "developer"]
-        .iter()
-        .any(|keyword| text.contains(keyword))
-    {
-        "用于代码实现、调试、测试与工程质量改进。"
-    } else {
-        return format!("用于处理“{}”相关任务。", name);
-    };
-    summary.to_string()
+        .find(|(keywords, _)| keywords.iter().any(|keyword| text.contains(keyword)))
+        .map_or_else(
+            || format!("用于处理“{name}”相关任务"),
+            |(_, summary)| (*summary).to_string(),
+        )
 }
 
 fn write_generated_skill_safely(path: &Path, body: &str) -> Result<(), String> {
@@ -20928,7 +21136,7 @@ struct RouterChildLink {
     name: String,
     absolute_path: String,
     relative_path: String,
-    summary: String,
+    description: String,
     /// Exact source bytes are retained only while a router is planned. They let
     /// us collapse packaging copies without relying on a collision-prone hash.
     source_bytes: Option<Vec<u8>>,
@@ -20982,6 +21190,194 @@ fn strip_extended_length_prefix(value: &str) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
+/// What decides a source folder's children: the config's per-source rules and the
+/// children switched off one by one.
+struct RouterDiscovery {
+    configured: HashMap<String, SourceConfig>,
+    auto_discover: bool,
+    disabled: HashSet<String>,
+    /// Lowercase folder of a Prompt source the user asked to call from AI tools, and the
+    /// entry's name.
+    prompt_entries: BTreeMap<String, String>,
+}
+
+fn prompt_entries_file(root: &Path) -> PathBuf {
+    private_state_dir(root).join("prompt-entries.json")
+}
+
+/// The Prompt source folders the user asked to call from AI tools.
+fn read_prompt_entry_folders(root: &Path) -> BTreeSet<String> {
+    read_json(&prompt_entries_file(root))
+        .and_then(|value| value.get("folders").cloned())
+        .and_then(|value| value.as_array().cloned())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Names are given in a fixed order, so the same folders always get the same names. A
+/// source folder holding such a name keeps it: its parent would have the same folder.
+fn prompt_entry_names(root: &Path, folders: &BTreeSet<String>) -> BTreeMap<String, String> {
+    let mut taken = fs::read_dir(active_sources_dir(root))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().to_lowercase())
+                .filter(|name| name.starts_with(prompt_items::ENTRY_PREFIX))
+                .collect::<HashSet<_>>()
+        })
+        .unwrap_or_default();
+    let mut names = BTreeMap::new();
+    for folder in folders {
+        let name = prompt_items::entry_name(folder, &taken);
+        taken.insert(name.clone());
+        names.insert(folder.to_lowercase(), name);
+    }
+    names
+}
+
+impl RouterDiscovery {
+    /// Every folder found by looking, with nothing switched off.
+    #[cfg(test)]
+    fn all() -> Self {
+        Self {
+            configured: HashMap::new(),
+            auto_discover: true,
+            disabled: HashSet::new(),
+            prompt_entries: BTreeMap::new(),
+        }
+    }
+
+    fn load(root: &Path) -> Self {
+        let config = read_json(&skillhub_config_file(root));
+        Self {
+            configured: parse_configured_sources(config.as_ref()),
+            auto_discover: config
+                .as_ref()
+                .and_then(|config| config.get("autoDiscoverManualRepos"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            disabled: read_disabled_child_skills(root),
+            prompt_entries: prompt_entry_names(root, &read_prompt_entry_folders(root)),
+        }
+    }
+
+    fn config(&self, folder: &str) -> Option<&SourceConfig> {
+        self.configured.get(&folder.to_lowercase())
+    }
+
+    /// False for a folder whose skills are not found by looking: one configured as a
+    /// prompt or with explicit paths, or an unconfigured one when that is switched off.
+    fn walks(&self, folder: &str) -> bool {
+        match self.config(folder) {
+            Some(config) => {
+                !config.source_type.eq_ignore_ascii_case("prompt")
+                    && !config.mode.eq_ignore_ascii_case("explicit")
+            }
+            None => self.auto_discover,
+        }
+    }
+
+    fn skill_files(&self, collection_dir: &Path, folder: &str) -> Vec<PathBuf> {
+        match self.config(folder) {
+            Some(config) if config.source_type.eq_ignore_ascii_case("prompt") => Vec::new(),
+            Some(config) if config.mode.eq_ignore_ascii_case("explicit") => config
+                .skill_paths
+                .iter()
+                .filter(|path| {
+                    Path::new(path)
+                        .components()
+                        .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+                })
+                .map(|path| collection_dir.join(path).join("SKILL.md"))
+                .filter(|file| explicit_file_stays_inside(collection_dir, file))
+                .collect(),
+            _ if !self.walks(folder) => Vec::new(),
+            _ => {
+                let native = active_catalog::native_skill_files(collection_dir);
+                if native.is_empty() {
+                    active_catalog::extracted_skill_files(collection_dir)
+                } else {
+                    native
+                }
+            }
+        }
+    }
+}
+
+/// A configured path may name a folder, not leave the source: no link anywhere on the way.
+fn explicit_file_stays_inside(collection_dir: &Path, file: &Path) -> bool {
+    let (Ok(collection), Ok(canonical)) = (collection_dir.canonicalize(), file.canonicalize())
+    else {
+        return false;
+    };
+    let mut walked = collection_dir.to_path_buf();
+    let no_links = file.strip_prefix(collection_dir).is_ok_and(|relative| {
+        relative.components().all(|part| {
+            walked.push(part);
+            !external_skills::is_link(&walked)
+        })
+    });
+    no_links && canonical.starts_with(&collection) && canonical.is_file()
+}
+
+/// One line's value from the top of a manifest, as `name: x` or `description: "x"`.
+fn manifest_line_value(text: &str, key: &str, max_lines: usize) -> Option<String> {
+    let prefix = format!("{key}:");
+    let mut lines = text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .take(max_lines)
+        .peekable();
+    while let Some(line) = lines.next() {
+        let Some(head) = line.get(..prefix.len()) else {
+            continue;
+        };
+        if !head.eq_ignore_ascii_case(&prefix) {
+            continue;
+        }
+        let raw = line[prefix.len()..].trim();
+        if raw.starts_with(['|', '>']) {
+            let mut parts = Vec::new();
+            while let Some(next) = lines.next_if(|next| next.starts_with([' ', '\t'])) {
+                parts.push(next.trim());
+            }
+            return Some(parts.join(" "));
+        }
+        return Some(raw.trim_matches('"').trim_matches('\'').to_string());
+    }
+    None
+}
+
+fn is_safe_child_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    name.len() <= 101
+        && chars.next().is_some_and(|ch| ch.is_ascii_alphanumeric())
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+}
+
+/// A name people can type: what the skill declares, or its folder. A folder that is no
+/// such name either stays readable, without what could break out of the entry's text.
+fn router_child_name(declared: Option<String>, folder: &str) -> String {
+    let declared = declared.filter(|name| !name.is_empty());
+    if let Some(name) = declared.filter(|name| is_safe_child_name(name)) {
+        return name;
+    }
+    if is_safe_child_name(folder) {
+        return folder.to_string();
+    }
+    folder
+        .chars()
+        .filter(|ch| !ch.is_control() && *ch != '`')
+        .take(100)
+        .collect()
+}
+
 /// Walk a source/collection and collect every callable source-scoped Skill,
 /// including a SKILL.md at the source root.
 ///
@@ -20990,7 +21386,10 @@ fn strip_extended_length_prefix(value: &str) -> String {
 /// outputs, or two genuinely different Skills that collide). Dropping one would
 /// silently make it uncallable, so same-name children are disambiguated at
 /// render time by [`build_router_hub_skill_md`] instead of being discarded.
-fn collect_child_skill_links_for_collection(collection_dir: &Path) -> Vec<RouterChildLink> {
+fn collect_child_skill_links_for_collection(
+    collection_dir: &Path,
+    discovery: &RouterDiscovery,
+) -> Vec<RouterChildLink> {
     let mut links: Vec<RouterChildLink> = Vec::new();
     if external_skills::is_link(collection_dir) {
         return links;
@@ -20998,82 +21397,51 @@ fn collect_child_skill_links_for_collection(collection_dir: &Path) -> Vec<Router
     let Ok(canonical_collection) = collection_dir.canonicalize() else {
         return links;
     };
-    let mut pending = vec![collection_dir.to_path_buf()];
-    let mut visited_dirs = 0usize;
+    let folder = collection_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let collection_text =
+        strip_extended_length_prefix(&canonical_collection.to_string_lossy()).replace('\\', "/");
 
-    while let Some(dir) = pending.pop() {
-        if external_skills::is_link(&dir)
-            || !dir
-                .canonicalize()
-                .is_ok_and(|path| path.starts_with(&canonical_collection))
+    for skill_md in discovery.skill_files(collection_dir, &folder) {
+        let relative = skill_md
+            .strip_prefix(collection_dir)
+            .unwrap_or(&skill_md)
+            .to_string_lossy()
+            .replace('\\', "/");
+        // The walk does not follow links, so the path below the source is the real one.
+        let absolute_path = format!("{collection_text}/{relative}");
+        // A child switched off leaves first: a same-name copy it would have stood in
+        // for stays callable.
+        if discovery
+            .disabled
+            .contains(&normalize_router_child_path(&absolute_path))
         {
             continue;
         }
-        visited_dirs += 1;
-        if visited_dirs > SOURCE_IMPORT_MAX_FILES {
-            break;
-        }
-
-        let skill_md = dir.join("SKILL.md");
-        if skill_md.is_file()
-            && !external_skills::is_link(&skill_md)
-            && skill_md
-                .canonicalize()
-                .is_ok_and(|path| path.starts_with(&canonical_collection))
-        {
-            let name = read_skill_name(&skill_md).or_else(|| {
-                dir.file_name()
-                    .and_then(|value| value.to_str())
-                    .map(str::to_string)
-            });
-            if let Some(name) = name {
-                let key = normalize_skill_lookup(&name);
-                if !key.is_empty() {
-                    let relative = skill_md
-                        .strip_prefix(collection_dir)
-                        .unwrap_or(&skill_md)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    let summary = metadata::analyze_skill(&dir).summary;
-                    links.push(RouterChildLink {
-                        name,
-                        absolute_path: router_child_absolute_path(&skill_md),
-                        relative_path: relative,
-                        summary,
-                        source_bytes: fs::read(&skill_md).ok(),
-                    });
-                }
-            }
-        }
-
-        let Ok(entries) = fs::read_dir(&dir) else {
+        let source_bytes = fs::read(&skill_md).ok();
+        let text = source_bytes
+            .as_deref()
+            .map(String::from_utf8_lossy)
+            .unwrap_or_default();
+        let folder_name = skill_md
+            .parent()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let name = router_child_name(manifest_line_value(&text, "name", 40), &folder_name);
+        if normalize_skill_lookup(&name).is_empty() {
             continue;
-        };
-        let mut child_dirs = entries
-            .flatten()
-            .filter_map(|entry| {
-                let file_type = entry.file_type().ok()?;
-                if !file_type.is_dir() || external_skills::is_link(&entry.path()) {
-                    return None;
-                }
-                let name = entry.file_name().to_string_lossy().to_string();
-                if matches!(
-                    name.as_str(),
-                    ".git" | "node_modules" | "target" | ROUTER_HUB_FOLDER
-                ) {
-                    return None;
-                }
-                Some(entry.path())
-            })
-            .collect::<Vec<_>>();
-        child_dirs.sort_by(|left, right| {
-            left.to_string_lossy()
-                .to_lowercase()
-                .cmp(&right.to_string_lossy().to_lowercase())
+        }
+        let description = manifest_line_value(&text, "description", 100).unwrap_or_default();
+        links.push(RouterChildLink {
+            name,
+            absolute_path,
+            relative_path: relative,
+            description,
+            source_bytes,
         });
-        for child in child_dirs.into_iter().rev() {
-            pending.push(child);
-        }
     }
 
     // Deterministic order so an unchanged tree regenerates a byte-identical
@@ -21085,10 +21453,13 @@ fn collect_child_skill_links_for_collection(collection_dir: &Path) -> Vec<Router
                 router_child_canonical_priority(&left.relative_path)
                     .cmp(&router_child_canonical_priority(&right.relative_path))
             })
+            // By folder, so a copy at the source's root comes before one further down.
             .then_with(|| {
-                left.relative_path
-                    .to_lowercase()
-                    .cmp(&right.relative_path.to_lowercase())
+                let folder = |path: &str| {
+                    path.rsplit_once('/')
+                        .map_or(String::new(), |(folder, _)| folder.to_lowercase())
+                };
+                folder(&left.relative_path).cmp(&folder(&right.relative_path))
             })
     });
 
@@ -21111,15 +21482,6 @@ fn collect_child_skill_links_for_collection(collection_dir: &Path) -> Vec<Router
             deduplicated.push(link);
         }
     }
-    deduplicated.sort_by(|left, right| {
-        normalize_skill_lookup(&left.name)
-            .cmp(&normalize_skill_lookup(&right.name))
-            .then_with(|| {
-                left.relative_path
-                    .to_lowercase()
-                    .cmp(&right.relative_path.to_lowercase())
-            })
-    });
     deduplicated
 }
 
@@ -21162,7 +21524,7 @@ fn plan_or_write_router_hubs(
     let allow_write = commit && real_writes_enabled;
     // Bug #18 (§3.7): a child whose own switch is off leaves the parent's child
     // list; a pack with no enabled children gets no parent at all.
-    let disabled_children = read_disabled_child_skills(legacy_root);
+    let discovery = RouterDiscovery::load(legacy_root);
 
     if !sources_dir.exists() {
         return Ok(RouterHubReport {
@@ -21196,12 +21558,7 @@ fn plan_or_write_router_hubs(
             continue;
         }
         let collection_dir = entry.path();
-        let mut child_links = collect_child_skill_links_for_collection(&collection_dir);
-        if !disabled_children.is_empty() {
-            child_links.retain(|link| {
-                !disabled_children.contains(&normalize_router_child_path(&link.absolute_path))
-            });
-        }
+        let child_links = collect_child_skill_links_for_collection(&collection_dir, &discovery);
         let children = child_links.iter().fold(BTreeMap::new(), |mut names, link| {
             names
                 .entry(normalize_skill_lookup(&link.name))
@@ -21225,6 +21582,56 @@ fn plan_or_write_router_hubs(
         }
 
         if children.is_empty() {
+            let prompt_entry = discovery
+                .prompt_entries
+                .get(&collection_name.to_lowercase())
+                .filter(|_| !external_skills::is_link(&collection_dir))
+                .map(|name| (name.clone(), prompt_items::read_items(&collection_dir)))
+                .filter(|(_, items)| !items.is_empty());
+            if let Some((name, items)) = prompt_entry {
+                active_parent_names.insert(name.clone());
+                let router_folder = routers_root.join(&name);
+                let router_skill_md = router_folder.join("SKILL.md");
+                let forward = |path: &Path| path.to_string_lossy().replace('\\', "/");
+                let body = prompt_items::entry_manifest(
+                    &name,
+                    &collection_name,
+                    &forward(&collection_dir),
+                    &forward(&router_folder),
+                    &items,
+                );
+                let needs_write =
+                    fs::read_to_string(&router_skill_md).ok().as_deref() != Some(body.as_str());
+                if allow_write {
+                    prompt_items::sync_generated_files(
+                        &router_folder,
+                        &prompt_items::generated_files(&items),
+                    )?;
+                    if needs_write {
+                        write_generated_skill_safely(&router_skill_md, &body)?;
+                        written_count += 1;
+                    } else {
+                        unchanged_count += 1;
+                    }
+                }
+                plans.push(RouterHubPlanCard {
+                    collection_name: collection_name.clone(),
+                    router_skill_name: name,
+                    router_skill_md_path: router_skill_md.display().to_string(),
+                    child_count: items.len(),
+                    children: Vec::new(),
+                    status: if !allow_write {
+                        "planned"
+                    } else if needs_write {
+                        "written"
+                    } else {
+                        "unchanged"
+                    }
+                    .to_string(),
+                    summary: "generated entry for a Prompt source".to_string(),
+                });
+                continue;
+            }
             plans.push(RouterHubPlanCard {
                 collection_name: collection_name.clone(),
                 router_skill_name: String::new(),
@@ -21315,6 +21722,7 @@ fn plan_or_write_router_hubs(
                     error
                 )
             })?;
+            prompt_items::sync_generated_files(&entry.path(), &BTreeMap::new())?;
             if entry
                 .path()
                 .read_dir()
@@ -21657,7 +22065,9 @@ fn run_delivery_job_steps(
         if blocked {
             return Ok(("paused", Vec::new(), false));
         }
-        if agent_delivery_is_current(root, &connection)? {
+        let current = agent_delivery_is_current(root, &connection)?;
+        stage_timing::mark("verify-check");
+        if current {
             return Ok(("done", Vec::new(), false));
         }
         depth = Depth::Full;
@@ -21679,6 +22089,7 @@ fn run_delivery_job_steps(
     let (run, snapshot_stale) = if depth == Depth::Links {
         let run = run_agent_link_script(root, &connection)?;
         verify_link_step(root, &connection, &run)?;
+        stage_timing::mark("verify-links");
         (run, false)
     } else {
         let (_connection, run) =
@@ -21703,7 +22114,7 @@ fn refresh_touched_parents(
     connection: &Connection,
     touched: &BTreeSet<String>,
 ) -> Result<bool, String> {
-    let disabled_children = read_disabled_child_skills(root);
+    let discovery = RouterDiscovery::load(root);
     let routers_root = active_sources_dir(root).join(ROUTER_HUB_FOLDER);
     for source_id in touched {
         let Some(collection_dir) = source_local_path(connection, source_id) else {
@@ -21715,10 +22126,7 @@ fn refresh_touched_parents(
         else {
             return Ok(false);
         };
-        let mut child_links = collect_child_skill_links_for_collection(&collection_dir);
-        child_links.retain(|link| {
-            !disabled_children.contains(&normalize_router_child_path(&link.absolute_path))
-        });
+        let child_links = collect_child_skill_links_for_collection(&collection_dir, &discovery);
         let router_name = router_hub_skill_name(&collection_name);
         if child_links.is_empty()
             || !active_skills_dir(root)
@@ -24270,7 +24678,9 @@ pub fn run() {
             stage_source_import_candidate,
             cancel_source_import,
             load_prompt_invocation,
-            create_prompt_launcher,
+            list_prompt_items,
+            read_prompt_item,
+            set_prompt_entry,
             open_prompt_source_folder,
             promote_staged_source_import,
             record_usage_event,
@@ -24945,7 +25355,6 @@ mod tests {
         );
         assert_eq!(startup.index.skills_indexed, startup.skills.len());
 
-        assert!(startup.agent_skill_statuses.is_empty());
         assert!(startup.agent_doctors.is_empty());
         assert!(startup.source_governance.is_empty());
         assert!(startup.operation_runners.is_empty());
@@ -24955,10 +25364,6 @@ mod tests {
 
         let hydration =
             hydrate_runtime_snapshot_blocking().expect("deferred runtime cards should hydrate");
-        assert_eq!(
-            hydration.agent_skill_statuses.len(),
-            full.agent_skill_statuses.len()
-        );
         assert_eq!(hydration.agent_doctors.len(), full.agent_doctors.len());
         assert_eq!(
             hydration.source_governance.len(),
@@ -25298,7 +25703,6 @@ mod tests {
             skills,
             sources,
             agents,
-            agent_skill_statuses: Vec::new(),
             agent_adapters,
             agent_doctors: Vec::new(),
             adapter_safety_checks,
@@ -25448,71 +25852,6 @@ mod tests {
             .agent_adapters
             .iter()
             .any(|adapter| adapter.id == "codex" && adapter.detected));
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn agent_skill_statuses_report_installed_missing_and_agent_gaps() {
-        let root = std::env::temp_dir().join(format!(
-            "skillhub-agent-status-test-{}",
-            unix_timestamp_string()
-        ));
-        let agent_root = root.join("codex-skills");
-        fs::create_dir_all(agent_root.join("paper-workflow")).unwrap();
-        fs::write(
-            agent_root.join("paper-workflow").join("SKILL.md"),
-            "---\nname: paper-workflow\ndescription: test\n---\n",
-        )
-        .unwrap();
-        for skill_name in ["paper-workflow", "figure-planner"] {
-            let skill_root = active_skills_dir(&root).join(skill_name);
-            fs::create_dir_all(&skill_root).unwrap();
-            fs::write(
-                skill_root.join("SKILL.md"),
-                format!("---\nname: {skill_name}\ndescription: Host eligibility fixture.\n---\n"),
-            )
-            .unwrap();
-        }
-        let skills = vec![
-            test_skill_card("paper-workflow", "paper-pack", "paper-workflow", false),
-            test_skill_card("figure-planner", "paper-pack", "figure-planner", false),
-        ];
-        let agents = vec![
-            AgentCard {
-                id: "codex".to_string(),
-                name: "OpenAI Codex".to_string(),
-                path: agent_root.display().to_string(),
-                detected: true,
-                managed: true,
-                enabled: true,
-                skill_count: 0,
-            },
-            AgentCard {
-                id: "antigravity".to_string(),
-                name: "Antigravity".to_string(),
-                path: root.join("antigravity-skills").display().to_string(),
-                detected: false,
-                managed: false,
-                enabled: false,
-                skill_count: 0,
-            },
-        ];
-
-        let statuses = derive_agent_skill_statuses(&root, &skills, &agents);
-        assert!(statuses.iter().any(|status| {
-            status.agent_id == "codex"
-                && status.skill_folder_name == "paper-workflow"
-                && status.status == "installed"
-        }));
-        assert!(statuses.iter().any(|status| {
-            status.agent_id == "codex"
-                && status.skill_folder_name == "figure-planner"
-                && status.status == "missing"
-        }));
-        assert!(statuses.iter().any(|status| {
-            status.agent_id == "antigravity" && status.status == "agent-missing"
-        }));
 
         let _ = fs::remove_dir_all(root);
     }
@@ -25999,44 +26338,6 @@ mod tests {
         )
         .expect("allowlist should parse");
         assert_eq!(enabled, vec!["research".to_string()]);
-
-        let recipient_root = root.join("recipient-skills");
-        let entry_name = "research";
-        let recipient_entry = recipient_root.join(entry_name);
-        fs::create_dir_all(&recipient_entry).expect("recipient entry should create");
-        fs::copy(
-            active_root.join(entry_name).join("SKILL.md"),
-            recipient_entry.join("SKILL.md"),
-        )
-        .expect("recipient manifest should copy");
-        let mut shared_skill = test_skill_card(
-            "source-a__shared",
-            "source-a",
-            "github_sources\\source-a\\shared",
-            false,
-        );
-        shared_skill.name = "shared".to_string();
-        let parent_skill = test_skill_card("source-a", "source-a", "skills\\source-a", true);
-        let agent = AgentCard {
-            id: "agent-codex-test".to_string(),
-            name: "ChatGPT Desktop / OpenAI Codex".to_string(),
-            path: recipient_root.display().to_string(),
-            detected: true,
-            managed: true,
-            enabled: true,
-            skill_count: 0,
-        };
-        let statuses = derive_agent_skill_statuses(&root, &[shared_skill, parent_skill], &[agent]);
-        assert!(statuses.iter().any(|status| {
-            status.skill_folder_name == "source-a__shared"
-                && status.status == "routed-via-parent"
-                && status.expected_path.ends_with("research")
-        }));
-        assert!(statuses.iter().any(|status| {
-            status.skill_folder_name == "source-a"
-                && status.status == "installed"
-                && status.expected_path.ends_with("research")
-        }));
 
         let _ = fs::remove_dir_all(root);
     }
@@ -27262,6 +27563,316 @@ mod tests {
         assert_eq!(result.outcome, "released", "{result:?}");
         assert!(external_skills::is_link(&skills));
         fs::remove_dir(&skills).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn router_fixture(name: &str) -> (PathBuf, PathBuf) {
+        let root = v33_temp_root(name);
+        let sources = active_sources_dir(&root);
+        fs::create_dir_all(&sources).unwrap();
+        (root, sources)
+    }
+
+    fn write_router_skill(folder: &Path, name: &str, description: &str, body: &str) {
+        fs::create_dir_all(folder).unwrap();
+        fs::write(
+            folder.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\n{body}\n"),
+        )
+        .unwrap();
+    }
+
+    fn router_body(sources: &Path, router: &str) -> String {
+        fs::read_to_string(
+            sources
+                .join(ROUTER_HUB_FOLDER)
+                .join(router)
+                .join("SKILL.md"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_rerun_leaves_every_parent_untouched() {
+        let (root, sources) = router_fixture("router-rerun");
+        write_router_skill(&sources.join("pack/skills/a"), "a", "writes papers", "a");
+        write_router_skill(&sources.join("pack/skills/b"), "b", "draws figures", "b");
+        let first = plan_or_write_router_hubs(&root, true, true).unwrap();
+        assert_eq!((first.written_count, first.unchanged_count), (1, 0));
+        let second = plan_or_write_router_hubs(&root, true, true).unwrap();
+        assert_eq!((second.written_count, second.unchanged_count), (0, 1));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_single_pack_path_writes_the_same_parent_as_the_full_rebuild() {
+        let (root, sources) = router_fixture("router-same-text");
+        let repo = sources.join("paper-pack");
+        write_router_skill(&repo.join("skills/a"), "a", "writes papers", "a");
+        write_router_skill(&repo.join("skills/b"), "b-skill", "用中文写论文。", "b");
+        let connection = open_index_database(&root).unwrap();
+        plan_or_write_router_hubs(&root, true, true).unwrap();
+        let full = router_body(&sources, "paper-pack");
+        assert!(
+            full.contains("`$b-skill` — 用中文写论文；来源文件："),
+            "{full}"
+        );
+
+        fs::create_dir_all(active_skills_dir(&root).join("paper-pack")).unwrap();
+        fs::write(
+            active_skills_dir(&root).join("paper-pack").join("SKILL.md"),
+            "x",
+        )
+        .unwrap();
+        connection
+            .execute(
+                "INSERT INTO sources (id, name, source_type, url, local_path, install_mode, category_id, note, enabled, created_at, updated_at)
+                 VALUES ('pack-id', 'paper-pack', 'skill', '', ?1, 'scan', '', '', 1, '1', '1')",
+                params![repo.display().to_string()],
+            )
+            .unwrap();
+        fs::remove_file(
+            sources
+                .join(ROUTER_HUB_FOLDER)
+                .join("paper-pack")
+                .join("SKILL.md"),
+        )
+        .unwrap();
+        let touched = BTreeSet::from(["pack-id".to_string()]);
+        assert!(refresh_touched_parents(&root, &connection, &touched).unwrap());
+        assert_eq!(router_body(&sources, "paper-pack"), full);
+        drop(connection);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn switching_off_one_copy_keeps_the_same_named_copy_callable() {
+        let (root, sources) = router_fixture("router-disabled-copy");
+        let repo = sources.join("pack");
+        write_router_skill(&repo.join("skills/x"), "x", "same", "same body");
+        write_router_skill(&repo.join(".claude/skills/x"), "x", "same", "same body");
+        let mut discovery = RouterDiscovery::all();
+        discovery
+            .disabled
+            .insert(normalize_router_child_path(&router_child_absolute_path(
+                &repo.join("skills/x/SKILL.md"),
+            )));
+        let links = collect_child_skill_links_for_collection(&repo, &discovery);
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(links[0].relative_path, ".claude/skills/x/SKILL.md");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_skill_with_an_unusable_name_does_not_stop_the_rest() {
+        let (root, sources) = router_fixture("router-odd-name");
+        let repo = sources.join("pack");
+        write_router_skill(&repo.join("skills/论文`写作"), "论文写作", "写论文", "x");
+        write_router_skill(&repo.join("skills/fine"), "fine", "fine", "x");
+        let report = plan_or_write_router_hubs(&root, true, true).unwrap();
+        assert_eq!(report.plans[0].child_count, 2);
+        let body = router_body(&sources, "pack");
+        assert!(
+            body.contains("`$论文写作` —"),
+            "the backtick stays out: {body}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unpacked_zips_count_only_when_the_repository_has_no_skill_of_its_own() {
+        let (root, sources) = router_fixture("router-extracted");
+        let both = sources.join("both");
+        write_router_skill(&both.join("skills/own"), "own", "own", "x");
+        write_router_skill(&both.join(".skillhub-extracted/old/x"), "old", "old", "x");
+        let only = sources.join("only");
+        write_router_skill(
+            &only.join(".skillhub-extracted/pkg/x"),
+            "unpacked",
+            "u",
+            "x",
+        );
+        let discovery = RouterDiscovery::all();
+        let names = |repo: &Path| {
+            collect_child_skill_links_for_collection(repo, &discovery)
+                .into_iter()
+                .map(|link| link.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&both), ["own"]);
+        assert_eq!(names(&only), ["unpacked"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_paths_and_prompt_folders_are_not_walked() {
+        let (root, sources) = router_fixture("router-configured");
+        let explicit = sources.join("explicit");
+        write_router_skill(&explicit.join("skills/wanted"), "wanted", "w", "x");
+        write_router_skill(&explicit.join("skills/other"), "other", "o", "x");
+        let prompt = sources.join("as-prompt");
+        write_router_skill(&prompt.join("skills/ignored"), "ignored", "i", "x");
+        let mut discovery = RouterDiscovery::all();
+        let config = |mode: &str, kind: &str, paths: &[&str]| SourceConfig {
+            name: String::new(),
+            url: String::new(),
+            source_type: kind.to_string(),
+            mode: mode.to_string(),
+            category_id: String::new(),
+            note: String::new(),
+            skill_paths: paths.iter().map(|path| path.to_string()).collect(),
+        };
+        discovery.configured.insert(
+            "explicit".to_string(),
+            config("explicit", "skill", &["skills/wanted", "../escape"]),
+        );
+        discovery
+            .configured
+            .insert("as-prompt".to_string(), config("scan", "prompt", &[]));
+        let links = collect_child_skill_links_for_collection(&explicit, &discovery);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].name, "wanted");
+        #[cfg(windows)]
+        {
+            let outside = root.join("outside-folder");
+            write_router_skill(&outside.join("x"), "outside", "o", "x");
+            assert!(make_directory_junction(&outside, &explicit.join("linked")));
+            discovery.configured.insert(
+                "explicit".to_string(),
+                config("explicit", "skill", &["linked/x"]),
+            );
+            assert!(collect_child_skill_links_for_collection(&explicit, &discovery).is_empty());
+        }
+        assert!(collect_child_skill_links_for_collection(&prompt, &discovery).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_rebuild_publishes_without_the_script_and_a_removed_source_leaves() {
+        let (root, sources) = router_fixture("catalog-publish");
+        write_router_skill(&sources.join("alpha/skills/a"), "a", "a", "x");
+        write_router_skill(&sources.join("beta/skills/b"), "b", "b", "x");
+        let report = plan_or_write_router_hubs(&root, true, true).unwrap();
+        publish_active_catalog(&root, &report).unwrap();
+        let active = active_skills_dir(&root);
+        assert!(external_skills::is_link(&active.join("alpha")));
+        assert!(active.join("beta").join("SKILL.md").is_file());
+        assert!(reports_dir(&root).join("last-sync.md").is_file());
+
+        fs::remove_dir_all(sources.join("beta")).unwrap();
+        let report = plan_or_write_router_hubs(&root, true, true).unwrap();
+        publish_active_catalog(&root, &report).unwrap();
+        assert!(active.join("alpha").join("SKILL.md").is_file());
+        assert!(!active.join("beta").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn examples_in_a_packs_own_text_do_not_change_what_its_parent_is() {
+        let (root, sources) = router_fixture("router-own-text");
+        write_router_skill(
+            &sources.join("writer"),
+            "writer",
+            "writes",
+            "```text\n- [PROMPT] an example title\n- [CHILD-SKILL] another example\n```",
+        );
+        let report = plan_or_write_router_hubs(&root, true, true).unwrap();
+        assert_eq!(report.plans[0].router_skill_name, "writer");
+        let entry = sources.join(ROUTER_HUB_FOLDER).join("writer");
+        let body = fs::read_to_string(entry.join("SKILL.md")).unwrap();
+        assert!(body.contains("[PROMPT] an example title"), "kept: {body}");
+        let sources_root = sources.canonicalize().unwrap();
+        assert!(delivery_manifest_is_valid(
+            &entry,
+            Some(sources_root.as_path())
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_prompt_entry_exists_only_when_asked_for_and_only_with_prompts() {
+        let (root, sources) = router_fixture("prompt-entry");
+        let long = "Please rewrite the text below clearly and keep every fact as it is, without adding anything new at all.";
+        let collection = sources.join("research-writing--someone");
+        fs::create_dir_all(&collection).unwrap();
+        fs::write(
+            collection.join("README.md"),
+            format!("## 润色\n\n```\n{long}\n```\n\n## 缩写\n\n```\n{long}\n```\n"),
+        )
+        .unwrap();
+        let links_only = sources.join("links--someone");
+        fs::create_dir_all(&links_only).unwrap();
+        fs::write(links_only.join("README.md"), "# Links\n- [a](https://a)\n").unwrap();
+        let name = "prompt-research-writing";
+        let entry = sources.join(ROUTER_HUB_FOLDER).join(name);
+
+        let off = plan_or_write_router_hubs(&root, true, true).unwrap();
+        assert!(off
+            .plans
+            .iter()
+            .all(|plan| plan.router_skill_name.is_empty()));
+
+        fs::create_dir_all(private_state_dir(&root)).unwrap();
+        fs::write(
+            prompt_entries_file(&root),
+            serde_json::json!({ "folders": ["research-writing--someone", "links--someone"] })
+                .to_string(),
+        )
+        .unwrap();
+        let on = plan_or_write_router_hubs(&root, true, true).unwrap();
+        let planned = on
+            .plans
+            .iter()
+            .filter(|plan| !plan.router_skill_name.is_empty())
+            .collect::<Vec<_>>();
+        assert_eq!(planned.len(), 1, "a link list gets no entry");
+        assert_eq!(planned[0].router_skill_name, name);
+        assert_eq!(planned[0].child_count, 2);
+        assert!(skill_delivery::manifest_is_deliverable(&entry));
+        let sources_root = sources.canonicalize().unwrap();
+        assert!(
+            delivery_manifest_is_valid(&entry, Some(sources_root.as_path())),
+            "the check after delivery accepts it"
+        );
+        // A line pointing outside the source and the entry does not pass.
+        let manifest = fs::read_to_string(entry.join("SKILL.md")).unwrap();
+        let outside = root.join("outside.md");
+        fs::write(&outside, "x").unwrap();
+        fs::write(
+            entry.join("SKILL.md"),
+            format!(
+                "{manifest}- [PROMPT] `x` — x；文件：`{}`\n",
+                outside.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        assert!(!delivery_manifest_is_valid(
+            &entry,
+            Some(sources_root.as_path())
+        ));
+        fs::write(entry.join("SKILL.md"), &manifest).unwrap();
+        assert_eq!(
+            fs::read_dir(entry.join(prompt_items::PROMPT_FILES_FOLDER))
+                .unwrap()
+                .count(),
+            2
+        );
+        assert!(matches!(
+            generated_agent_skill_dependency(&fs::read_to_string(entry.join("SKILL.md")).unwrap()),
+            Some(GeneratedAgentSkillDependency::Source(source)) if source == "research-writing--someone"
+        ));
+        let again = plan_or_write_router_hubs(&root, true, true).unwrap();
+        assert_eq!(again.written_count, 0);
+
+        fs::write(
+            prompt_entries_file(&root),
+            serde_json::json!({ "folders": [] }).to_string(),
+        )
+        .unwrap();
+        plan_or_write_router_hubs(&root, true, true).unwrap();
+        assert!(!entry.exists(), "the entry and its files leave together");
+        assert!(collection.join("README.md").is_file(), "the source stays");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -30519,6 +31130,32 @@ mod tests {
             source_popularity_cache_status_for_error("GitHub API status 404 for owner/repo"),
             "error"
         );
+        // The words people see are the ones that arrive here.
+        for code in [403, 429, 503] {
+            assert_eq!(
+                source_popularity_cache_status_for_error(&format_github_api_status_error(
+                    code,
+                    "owner",
+                    "repo",
+                    if code == 403 { "0" } else { "" },
+                    "1786032416",
+                    "API rate limit exceeded",
+                )),
+                "deferred",
+                "{code}"
+            );
+        }
+        assert_eq!(
+            source_popularity_cache_status_for_error(&format_github_api_status_error(
+                404,
+                "owner",
+                "repo",
+                "",
+                "",
+                "Not Found",
+            )),
+            "error"
+        );
     }
 
     #[test]
@@ -31752,7 +32389,7 @@ mod tests {
             "[Console]::Error.WriteLine('fixture failure'); exit 3",
         )
         .unwrap();
-        let error = run_skillhub_script_no_pull(&root).unwrap_err();
+        let error = run_skillhub_script_with_env(&root, &[]).unwrap_err();
         assert!(
             error.contains("设置 → 帮助与诊断 → 生成排错报告"),
             "{error}"
@@ -31896,6 +32533,7 @@ mod tests {
                 path: clone.clone(),
                 from: from.clone(),
                 to,
+                rewritten: false,
             }],
         )
         .unwrap();

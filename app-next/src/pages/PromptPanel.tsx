@@ -1,15 +1,17 @@
-// Prompt material in the skill drawer (restored from 3.2.x, lost in the 3.3 rewrite): a
-// prompt source is not an installed Skill, so it is used by copy and paste. The panel
-// shows which tools are ready, which files go into the copy, lets the person add the
-// task, copies the full invocation, opens the folder, and can create a Skill launcher
-// that points at the prompt (PromptLauncherAction) for tools that only call Skills.
+// Prompt material in the skill drawer. A Prompt source is not an installed Skill: its
+// single prompts are listed here to copy one at a time, and the person can turn on a
+// generated entry to call them from an AI tool by name. A source with no recognisable
+// prompts (a link list, a software project) gets neither; its documents can still be
+// copied as a whole under 整份资料.
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Icon } from "../icons";
 import { getLang, t } from "../i18n";
 import { copyTextToClipboard, hasTauriRuntime, showUiToast } from "../appShared";
-import { PromptLauncherAction } from "../PromptLauncherAction";
-import type { PromptInvocationCard } from "../types";
+import { ToggleSwitch } from "../components/ui";
+import { fillPrompt } from "../promptFill";
+import * as skillApi from "../skillApi";
+import type { PromptInvocationCard, PromptItem, PromptSourceItems } from "../types";
 
 const TASK_COPY = {
   zh: { task: "本次任务", placeholder: "说明目标、材料与输出要求…", preview: "查看将复制的完整内容" },
@@ -23,38 +25,172 @@ function formatSize(bytes: number) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-export function PromptPanel({ sourceId, onCreated }: {
+function errorText(reason: unknown) {
+  return reason instanceof Error ? reason.message : String(reason);
+}
+
+function PromptEntrySwitch({ source, onChanged }: { source: PromptSourceItems; onChanged: (enabled: boolean) => void }) {
+  const [busy, setBusy] = useState(false);
+  const enabled = source.entryEnabled;
+  const example = `/${source.entryName} ${source.items[0]?.id ?? ""}`.trimEnd();
+  const toggle = async () => {
+    setBusy(true);
+    try {
+      await skillApi.setPromptEntry(source.sourceId, !enabled);
+      onChanged(!enabled);
+    } catch (reason) {
+      showUiToast(errorText(reason), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <section className="prompt-call" data-testid="prompt-entry">
+      <div className="prompt-call-head">
+        <div>
+          <strong>{t("prompt.callTitle")}</strong>
+          <small>{enabled ? t("prompt.callOn") : t("prompt.callOff")}</small>
+        </div>
+        <ToggleSwitch
+          busy={busy}
+          disabled={busy}
+          enabled={enabled}
+          label={t("prompt.callTitle")}
+          onClick={() => void toggle()}
+          showLabel={false}
+          testId="prompt-entry-switch"
+        />
+      </div>
+      {enabled && (
+        <div className="prompt-call-usage">
+          <code>{example}</code>
+          <button
+            className="icon-action"
+            aria-label={t("prompt.copyCommand")}
+            onClick={() => void copyTextToClipboard(`/${source.entryName}`, t("prompt.commandCopied"))}
+            title={t("prompt.copyCommand")}
+            type="button"
+          >
+            <Icon name="copy" />
+          </button>
+        </div>
+      )}
+      {source.needsReview && (
+        <p className="prompt-call-held"><Icon name="shield" /> {t("prompt.callHeld")}</p>
+      )}
+    </section>
+  );
+}
+
+function PromptItemRow({ item, sourceId, open, onToggle }: {
+  item: PromptItem;
   sourceId: string;
-  onCreated: () => Promise<unknown>;
+  open: boolean;
+  onToggle: () => void;
 }) {
-  const runtimeAvailable = hasTauriRuntime();
+  const [text, setText] = useState<string | null>(null);
+  const [input, setInput] = useState("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!open || text !== null) return;
+    let cancelled = false;
+    skillApi.readPromptItem(sourceId, item.id)
+      .then(result => { if (!cancelled) setText(result); })
+      .catch(reason => { if (!cancelled) setError(errorText(reason)); });
+    return () => { cancelled = true; };
+  }, [open, text, sourceId, item.id]);
+
+  const copyNow = async () => {
+    try {
+      const current = await skillApi.readPromptItem(sourceId, item.id);
+      await copyTextToClipboard(fillPrompt(current, input).text, t("prompt.copied", { title: item.title }));
+    } catch (reason) {
+      showUiToast(errorText(reason), "error");
+    }
+  };
+  const filled = text === null ? null : fillPrompt(text, input);
+
+  return (
+    <li className={`prompt-item${open ? " is-open" : ""}`} data-testid={`prompt-item-${item.id}`}>
+      <div className="prompt-item-row">
+        <button aria-expanded={open} className="prompt-item-title" onClick={onToggle} type="button">
+          <strong>{item.title}</strong>
+          {!open && <small>{item.preview}</small>}
+        </button>
+        <button className="ghost-action small" data-testid={`prompt-copy-${item.id}`} onClick={() => void copyNow()} type="button">
+          <Icon name="copy" /> {t("prompt.copy")}
+        </button>
+      </div>
+      {open && (
+        <div className="prompt-item-detail">
+          <label>
+            <span>{t("prompt.input")}</span>
+            <textarea onChange={event => setInput(event.target.value)} placeholder={t("prompt.inputHint")} value={input} />
+          </label>
+          {error && <p className="drawer-notice problem">{error}</p>}
+          {filled && <pre>{filled.text}</pre>}
+        </div>
+      )}
+    </li>
+  );
+}
+
+function PromptItems({ source }: { source: PromptSourceItems }) {
+  const [query, setQuery] = useState("");
+  const [openId, setOpenId] = useState("");
+  const visible = useMemo(() => {
+    const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (words.length === 0) return source.items;
+    return source.items.filter(item => {
+      const haystack = `${item.title} ${item.id} ${item.preview}`.toLowerCase();
+      return words.every(word => haystack.includes(word));
+    });
+  }, [query, source.items]);
+  return (
+    <section className="drawer-block prompt-items" data-testid="prompt-items">
+      <input
+        aria-label={t("prompt.search", { n: source.items.length })}
+        onChange={event => setQuery(event.target.value)}
+        placeholder={t("prompt.search", { n: source.items.length })}
+        type="search"
+        value={query}
+      />
+      {visible.length === 0 ? (
+        <p className="muted">{t("prompt.noMatch")}</p>
+      ) : (
+        <ul>
+          {visible.map(item => (
+            <PromptItemRow
+              item={item}
+              key={item.id}
+              onToggle={() => setOpenId(current => (current === item.id ? "" : item.id))}
+              open={openId === item.id}
+              sourceId={source.sourceId}
+            />
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function WholeMaterial({ sourceId }: { sourceId: string }) {
   const [card, setCard] = useState<PromptInvocationCard | null>(null);
   const [error, setError] = useState("");
   const [task, setTask] = useState("");
   const words = TASK_COPY[getLang()] ?? TASK_COPY.zh;
 
   useEffect(() => {
-    if (!runtimeAvailable) return;
     let cancelled = false;
     setCard(null);
     setError("");
     invoke<PromptInvocationCard>("load_prompt_invocation", { sourceId })
       .then(result => { if (!cancelled) setCard(result); })
-      .catch(reason => { if (!cancelled) setError(reason instanceof Error ? reason.message : String(reason)); });
+      .catch(reason => { if (!cancelled) setError(errorText(reason)); });
     return () => { cancelled = true; };
-  }, [sourceId, runtimeAvailable]);
+  }, [sourceId]);
 
-  if (!runtimeAvailable) {
-    return (
-      <section className="drawer-notice" data-testid="prompt-panel">
-        <Icon name="info" />
-        <div>
-          <strong>{t("lib.promptNotSkill")}</strong>
-          <span>{t("lib.promptMethodBody")}</span>
-        </div>
-      </section>
-    );
-  }
   if (error) return <p className="drawer-notice problem">{t("lib.promptLoadFailed", { message: error })}</p>;
   if (!card) return <p className="muted">{t("lib.promptPreparing")}</p>;
 
@@ -64,18 +200,15 @@ export function PromptPanel({ sourceId, onCreated }: {
       await invoke("open_prompt_source_folder", { sourceId: card.sourceId });
       showUiToast(t("lib.promptOpened"), "ok");
     } catch (reason) {
-      showUiToast(t("lib.promptOpenFailed", { message: reason instanceof Error ? reason.message : String(reason) }), "error");
+      showUiToast(t("lib.promptOpenFailed", { message: errorText(reason) }), "error");
     }
   };
 
   return (
-    <div className="prompt-panel" data-testid="prompt-panel">
+    <>
       <section className="drawer-notice">
         <Icon name="info" />
-        <div>
-          <strong>{t("lib.promptNotSkill")}</strong>
-          <span>{t("lib.promptMethodBody")}</span>
-        </div>
+        <div><span>{t("lib.promptMethodBody")}</span></div>
       </section>
       <section className={`drawer-notice${card.workspaceComplete ? "" : " warn"}`}>
         <Icon name={card.workspaceComplete ? "shield" : "alert"} />
@@ -133,7 +266,64 @@ export function PromptPanel({ sourceId, onCreated }: {
           <Icon name="folder" /> {t("lib.promptOpenFolder")}
         </button>
       </div>
-      <PromptLauncherAction onCreated={onCreated} sourceId={card.sourceId} />
+    </>
+  );
+}
+
+export function PromptPanel({ sourceId }: { sourceId: string }) {
+  const runtimeAvailable = hasTauriRuntime();
+  const [source, setSource] = useState<PromptSourceItems | null | undefined>(undefined);
+
+  useEffect(() => {
+    if (!runtimeAvailable) return;
+    let cancelled = false;
+    setSource(undefined);
+    skillApi.listPromptItems()
+      .then(list => { if (!cancelled) setSource(list.find(item => item.sourceId === sourceId) ?? null); })
+      .catch(() => { if (!cancelled) setSource(null); });
+    return () => { cancelled = true; };
+  }, [sourceId, runtimeAvailable]);
+
+  if (!runtimeAvailable) {
+    return (
+      <section className="drawer-notice" data-testid="prompt-panel">
+        <Icon name="info" />
+        <div>
+          <strong>{t("lib.promptNotSkill")}</strong>
+          <span>{t("lib.promptMethodBody")}</span>
+        </div>
+      </section>
+    );
+  }
+  if (source === undefined) return <p className="muted">{t("lib.promptPreparing")}</p>;
+
+  const hasItems = Boolean(source && source.items.length > 0);
+  return (
+    <div className="prompt-panel" data-testid="prompt-panel">
+      {source && hasItems ? (
+        <>
+          <PromptEntrySwitch
+            onChanged={enabled => setSource(current => (current ? { ...current, entryEnabled: enabled } : current))}
+            source={source}
+          />
+          <PromptItems source={source} />
+          <details className="prompt-whole">
+            <summary>{t("prompt.whole")}</summary>
+            <WholeMaterial sourceId={sourceId} />
+          </details>
+        </>
+      ) : (
+        <>
+          <section className="drawer-notice">
+            <Icon name="info" />
+            <div>
+              <strong>{t("prompt.noneTitle")}</strong>
+              <span>{t("prompt.none")}</span>
+            </div>
+          </section>
+          <WholeMaterial sourceId={sourceId} />
+        </>
+      )}
     </div>
   );
 }

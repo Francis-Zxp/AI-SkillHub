@@ -35,6 +35,9 @@ pub(crate) struct PendingFastForward {
     pub path: PathBuf,
     pub from: String,
     pub to: String,
+    /// The upstream rewrote its history and nobody committed in this copy.
+    #[serde(default)]
+    pub rewritten: bool,
 }
 
 #[derive(Deserialize)]
@@ -682,12 +685,80 @@ pub(crate) fn fast_forward(repo: &Path, from: &str, to: &str) -> Result<(), Stri
     if head(repo)? != from.to_lowercase() {
         return Err("本地版本在检查之后变了，这次不更新。".to_string());
     }
+    land(
+        repo,
+        to,
+        &["merge", "--ff-only", "--no-overwrite-ignore", "--quiet", to],
+    )
+}
+
+/// As `fast_forward`, for an upstream that rewrote its history: the branch cannot
+/// fast-forward, and the old revision stays reachable through the backup taken before
+/// every update. `reset --keep` refuses to overwrite a file changed in this copy, but it
+/// replaces ignored ones. So anything in the way of a path the new revision adds, at the
+/// path or at a folder above it, is refused first.
+pub(crate) fn follow_rewritten_history(repo: &Path, from: &str, to: &str) -> Result<(), String> {
+    if !is_revision(from) || !is_revision(to) {
+        return Err("Git 版本号无效。".to_string());
+    }
+    if head(repo)? != from.to_lowercase() {
+        return Err("本地版本在检查之后变了，这次不更新。".to_string());
+    }
+    let added = git(
+        repo,
+        &[
+            "diff-tree",
+            "-r",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=A",
+            "-z",
+            from,
+            to,
+        ],
+    )?;
+    for path in added
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+    {
+        let path = checked_path(path)?;
+        if !path_is_free(repo, &path) {
+            return Err(format!("新版本会覆盖本地文件：{path}"));
+        }
+    }
+    land(repo, to, &["reset", "--quiet", "--keep", to])
+}
+
+/// Nothing is at `path` and every folder above it is a real folder or absent. Anything
+/// that cannot be determined is not free.
+fn path_is_free(repo: &Path, path: &str) -> bool {
+    let mut current = repo.to_path_buf();
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+            Ok(metadata) => {
+                if parts.peek().is_none()
+                    || !metadata.is_dir()
+                    || crate::external_skills::is_link(&current)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// What lands must be the bytes that were scanned: no filter program may turn a clean
+/// blob into something else on the way to the disk, and a repository's .gitattributes
+/// must not be able to start one. Imports already work this way. The same goes for hooks:
+/// a local hook could fetch and write files (a submodule, say) that nothing checked.
+/// Imports point at this same empty path.
+fn land(repo: &Path, to: &str, command: &[&str]) -> Result<(), String> {
     keep_blob_encoding(repo)?;
-    // What lands must be the bytes that were scanned: no filter program may turn
-    // a clean blob into something else on the way to the disk, and a repository's
-    // .gitattributes must not be able to start one. Imports already work this way.
-    // The same goes for hooks: a local post-merge hook could fetch and write files
-    // (a submodule, say) that nothing checked. Imports point at this same empty path.
     let mut args = vec![
         "-c".to_string(),
         "merge.autoStash=false".to_string(),
@@ -700,11 +771,7 @@ pub(crate) fn fast_forward(repo: &Path, from: &str, to: &str) -> Result<(), Stri
         args.push("-c".to_string());
         args.push(setting);
     }
-    args.extend(
-        ["merge", "--ff-only", "--no-overwrite-ignore", "--quiet", to]
-            .iter()
-            .map(|value| value.to_string()),
-    );
+    args.extend(command.iter().map(|value| value.to_string()));
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     git_merge(repo, &args)?;
     if head(repo)? != to.to_lowercase() {
@@ -730,6 +797,75 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn a_rewritten_upstream_is_followed_only_onto_what_was_scanned() {
+        let root = std::env::temp_dir().join(format!(
+            "skillhub-rewrite-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let upstream = root.join("upstream");
+        let clone = root.join("clone");
+        fs::create_dir_all(&upstream).unwrap();
+        run(&upstream, &["init", "-q", "-b", "main"]);
+        fs::write(upstream.join("base.md"), "base").unwrap();
+        let base = commit_all(&upstream, "base");
+        fs::write(upstream.join("old.md"), "old").unwrap();
+        let old = commit_all(&upstream, "old line");
+        run(&root, &["clone", "-q", "upstream", "clone"]);
+        fs::write(clone.join(".skillhub-source.json"), "{}").unwrap();
+
+        run(&upstream, &["reset", "-q", "--hard", &base]);
+        fs::write(upstream.join("new.md"), "new").unwrap();
+        let new = commit_all(&upstream, "new line");
+        run(&clone, &["fetch", "-q"]);
+
+        assert!(
+            fast_forward(&clone, &old, &new).is_err(),
+            "cannot fast-forward"
+        );
+        assert!(
+            follow_rewritten_history(&clone, &base, &new).is_err(),
+            "not at `from`"
+        );
+        assert!(is_at(&clone, &old));
+
+        // A file here that the new revision would add is not overwritten.
+        fs::write(clone.join("new.md"), "mine").unwrap();
+        assert!(follow_rewritten_history(&clone, &old, &new).is_err());
+        assert_eq!(fs::read_to_string(clone.join("new.md")).unwrap(), "mine");
+        assert!(is_at(&clone, &old));
+        fs::remove_file(clone.join("new.md")).unwrap();
+
+        // Nor does a local file standing where the new revision needs a folder go.
+        run(&upstream, &["reset", "-q", "--hard", &base]);
+        fs::create_dir_all(upstream.join("skills/cache")).unwrap();
+        fs::write(upstream.join("skills/cache/x.md"), "x").unwrap();
+        let with_folder = commit_all(&upstream, "folder line");
+        run(&clone, &["fetch", "-q", "--force"]);
+        fs::create_dir_all(clone.join("skills")).unwrap();
+        fs::write(clone.join("skills/cache"), "mine").unwrap();
+        assert!(follow_rewritten_history(&clone, &old, &with_folder).is_err());
+        assert_eq!(
+            fs::read_to_string(clone.join("skills/cache")).unwrap(),
+            "mine"
+        );
+        assert!(is_at(&clone, &old));
+        fs::remove_dir_all(clone.join("skills")).unwrap();
+
+        follow_rewritten_history(&clone, &old, &new).unwrap();
+        assert!(is_at(&clone, &new));
+        assert!(clone.join("new.md").is_file());
+        assert!(
+            !clone.join("old.md").exists(),
+            "the old line's files are gone"
+        );
+        assert!(
+            clone.join(".skillhub-source.json").is_file(),
+            "SkillHub's own record stays"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     fn commit_all(repo: &Path, message: &str) -> String {

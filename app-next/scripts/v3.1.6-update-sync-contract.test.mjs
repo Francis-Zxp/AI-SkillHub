@@ -92,7 +92,7 @@ test("full sync publishes once while local mutations still generate parents befo
   assert.ok(localStart >= 0 && localEnd > localStart);
   assert.ok(fullSync.indexOf("run_skillhub_script_gated(&root") >= 0);
   assert.doesNotMatch(fullSync, /run_skillhub_script_no_pull|plan_or_write_router_hubs|run_diagnostics_export_script/);
-  assert.ok(localSync.indexOf("plan_or_write_router_hubs") < localSync.indexOf("run_skillhub_script_no_pull"));
+  assert.ok(localSync.indexOf("plan_or_write_router_hubs") < localSync.indexOf("publish_active_catalog"));
   assert.match(localSync, /let report = plan_or_write_router_hubs\(root, true, true\)\?;/);
   assert.doesNotMatch(localSync, /if let Ok\(report\) = plan_or_write_router_hubs/);
   // v3.2.8: a pull never widens a sparse cone. Scope reconciliation must run

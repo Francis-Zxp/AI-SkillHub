@@ -66,7 +66,7 @@ import {
   readDismissedAgentCards,
   dismissAgentCards
 } from "./appShared";
-import { displayPath } from "./agentText";
+import { agentAfterSyncHint, displayPath } from "./agentText";
 import { DeferredSurface, useConfirm } from "./components/ui";
 import { LanguageSwitcher, ThemeSwitcher } from "./components/topbarSwitchers";
 import {
@@ -93,6 +93,7 @@ const Dashboard = lazy(() => import("./pages/Dashboard").then(module => ({ defau
 const Library = lazy(() => import("./pages/Library").then(module => ({ default: module.Library })));
 const Agents = lazy(() => import("./pages/Agents").then(module => ({ default: module.Agents })));
 const Settings = lazy(() => import("./pages/Settings").then(module => ({ default: module.Settings })));
+const PromptPalette = lazy(() => import("./pages/PromptPalette").then(module => ({ default: module.PromptPalette })));
 const ImportSheet = lazy(() => import("./pages/ImportSheet").then(module => ({ default: module.ImportSheet })));
 const Onboarding = lazy(() => import("./pages/Onboarding").then(module => ({ default: module.Onboarding })));
 const SkillDrawer = lazy(() => import("./pages/SkillDrawer").then(module => ({ default: module.SkillDrawer })));
@@ -204,6 +205,7 @@ const UI_TEXT_SCALES: Record<UiScalePreset, number> = {
   large: 1.16
 };
 const TERMINAL_PHASES = new Set(["done", "failed", "paused"]);
+const PERSON_MADE_CHANGES = new Set(["target", "takeover", "library", "child-skill", "security-review", "prompt-entry"]);
 const SEARCH_PACK_LIMIT = 8;
 const SEARCH_SKILL_LIMIT = 12;
 
@@ -237,6 +239,9 @@ export function App() {
   // The snapshot is kept without its skillDelivery block; delivery state lives in one place only.
   const [snapshot, setSnapshot] = useState<LegacySnapshot | null>(null);
   const [delivery, setDelivery] = useState<SkillDeliveryState | null>(null);
+  /* The delivery-status listener outlives any one render. */
+  const deliveryRef = useRef(delivery);
+  deliveryRef.current = delivery;
   const [banner, setBanner] = useState<{ error: SkillHubError; scope: BannerScope } | null>(null);
   const [loading, setLoading] = useState(true);
   const [metadataAnalyzing, setMetadataAnalyzing] = useState(false);
@@ -252,6 +257,7 @@ export function App() {
   const [toast, setToast] = useState<{ message: string; tone: ToastTone } | null>(null);
   const [globalSearch, setGlobalSearch] = useState("");
   const [libraryFolderId, setLibraryFolderId] = useState("all");
+  const [promptPaletteOpen, setPromptPaletteOpen] = useState(false);
   const [importSheet, setImportSheet] = useState<{ text: string; autoProbe: boolean; nonce: number } | null>(null);
   const [detail, setDetail] = useState<{ key: string; tab: DrawerTab; nonce: number } | null>(null);
   const [reviewSourceId, setReviewSourceId] = useState("");
@@ -812,6 +818,21 @@ export function App() {
     if (status.phase === "failed" && status.error) showError(status.error, "delivery");
     else clearBanner("delivery");
     if (status.snapshotStale) void reloadLibraryQuietly();
+    announceHowChangesApply(status);
+  }
+
+  /* The tools only look at their skills at certain moments (Antigravity at startup). After
+     a change a person just made, say what it takes to see it instead of letting it look
+     like nothing happened. Jobs nobody asked for stay silent. */
+  function announceHowChangesApply(status: DeliveryJobStatus) {
+    if (status.phase !== "done" || !status.reasons.some(reason => PERSON_MADE_CHANGES.has(reason))) return;
+    const hints = status.agents
+      .filter(result => result.linked + result.removed > 0)
+      .map(result => deliveryRef.current?.agents.find(agent => agent.id === result.agentId))
+      .filter((agent): agent is SkillAgent => Boolean(agent))
+      .map(agentAfterSyncHint)
+      .filter(Boolean);
+    if (hints.length > 0) toastMessage(t("prompt.applied", { hints: hints.join(" · ") }), "ok");
   }
 
   async function reloadLibraryQuietly() {
@@ -1907,6 +1928,10 @@ export function App() {
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
       }
+      if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === "p") {
+        event.preventDefault();
+        if (!document.querySelector("[data-overlay]")) setPromptPaletteOpen(true);
+      }
     };
     const onPaste = (event: ClipboardEvent) => {
       const target = event.target as HTMLElement | null;
@@ -2097,6 +2122,16 @@ export function App() {
           <div className="topbar-actions">
             <LanguageSwitcher current={lang} onChange={changeLang} />
             <ThemeSwitcher current={theme} onChange={changeTheme} />
+            <button
+              aria-label={t("prompt.palette.button")}
+              className="icon-button"
+              data-testid="topbar-prompts"
+              onClick={() => setPromptPaletteOpen(true)}
+              title={t("prompt.palette.button")}
+              type="button"
+            >
+              <Icon name="copy" />
+            </button>
             <button
               aria-label={t("project.openGithub")}
               className="icon-button project-home-link"
@@ -2389,6 +2424,9 @@ export function App() {
       </section>
 
       <Suspense fallback={null}>
+        {promptPaletteOpen && (
+          <PromptPalette onClose={() => setPromptPaletteOpen(false)} onOpenSource={sourceId => openDetail(sourceId)} />
+        )}
         {importSheet && (
           <ImportSheet
             agents={delivery?.agents ?? []}

@@ -312,9 +312,17 @@ mod tests {
         }
         #[cfg(not(windows))]
         std::os::unix::fs::symlink(&second, &link).unwrap();
-        assert!(crate::collect_child_skill_links_for_collection(&first).is_empty());
+        assert!(crate::collect_child_skill_links_for_collection(
+            &first,
+            &crate::RouterDiscovery::all()
+        )
+        .is_empty());
         assert_eq!(
-            crate::collect_child_skill_links_for_collection(&second).len(),
+            crate::collect_child_skill_links_for_collection(
+                &second,
+                &crate::RouterDiscovery::all()
+            )
+            .len(),
             1
         );
         #[cfg(windows)]

@@ -147,6 +147,36 @@ try {
   Assert-True ($run.ExitCode -eq 0) "plain sync exits 0: $($run.Stderr)"
   Assert-True ((Invoke-TestGit $clone @('rev-parse', 'HEAD')) -eq $second) 'without the gate the script still pulls'
 
+  # The upstream rewrites its history: a clean clone is listed to follow it, marked as such.
+  $rewriteUpstream = Join-Path $root 'rewrite-upstream'
+  Invoke-TestGit $root @('init', '-q', '-b', 'main', 'rewrite-upstream') | Out-Null
+  Write-Text (Join-Path $rewriteUpstream 'skills\demo\SKILL.md') "---`nname: demo`ndescription: Rewritten history fixture.`n---`n# demo`n"
+  $base = Commit $rewriteUpstream 'base'
+  Write-Text (Join-Path $rewriteUpstream 'old.md') "old`n"
+  $old = Commit $rewriteUpstream 'old line'
+  $rewritten = Join-Path $sources 'rewritten-pack'
+  $committedHere = Join-Path $sources 'committed-here-pack'
+  Invoke-TestGit $root @('clone', '-q', $rewriteUpstream, $rewritten) | Out-Null
+  Invoke-TestGit $root @('clone', '-q', $rewriteUpstream, $committedHere) | Out-Null
+  Write-Text (Join-Path $committedHere 'mine.md') "mine`n"
+  Invoke-TestGit $committedHere @('add', '-A') | Out-Null
+  Invoke-TestGit $committedHere @('-c', 'user.name=me', '-c', 'user.email=me@example.invalid', 'commit', '-q', '-m', 'mine') | Out-Null
+  Invoke-TestGit $rewriteUpstream @('reset', '-q', '--hard', $base) | Out-Null
+  Write-Text (Join-Path $rewriteUpstream 'new.md') "new`n"
+  $new = Commit $rewriteUpstream 'new line'
+  Remove-Item -LiteralPath $pending -Force -ErrorAction SilentlyContinue
+  $run = Invoke-Sync $pending -Gated -UpdateOnly
+  Assert-True ($run.ExitCode -eq 0) "rewritten-history sync exits 0: $($run.Stderr)"
+  $list = Get-Content -LiteralPath $pending -Raw -Encoding UTF8 | ConvertFrom-Json
+  $item = @($list.items | Where-Object { $_.name -eq 'rewritten-pack' })[0]
+  Assert-True ($null -ne $item -and $item.rewritten -eq $true) 'a rewritten upstream is listed and marked'
+  Assert-True ($item.from -eq $old -and $item.to -eq $new) 'from/to are the local and the rewritten revision'
+  Assert-True ((Invoke-TestGit $rewritten @('rev-parse', 'HEAD')) -eq $old) 'nothing moves before the security scan'
+  Assert-True (@($list.items | Where-Object { $_.name -eq 'committed-here-pack' }).Count -eq 0) 'a copy with commits made here is never moved'
+  $report = Get-Content -LiteralPath $reportJson -Raw -Encoding UTF8 | ConvertFrom-Json
+  $row = @($report.repositories | Where-Object { $_.Repository -eq 'committed-here-pack' })[0]
+  Assert-True ($row.Status -eq 'failed' -and $row.Message -like '*did not come from upstream*') 'and says why'
+
   Write-Host 'PASS: gated sync fetches only and lists the fast-forward; update-only and the skip list do what they say; ungated sync still pulls.'
 } finally {
   if ($root.StartsWith($tempBase, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $root)) {

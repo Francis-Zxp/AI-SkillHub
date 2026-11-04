@@ -190,21 +190,23 @@ function deriveLibraryRows(snapshot: SnapshotInput): LibraryRow[] {
     const owned = ownedBySource.get(source.id) ?? [];
     const callable = owned.filter(skill => isCallableSkill(skill, owned.length));
     const sourceFolder = resolveFolder(source.userFolderId);
-    const kind: LibraryRowKind = callable.length > 0
-      ? "pack"
-      : source.sourceType === "prompt" || source.sourceType === "mixed" ? "prompt" : "empty";
+    // A prompt source stays a prompt source when it has a generated entry to call.
+    const kind: LibraryRowKind = source.sourceType === "prompt"
+      ? "prompt"
+      : callable.length > 0 ? "pack" : source.sourceType === "mixed" ? "prompt" : "empty";
     rows.push({
       key: source.id,
       kind,
       source,
       skill: null,
-      skills: callable,
+      // A prompt source's generated entry is how it is called, not a skill it holds.
+      skills: kind === "prompt" ? [] : callable,
       ownedSkills: owned,
       unit: unitsById.get(source.id) ?? null,
       targets: targetsByUnit.get(source.id) ?? [],
       governance: governanceById.get(source.id) ?? null,
       folderId: sourceFolder,
-      skillFolderIds: callable.map(skill => resolveFolder(skill.userFolderId) || sourceFolder)
+      skillFolderIds: kind === "prompt" ? [] : callable.map(skill => resolveFolder(skill.userFolderId) || sourceFolder)
     });
   }
   for (const skill of standalone) {

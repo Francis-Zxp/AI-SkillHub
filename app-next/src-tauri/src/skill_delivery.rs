@@ -86,7 +86,7 @@ pub(crate) const AGENT_SPECS: &[AgentSpec] = &[
         vendor: "Google",
         deliverable: true,
         experimental: false,
-        after_sync_hint: "重新打开 Antigravity 后生效",
+        after_sync_hint: "完全退出并重新打开 Antigravity 后生效，新开对话不会刷新",
         unsupported_reason: "",
     },
     AgentSpec {
@@ -962,6 +962,39 @@ fn read_unit_sources(connection: &Connection) -> Result<Vec<SourceRow>, String> 
         .map_err(|error| format!("Cannot decode unit sources: {error}"))
 }
 
+/// A launcher from before 3.3.2: a pack of its own that opens a Prompt source. It carries
+/// no content to scan, so it answers to that source's review.
+const PROMPT_LAUNCHER_MARKER: &str = ".skillhub-prompt-launcher.json";
+
+fn launcher_original(local_path: &str) -> Option<String> {
+    let path = Path::new(local_path);
+    if !path
+        .file_name()?
+        .to_string_lossy()
+        .starts_with(crate::prompt_items::ENTRY_PREFIX)
+    {
+        return None;
+    }
+    let marker = crate::read_json(&path.join(PROMPT_LAUNCHER_MARKER))?;
+    marker.get("sourceId")?.as_str().map(str::to_string)
+}
+
+fn hold_launchers_with_their_source(sources: &mut [SourceRow]) {
+    let held = sources
+        .iter()
+        .filter(|source| source.flagged)
+        .map(|source| source.id.clone())
+        .collect::<BTreeSet<_>>();
+    if held.is_empty() {
+        return;
+    }
+    for source in sources.iter_mut() {
+        if launcher_original(&source.local_path).is_some_and(|original| held.contains(&original)) {
+            source.flagged = true;
+        }
+    }
+}
+
 fn read_unit_skills(connection: &Connection) -> Result<Vec<SkillRow>, String> {
     let mut statement = connection
         .prepare(
@@ -1103,7 +1136,8 @@ pub(crate) fn read_delivery_units_at(
         .iter()
         .map(|name| name.to_lowercase())
         .collect::<BTreeSet<_>>();
-    let sources = read_unit_sources(connection)?;
+    let mut sources = read_unit_sources(connection)?;
+    hold_launchers_with_their_source(&mut sources);
     let skills = read_unit_skills(connection)?;
     let mut skills_by_source: HashMap<&str, Vec<&SkillRow>> = HashMap::new();
     for skill in &skills {
@@ -3465,6 +3499,40 @@ mod tests {
         let mut connection = memory_db();
         let report = migrate_v33_delivery_state(&mut connection, &BTreeSet::new(), "abc").unwrap();
         assert_eq!(report.onboarding, "completed");
+    }
+
+    #[test]
+    fn an_old_launcher_answers_to_the_review_of_its_prompt_source() {
+        let folder = std::env::temp_dir().join(format!("prompt-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join(PROMPT_LAUNCHER_MARKER),
+            serde_json::json!({ "sourceId": "the-prompts" }).to_string(),
+        )
+        .unwrap();
+        let row = |id: &str, local_path: &str, flagged| SourceRow {
+            id: id.to_string(),
+            name: id.to_string(),
+            local_path: local_path.to_string(),
+            source_type: String::new(),
+            enabled: true,
+            flagged,
+        };
+        let launcher = folder.display().to_string();
+        let mut sources = vec![
+            row("launcher", &launcher, false),
+            row("the-prompts", "", true),
+        ];
+        hold_launchers_with_their_source(&mut sources);
+        assert!(sources[0].flagged, "held with its source");
+
+        let mut sources = vec![
+            row("launcher", &launcher, false),
+            row("the-prompts", "", false),
+        ];
+        hold_launchers_with_their_source(&mut sources);
+        assert!(!sources[0].flagged, "free with its source");
+        let _ = fs::remove_dir_all(&folder);
     }
 
     #[test]

@@ -598,8 +598,14 @@ fn wrapper(fallback_name: &str, source: &Path) -> Result<String, String> {
         .to_string_lossy()
         .replace('\\', "/");
     // JSON strings are valid YAML quoted scalars, including colons and newlines.
+    // A prompt entry stays something the user calls, in these tools as well.
+    let manual_only = if field(&original, "disable-model-invocation").as_deref() == Some("true") {
+        "disable-model-invocation: true\n"
+    } else {
+        ""
+    };
     let body = format!(
-        "---\nname: {}\ndescription: {}\n---\n\nRead the original skill instructions before performing this skill: [{}](<{}>).\nResolve its relative files and scripts from the original skill directory: `{}`.\nFollow that original SKILL.md; this entry only makes it discoverable.\n\n<!-- source-sha256:{:x} -->\n",
+        "---\nname: {}\ndescription: {}\n{manual_only}---\n\nRead the original skill instructions before performing this skill: [{}](<{}>).\nResolve its relative files and scripts from the original skill directory: `{}`.\nFollow that original SKILL.md; this entry only makes it discoverable.\n\n<!-- source-sha256:{:x} -->\n",
         serde_json::to_string(&name).map_err(|e| e.to_string())?,
         serde_json::to_string(&description).map_err(|e| e.to_string())?,
         name, source_path, parent, Sha256::digest(original.as_bytes())

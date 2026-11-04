@@ -570,7 +570,7 @@ impl SparseScopeReport {
     }
 }
 
-fn now_utc() -> String {
+pub(crate) fn now_utc() -> String {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())

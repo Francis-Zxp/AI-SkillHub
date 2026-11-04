@@ -31,7 +31,6 @@ test("all recipients receive the curated parent-first catalog", () => {
   assert.match(links, /Sync-ManagedSkillDirectory \$codexRoot/);
   assert.match(links, /Recipient Skills root is an external link and was preserved/);
   assert.match(rust, /Same-name child aliases belonged to the old flat catalog/);
-  assert.match(rust, /routed-via-parent/);
   assert.match(i18n, /由父 Skill 调用/);
 });
 
@@ -41,10 +40,6 @@ test("diagnostics and runtime agree on .agents/skills and expand redacted home p
   assert.ok(officialIndex >= 0 && officialIndex < legacyIndex);
   assert.match(diagnostics, /containsSkillMd = \$containsSkillMd/);
   assert.match(rust, /"~\\\\\.agents\\\\skills"/);
-  assert.match(rust, /fn expand_user_home_path/);
-  assert.match(rust, /fn active_agent_entry_names_for_skill/);
-  assert.match(rust, /\.find\(\|path\| path\.join\("SKILL\.md"\)\.is_file\(\)\)/);
-  assert.match(rust, /installed_entry_name/);
 });
 
 test("startup verifies delivery without repeating the full Agent diagnostics scan", () => {
@@ -98,8 +93,6 @@ test("disabled and invalid Skills are not published to a recipient", () => {
   assert.match(rust, /COALESCE\(skill_overrides\.enabled, skills\.enabled, 1\) = 1/);
   assert.match(rust, /COALESCE\(source_overrides\.enabled, sources\.enabled, 1\) = 1/);
   assert.match(links, /Test-ValidSkillManifest/);
-  assert.match(rust, /"skill-disabled"/);
-  assert.match(rust, /"invalid-manifest"/);
 });
 
 test("display-only task bundles are not exposed in primary navigation", () => {

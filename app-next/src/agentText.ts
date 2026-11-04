@@ -43,9 +43,10 @@ export function agentExperimentalReason(agent: Pick<SkillAgent, "name" | "experi
   return backendWordingFits(agent.experimentalReason) ? agent.experimentalReason : t("v33.experimentalReason", { tool: agent.name });
 }
 
-export function agentAfterSyncHint(agent: Pick<SkillAgent, "name" | "afterSyncHint">): string {
+export function agentAfterSyncHint(agent: Pick<SkillAgent, "id" | "name" | "afterSyncHint">): string {
   if (!agent.afterSyncHint.trim()) return "";
-  return backendWordingFits(agent.afterSyncHint) ? agent.afterSyncHint : t("v33.afterSyncHint", { tool: agent.name });
+  if (backendWordingFits(agent.afterSyncHint)) return agent.afterSyncHint;
+  return t(agent.id === "antigravity" ? "v33.afterSyncRestart" : "v33.afterSyncHint", { tool: agent.name });
 }
 
 export function agentUnsupportedReason(reason: string | null | undefined): string {

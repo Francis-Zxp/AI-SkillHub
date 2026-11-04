@@ -100,9 +100,7 @@ pub(crate) fn build_prompt_invocation(
     let mut assets = Vec::new();
     let mut included_sections = Vec::new();
     let mut combined_chars = 0usize;
-    let mut warnings = vec![
-        "Prompt 资料不会安装到 Skills 目录，也不会通过 /名称 或 @名称注册为 Skill。".to_string(),
-    ];
+    let mut warnings = vec!["整份资料只用于复制，不会安装到 Skills 目录。".to_string()];
     let mut skipped_instructions = Vec::new();
 
     for path in candidates {

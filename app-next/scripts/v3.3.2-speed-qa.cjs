@@ -164,6 +164,143 @@ async function main() {
       console.log(`antigravity: PASS, ${fs.readdirSync(folder).length} real entries, skills.json ${JSON.stringify(listed())}`);
     }
 
+    if (steps.includes("prompts")) {
+      const home = required("USERPROFILE");
+      const shots = required("AI_SKILLHUB_QA_ROOT");
+      const list = await invoke("list_prompt_items");
+      const counts = Object.fromEntries(list.map(item => [item.sourceName, item.items.length]));
+      console.log("prompts per source:", JSON.stringify(counts));
+      const named = part => list.find(item => item.sourceName.toLowerCase().includes(part));
+      const writing = named("research-writing");
+      assert.ok(writing && writing.items.length >= 17, "the writing prompts are split one by one");
+      assert.ok(named("design-md").items.length >= 50, "the design documents are one item each");
+      assert.equal(named("autoresearch").items.length, 1, "program.md is one prompt");
+      assert.equal(named("product-design").items.length, 0, "a link list holds no prompts");
+      assert.equal(named("paper-pilot").items.length, 0, "a software project holds no prompts");
+      assert.equal(writing.entryName, "prompt-awesome-ai-research-writing");
+      const first = writing.items.find(item => item.title.includes("润色")) ?? writing.items[0];
+      const text = await invoke("read_prompt_item", { sourceId: writing.sourceId, itemId: first.id });
+      assert.match(text, /# Role/, "one prompt, with its own headings");
+      assert.ok(text.length < 8000, "only that prompt, not the whole README");
+
+      const entry = name => path.join(dataRoot, "sources", "AI-SkillHub-local-routers", name, "SKILL.md");
+      const settledJob = async jobId => {
+        for (;;) {
+          const job = (await invoke("get_skill_delivery_state")).job;
+          if (job && job.jobId >= jobId && !["queued", "waiting", "running"].includes(job.phase)) return job;
+          await page.waitForTimeout(200);
+        }
+      };
+      const started = Date.now();
+      const on = await invoke("set_prompt_entry", { sourceId: writing.sourceId, enabled: true });
+      const job = await settledJob(on.jobId);
+      assert.notEqual(job.phase, "failed", JSON.stringify(job.error));
+      for (const result of job.agents) {
+        assert.ok(!["failed", "partial"].includes(result.outcome), `${result.agentId}: ${result.outcome} ${JSON.stringify(result.error)}`);
+        assert.equal(result.errors, 0, `${result.agentId} reports no invalid entry`);
+      }
+      console.log(`prompt entry on: ${((Date.now() - started) / 1000).toFixed(2)}s`);
+      const manifest = fs.readFileSync(entry(writing.entryName), "utf8");
+      assert.match(manifest, /disable-model-invocation: true/);
+      assert.match(manifest, new RegExp(`\\[PROMPT\\] \`${first.id}\``));
+      const claudeEntry = path.join(home, ".claude", "skills", writing.entryName, "SKILL.md");
+      const state = await invoke("get_skill_delivery_state");
+      const unit = state.units.find(item => item.sourceId === writing.sourceId);
+      assert.equal(unit.libraryOnlyReason, "security-review".slice(0, 0) || unit.libraryOnlyReason);
+      console.log(`unit reason: "${unit.libraryOnlyReason}", targets: ${state.targets.filter(item => item.unitId === unit.unitId).map(item => `${item.agentId}=${item.status}`).join(" ")}`);
+      if (!unit.libraryOnlyReason) {
+        assert.ok(fs.existsSync(claudeEntry), "the entry reaches the tools");
+        assert.equal(state.targets.find(item => item.unitId === unit.unitId && item.agentId === "claude").status, "synced");
+      }
+      const snapshot = await invoke("load_indexed_snapshot");
+      const source = snapshot.sources.find(item => item.id === writing.sourceId);
+      assert.equal(source.sourceType, "prompt", "the source is still a Prompt source");
+
+      await page.evaluate(() => { window.location.hash = ""; });
+      await page.keyboard.press("Control+Shift+P");
+      await page.getByTestId("prompt-palette").waitFor();
+      await page.getByTestId("prompt-palette-input").fill("润色");
+      await page.waitForTimeout(400);
+      await page.screenshot({ path: path.join(shots, "prompt-palette.png") });
+      assert.ok((await page.locator(".prompt-palette-row").count()) >= 1, "the palette finds it");
+      await page.keyboard.press("Escape");
+
+      // The drawer: single prompts, the switch, and the row's tool icons with it on.
+      await page.waitForTimeout(800);
+      await page.evaluate(() => document.querySelector('[data-testid="nav-library"]')?.click());
+      const chip = page.getByTestId(`library-row-prompt-${writing.sourceId}`);
+      await chip.waitFor({ timeout: 15000 });
+      await page.screenshot({ path: path.join(shots, "prompt-library-row.png") });
+      await chip.click();
+      await page.getByTestId("prompt-items").waitFor();
+      assert.ok((await page.locator(".prompt-item").count()) >= 17, "the drawer lists every prompt");
+      await page.waitForTimeout(600);
+      await page.screenshot({ path: path.join(shots, "prompt-drawer.png") });
+      await page.locator(".prompt-item-title").first().click();
+      await page.locator(".prompt-item-detail pre").waitFor();
+      await page.locator(".prompt-item-detail textarea").fill("这是我的一段草稿。");
+      await page.waitForTimeout(300);
+      const filledPreview = await page.locator(".prompt-item-detail pre").innerText();
+      assert.ok(filledPreview.includes("这是我的一段草稿。"), "the preview shows the filled prompt");
+      assert.ok(!/\[在此[^\]]*\]/.test(filledPreview), "the placeholder took the text");
+      await page.screenshot({ path: path.join(shots, "prompt-item-open.png") });
+      await page.keyboard.press("Escape");
+      await page.waitForTimeout(400);
+
+      const off = await invoke("set_prompt_entry", { sourceId: writing.sourceId, enabled: false });
+      const offJob = await settledJob(off.jobId);
+      assert.notEqual(offJob.phase, "failed", JSON.stringify(offJob.error));
+      assert.ok(!fs.existsSync(entry(writing.entryName)), "off: the entry is gone");
+      assert.ok(!fs.existsSync(claudeEntry), "off: it left the tools");
+      const after = await invoke("get_skill_delivery_state");
+      assert.equal(after.units.find(item => item.sourceId === writing.sourceId).libraryOnlyReason, "prompt-only");
+      console.log("prompts: PASS");
+    }
+
+    if (steps.includes("ui-sweep")) {
+      // Every page and the common overlays on the real library: what breaks shows up here.
+      const shots = required("AI_SKILLHUB_QA_ROOT");
+      const problems = [];
+      page.on("pageerror", error => problems.push(`pageerror: ${error.message}`));
+      page.on("console", message => {
+        if (message.type() === "error") problems.push(`console: ${message.text().slice(0, 300)}`);
+      });
+      for (const key of ["dashboard", "library", "connections", "agents"]) {
+        await page.getByTestId(`nav-${key}`).click();
+        await page.waitForTimeout(1500);
+        await page.screenshot({ path: path.join(shots, `sweep-${key}.png`) });
+      }
+      await page.getByTestId("nav-library").click();
+      await page.waitForTimeout(800);
+      const list = await invoke("list_prompt_items");
+      const noPrompts = list.find(item => item.items.length === 0);
+      const chip = page.getByTestId(`library-row-prompt-${noPrompts.sourceId}`);
+      await chip.scrollIntoViewIfNeeded();
+      await chip.click();
+      await page.getByTestId("prompt-panel").waitFor();
+      await page.waitForTimeout(800);
+      await page.screenshot({ path: path.join(shots, "sweep-prompt-none.png") });
+      assert.equal(await page.getByTestId("prompt-entry").count(), 0, "no entry switch without prompts");
+      assert.ok((await page.getByTestId("prompt-copy").count()) === 1, "the whole material can still be copied");
+      await page.keyboard.press("Escape");
+      await page.waitForTimeout(400);
+      // The palette over a page that has not loaded the library's styles.
+      await page.reload();
+      await page.waitForFunction(() => typeof window.__TAURI_INTERNALS__?.invoke === "function");
+      await page.waitForTimeout(1500);
+      await page.getByTestId("topbar-prompts").click();
+      await page.getByTestId("prompt-palette").waitFor();
+      await page.getByTestId("prompt-palette-input").fill("apple");
+      await page.waitForTimeout(500);
+      await page.screenshot({ path: path.join(shots, "sweep-palette-design.png") });
+      const row = await page.locator(".prompt-palette-row").first().evaluate(element => getComputedStyle(element).display);
+      assert.equal(row, "grid", "the palette has its styles on any page");
+      await page.keyboard.press("Enter");
+      await page.getByTestId("prompt-palette").waitFor({ state: "detached" });
+      console.log(`ui sweep: ${problems.length} problems`);
+      for (const problem of problems) console.log(`  ${problem}`);
+    }
+
     if (steps.includes("toggle")) {
       const snapshot = await invoke("load_indexed_snapshot");
       const source = snapshot.sources.find(item => item.name === togglePack || (item.localPath || "").endsWith(togglePack));

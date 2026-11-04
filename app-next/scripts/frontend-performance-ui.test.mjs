@@ -104,7 +104,6 @@ test("desktop startup paints the SQLite index before expensive live Agent status
   const startup = backend.slice(startupStart, startupEnd);
   assert.match(startup, /read_startup_snapshot_from_database/);
   assert.match(backend, /read_snapshot_from_database_with_runtime\(root, connection, false\)/);
-  assert.match(backend, /if hydrate_runtime_statuses \{[\s\S]*derive_agent_skill_statuses/);
   assert.match(backend, /if hydrate_runtime_statuses \{\s*hydrate_source_urls_from_git/);
   assert.match(backend, /let source_governance = if hydrate_runtime_statuses/);
   assert.match(backend, /let release_reports = if hydrate_runtime_statuses/);
