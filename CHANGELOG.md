@@ -5,7 +5,7 @@ All notable changes to AI SkillHub are documented here.
 ## Unreleased (local candidate, 2026-11-04)
 
 - Much faster: a full rebuild takes about 7 seconds instead of 26, and "update all" with five changed packs about 36. The update script now only fetches; SkillHub does the rest once.
-- Prompts: search and copy a single prompt from anywhere with Ctrl+Shift+P, or turn on an entry to call it as `/prompt-<name>` in your AI tools. It only runs when you call it, and a source with no recognisable prompts gets no entry.
+- Prompts: search and copy a single prompt from anywhere with Ctrl+Shift+P, or call it as `/prompt-<name>` in your AI tools. It works as soon as the source is added, with nothing to turn on. It only runs when you call it, you can switch it off per source, and a source with no recognisable prompts gets no entry.
 - Antigravity 2.x sees your skills: real folders plus a declaration in its `skills.json`. SkillHub adds and removes only its own entry there. Antigravity reads skills at startup, so restart it after a change; SkillHub now tells you when.
 - A source whose upstream rewrote its history updates again, when it is certain that nobody committed locally. The change still passes the security scan, and the old version is kept.
 - What a skill is for now comes from its name and the first sentence of its description, matched as whole words. A frontend skill is no longer described as reviewing papers because its text mentions a "preview". When nothing fits, the skill keeps its author's own words instead of a wrong label, in the app and in the parent entries.

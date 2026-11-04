@@ -52,7 +52,7 @@ The interface is available in English, Chinese, and Korean. Theme, text size, ic
 ## Skills, Prompts, and MCP
 
 - **Skills** contain `SKILL.md` and describe capabilities an agent can load. Parent entries organize the child Skills belonging to the same source.
-- **Prompts** are reusable instructions or reference materials. A Prompt repository is not installed as a Skill merely because it contains Markdown files. Copy a single prompt in one step (Ctrl+Shift+P in the app, then Enter), or turn on "Call from AI tools" in its details to call it as `/prompt-name`; the entry only runs when you call it.
+- **Prompts** are reusable instructions or reference materials. A Prompt repository is not installed as a Skill merely because it contains Markdown files. Copy a single prompt in one step (Ctrl+Shift+P in the app, then Enter), or call it as `/prompt-name` in your AI tools. It works as soon as the source is added, with nothing to turn on. The entry only runs when you call it, and you can switch it off in the source's details.
 - **MCP** connects an AI client to an external server or application. Importing a configuration does not install every server dependency or prove that it is running; use the connection checks provided for supported integrations.
 
 ## Updates and your data
