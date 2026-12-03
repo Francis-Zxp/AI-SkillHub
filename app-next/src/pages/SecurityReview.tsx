@@ -80,7 +80,7 @@ function PackRow({
             }}
             type="button"
           >
-            {item.inGrace ? t("sec.confirmSeen") : t("sec.confirmUse")}
+            {item.inGrace || item.status === "noted" ? t("sec.confirmSeen") : t("sec.confirmUse")}
           </button>
         ) : (
           <button

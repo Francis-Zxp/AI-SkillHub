@@ -66,6 +66,8 @@ test("the review page shows what was found and never offers to confirm a refused
   assert.ok(page.includes('held: items.filter(item => item.status === "review" && !item.inGrace)'));
   assert.ok(page.includes('refused: items.filter(item => item.status !== "review" && item.status !== "noted")'));
   assert.ok(page.includes('const confirmable = [...groups.held, ...groups.working];'));
+  // A noted pack is already in use, so its button only says it was seen, never "confirm and use".
+  assert.ok(page.includes('{item.inGrace || item.status === "noted" ? t("sec.confirmSeen") : t("sec.confirmUse")}'));
   assert.ok(drawer.includes('const refused = item !== null && !["review", "noted", "passed"].includes(item.status);'));
   // The backend refuses too, whatever the page sends.
   assert.match(governance, /if status != "review" && status != "noted" \{\s*continue;\s*\}/);
