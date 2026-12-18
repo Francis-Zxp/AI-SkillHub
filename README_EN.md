@@ -1,79 +1,131 @@
-# AI SkillHub
+<div align="center">
 
-**Latest release:** v3.3.0 · Per-tool Skill sync, MCP matrix, island weather and compact layouts.
+<img src="docs/images/banner-en.png" alt="AI SkillHub: all your AI skills, in one place" width="100%">
 
-[简体中文](README.md) · **English** · [한국어](README_KO.md)
+<p>
+<a href="https://github.com/Francis-Zxp/AI-SkillHub/releases/latest"><img src="docs/images/btn-download-en.png" height="46" alt="Download the latest release for Windows"></a>&nbsp;&nbsp;<a href="#start-in-three-steps"><img src="docs/images/btn-start-en.png" height="46" alt="Start in three steps"></a>
+</p>
 
-### Your AI Skills, organized in one place.
+<span>[简体中文](README.md) · **English** · [한국어](README_KO.md) · [Changelog](CHANGELOG.md)</span>
 
-A Windows desktop app for collecting Skills, keeping their sources up to date, and connecting them to your AI tools. Manage GitHub repositories, local Skills, Prompt collections, and MCP configurations from a searchable local library.
+[![Latest release](https://img.shields.io/github/v/release/Francis-Zxp/AI-SkillHub?label=release&color=0051e5&style=flat-square)](https://github.com/Francis-Zxp/AI-SkillHub/releases/latest)
+[![Windows 10 / 11](https://img.shields.io/badge/Windows-10%20%2F%2011-1d6fb8?labelColor=343e54&style=flat-square)](#start-in-three-steps)
+[![Tauri 2 · React · Rust](https://img.shields.io/badge/Tauri%202-React%20%C2%B7%20Rust-256587?labelColor=343e54&style=flat-square)](app-next/README.md)
+[![Skill sync · Claude Code · Codex · Antigravity](https://img.shields.io/badge/Skills-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20Antigravity-6554ad?labelColor=343e54&style=flat-square)](#what-you-can-do)
+[![GitHub Stars](https://img.shields.io/github/stars/Francis-Zxp/AI-SkillHub?label=stars&color=fbc201&style=flat-square)](https://github.com/Francis-Zxp/AI-SkillHub/stargazers)
 
-[**Download the latest release**](https://github.com/Francis-Zxp/AI-SkillHub/releases/latest) · [What's new](CHANGELOG.md) · [Report an issue](https://github.com/Francis-Zxp/AI-SkillHub/issues)
+</div>
 
-## A closer look
+Skills, Prompts, and MCP settings can be hard to find across GitHub repos, local folders, and AI tools. The AI SkillHub desktop app for Windows brings them into one searchable local library where you can update sources and sync Skills by tool.
 
-### Sky noon · Islands
+[**Latest release v3.3.0**](CHANGELOG.md) · Per-tool Skill sync, MCP matrix, island weather and narrow-window fixes. [Report an issue](https://github.com/Francis-Zxp/AI-SkillHub/issues)
 
-![Sky noon islands — normal window, English interface](docs/images/sky-noon-festival-en.png)
+## Three ways to explore
 
-*Each island represents a category; its size reflects the content it contains.*
+<table>
+<tr>
+<td width="33%" valign="top">
+<a href="docs/images/sky-noon-festival-en.png"><img src="docs/images/thumbs/sky-noon-festival-en.jpg" width="100%" alt="Four islands of different sizes with Skill counts by category"></a><br>
+<strong>Sky noon · Islands</strong><br>
+Each island represents a category and grows with its contents.
+</td>
+<td width="33%" valign="top">
+<a href="docs/images/midnight-window-en.png"><img src="docs/images/thumbs/midnight-window-en.jpg" width="100%" alt="Clusters of Skill nodes around several sources on the Midnight star map"></a><br>
+<strong>Midnight · Star map</strong><br>
+Drag or zoom to see how Skills connect to their sources.
+</td>
+<td width="33%" valign="top">
+<a href="docs/images/relations-immersive-window-en.png"><img src="docs/images/thumbs/relations-immersive-window-en.jpg" width="100%" alt="Links radiating from a node in the relation graph in focus view"></a><br>
+<strong>Relations · Focus view</strong><br>
+Follow parent and child links and double-click a node for details.
+</td>
+</tr>
+</table>
 
-### Midnight · Star map
-
-![Midnight star map — normal window, English interface](docs/images/midnight-window-en.png)
-
-### Relations · Focus view
-
-![Relation graph — in-app focus view inside a normal window](docs/images/relations-immersive-window-en.png)
-
-*English sample library. All images use a normal 1440 × 960 window viewport rendered at 4320 × 2880. The relation graph uses the app's focus button; the program and desktop are not in full-screen mode. Open an image to view it at full resolution.*
+<sub>All three originals show an English interface and sample library in a regular 1440 × 960 window rendered at 4320 × 2880. The graph uses the in-app focus button. Neither the app nor the desktop is in full-screen mode. Click a thumbnail for the full image.</sub>
 
 ## What you can do
 
-| Task | How AI SkillHub helps |
-| --- | --- |
-| Build your library | Import GitHub repositories, local folders, ZIP files, or `.skill` packages. Discover Skills already present in supported local AI-tool directories. |
-| Find the right capability | Search, categorize, tag, rate, and annotate sources and individual Skills. Explore categories as islands or relationships as a star map. |
-| Keep sources current | Check upstream Git repositories and bring in newly added Skills. See which sources changed, stayed current, failed, or were skipped. |
-| Use multiple AI tools | Detect supported tools such as Claude Code, Codex, and Antigravity, then deliver enabled Skills to the selected tools. |
-| Keep similar Skills together | Source-specific parent entries preserve each collection and its child Skills. Similar capabilities from different authors can coexist. |
-| Manage MCP connections | Inspect supported host configurations, preview changes, apply bindings, and restore snapshots. Origin MCP also has a dedicated setup and connection check. |
+<table>
+<tr>
+<td width="50%" valign="top">
+<strong>Build your library</strong><br>
+Import GitHub repositories, local folders, ZIP files, or <code>.skill</code> packages. Find existing Skills in the local directories of supported AI tools.
+</td>
+<td width="50%" valign="top">
+<strong>Find the right Skill</strong><br>
+Search, categorize, tag, and rate sources or individual Skills, and add notes to either. Browse categories as islands or explore connections on the star map.
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<strong>Update sources</strong><br>
+Check upstream Git repositories and sync new Skills. See which updates succeeded, failed, or were skipped and which sources were already up to date.
+</td>
+<td width="50%" valign="top">
+<strong>Connect multiple AI tools</strong><br>
+AI SkillHub detects supported tools such as Claude Code, Codex, and Antigravity. Choose which tools receive your enabled Skills.
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<strong>Keep similar Skills</strong><br>
+Each source has its own parent entry and child Skills. You can keep similar Skills from different authors side by side.
+</td>
+<td width="50%" valign="top">
+<strong>Manage MCP connections</strong><br>
+Inspect supported host configurations, preview changes, apply bindings, and restore snapshots. Origin MCP has a dedicated setup flow and connection test.
+</td>
+</tr>
+</table>
 
 ## Start in three steps
 
-1. **Install** the `AI-SkillHub-<version>-setup.exe` from the latest release. A ZIP package is also available.
-2. **Add a source** in the Skill Library, or discover existing Skills under AI Tools.
-3. **Choose your AI tools** and synchronize the enabled Skills. Open a source to see its usage instructions.
+1. **Install the app** by downloading and running `AI-SkillHub-<version>-setup.exe` from the [latest release](https://github.com/Francis-Zxp/AI-SkillHub/releases/latest). You can also download the ZIP package.
+2. **Add a source** to your library under **Skills**, or find existing local Skills under **AI tools**.
+3. **Choose your AI tools** and sync the enabled Skills. Open a source to read its usage instructions.
 
-The interface is available in English, Chinese, and Korean. Theme, text size, icon size, animation, and power-saving controls let you adjust the workspace.
+The interface is available in English, Chinese, and Korean. You can adjust the theme, text and icon sizes, animations, and power-saving mode.
 
-**Claude Desktop**: initialize Code on local Windows, connect and sync Claude in AI SkillHub, then open a new local Code session and find the parent Skill with `/`. Chat/Cowork account Skills and Cloud/SSH/WSL use different locations. See the [3.2.17 guide](docs/release-notes/v3.2.17.md).
+> [!NOTE]
+> The [v3.3.0 installer](docs/release-notes/v3.3.0.md) has no Windows publisher signature. The in-app updater verifies the Tauri signature.
 
 ## Skills, Prompts, and MCP
 
-- **Skills** contain `SKILL.md` and describe capabilities an agent can load. Parent entries organize the child Skills belonging to the same source.
-- **Prompts** are reusable instructions or reference materials. A Prompt repository is not installed as a Skill merely because it contains Markdown files.
-- **MCP** connects an AI client to an external server or application. Importing a configuration does not install every server dependency or prove that it is running; use the connection checks provided for supported integrations.
+- **Skills** include a `SKILL.md` file describing a capability an agent can load. A parent entry groups child Skills from the same source.
+- **Prompts** are reusable instructions or reference materials. AI SkillHub won’t install a Prompt repository as a Skill just because it contains Markdown files.
+- **MCP** connects AI clients to external servers or applications.
+
+> [!IMPORTANT]
+> After you import an MCP configuration, the server may still need dependencies or may not be running. Use the in-app connection test for supported integrations.
 
 ## Updates and your data
 
-**Source updates** pull changes from the original repositories. A pinned version, local edits, or a source without an upstream address may require attention; the update results explain the outcome for each source. Your own notes and ratings remain separate from upstream content.
+- **Source updates** pull changes from the original repositories. Pinned versions, local edits, or missing upstream URLs may need attention. The results explain each outcome. Notes and ratings are stored separately from upstream content.
+- **App updates** use signed official packages. Check for updates and install them in Settings, or download the [latest release](https://github.com/Francis-Zxp/AI-SkillHub/releases/latest) manually. See the [changelog](CHANGELOG.md) for earlier versions.
+- **Local data** includes your library, settings, ratings, and local index. AI SkillHub stores them outside the app directory.
 
-**App updates** use signed official release packages. Settings provides update checks and installation; the latest release page remains available for manual downloads. Release history lives in the [changelog](CHANGELOG.md).
+  ```text
+  %LOCALAPPDATA%\AI SkillHub\UserData\
+  ```
 
-Your library, settings, ratings, and local index are stored outside the program directory:
+- **Scanning** never runs scripts from imported sources. Review sources, diagnostics, and restorable snapshots before applying changes. Public packages exclude the developer’s personal library.
 
-```text
-%LOCALAPPDATA%\AI SkillHub\UserData\
-```
+<details>
+<summary><strong>Using Claude Desktop</strong></summary>
 
-Imported source scripts are not executed during scanning. Source review, diagnostics, and recoverable snapshots help you inspect changes before applying them. Public release packages do not include the developer's personal library.
+First initialize Code on your local Windows machine in Claude Desktop. Connect and sync Claude in AI SkillHub, then open a new local Code session and type `/` to find the parent Skill. Account Skills in Chat/Cowork and the Cloud, SSH, and WSL environments use different locations. See the [3.2.17 guide](docs/release-notes/v3.2.17.md).
 
-## Development
+</details>
+
+<details>
+<summary><strong>Development</strong></summary>
 
 Built with **Tauri 2 · React · TypeScript · Rust · SQLite**.
 
-The maintained desktop workspace is [`app-next`](app-next/README.md). See its documentation for development requirements and commands, and the [Skill Router Standard](docs/skill-router-standard.md) for parent and child routing.
+The maintained desktop project is in [`app-next`](app-next/README.md). Its README covers development requirements and commands. See the [Skill Router Standard](docs/skill-router-standard.md) for parent and child routing.
+
+</details>
 
 ---
 
