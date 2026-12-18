@@ -20,29 +20,36 @@ Skills, Prompts, MCP 설정이 GitHub 저장소와 로컬 폴더, 여러 AI 도�
 
 [**최신 정식 버전 v3.3.0**](CHANGELOG.md) · 도구별 스킬 동기화, MCP 관리 표, 섬 날씨 추가 및 좁은 창 개선. [문제 제보](https://github.com/Francis-Zxp/AI-SkillHub/issues)
 
-## 세 가지 탐색 방법
+## 네 가지 탐색 방법
 
 <table>
 <tr>
-<td width="33%" valign="top">
-<a href="docs/images/sky-noon-festival-en.png"><img src="docs/images/thumbs/sky-noon-festival-en.jpg" width="100%" alt="분류별 스킬 수가 표시된 크기가 다른 네 개의 섬"></a><br>
-<strong>정오의 하늘 · 군도</strong><br>
-섬 하나가 분류 하나를 나타내며, 담긴 콘텐츠가 많을수록 섬이 커집니다.
+<td width="50%" valign="top">
+<a href="docs/images/views/islands-ko.jpg"><img src="docs/images/thumbs/islands-ko.jpg" width="100%" alt="하늘 섬: 분류별 섬 여덟 개와 각 스킬 수"></a><br>
+<strong>섬</strong><br>
+섬 하나가 분류 하나이며, 스킬이 많을수록 섬이 커집니다. 섬을 누르면 그 분류가 열립니다.
 </td>
-<td width="33%" valign="top">
-<a href="docs/images/midnight-window-en.png"><img src="docs/images/thumbs/midnight-window-en.jpg" width="100%" alt="미드나이트 별 지도에서 여러 소스 주위에 모인 스킬 노드"></a><br>
-<strong>미드나이트 · 별 지도</strong><br>
-별 지도를 끌거나 확대해 스킬과 소스의 관계를 살펴보세요.
+<td width="50%" valign="top">
+<a href="docs/images/views/starmap-ko.jpg"><img src="docs/images/thumbs/starmap-ko.jpg" width="100%" alt="짙은 파란 밤하늘의 별 지도: 스킬 팩이 밝은 별이 되고 스킬이 주위에 모입니다"></a><br>
+<strong>별 지도</strong><br>
+스킬 팩마다 밝은 별이 되고 그 스킬들이 주위에 모입니다. 끌어서 둘러보고 휠로 확대하세요.
 </td>
-<td width="33%" valign="top">
-<a href="docs/images/relations-immersive-window-en.png"><img src="docs/images/thumbs/relations-immersive-window-en.jpg" width="100%" alt="집중 보기에서 한 노드를 중심으로 뻗어 나가는 연결선"></a><br>
-<strong>관계 지도 · 집중 보기</strong><br>
-부모와 자식 스킬을 잇는 선을 따라가거나 노드를 두 번 클릭해 세부 정보를 확인하세요.
+</tr>
+<tr>
+<td width="50%" valign="top">
+<a href="docs/images/views/summary-ko.jpg"><img src="docs/images/thumbs/summary-ko.jpg" width="100%" alt="용도별로 묶은 원형 묶음 열두 개와 분류·개수"></a><br>
+<strong>요약</strong><br>
+스킬을 용도별로 묶어 개수순으로 펼쳐, 라이브러리에 무엇이 많고 적은지 한눈에 보여 줍니다.
+</td>
+<td width="50%" valign="top">
+<a href="docs/images/views/parents-ko.jpg"><img src="docs/images/thumbs/parents-ko.jpg" width="100%" alt="부모·자식 모드: 팩마다 자기 스킬로 뻗는 연결선"></a><br>
+<strong>부모·자식</strong><br>
+각 팩과 그 자식 스킬 사이의 선만 그려, 팩마다 어떤 스킬을 담고 있는지 보여 줍니다.
 </td>
 </tr>
 </table>
 
-<sub>원본 세 장은 영어 화면과 영어 예시 라이브러리를 사용해 1440 × 960 일반 창을 4320 × 2880 해상도로 출력했습니다. 관계 지도에서는 앱의 집중 보기 버튼만 사용했고 앱과 데스크톱 모두 전체 화면으로 전환하지 않았습니다. 이미지를 누르면 원본이 열립니다.</sub>
+<sub>v3.3 한국어 화면(1600 × 1000 창, 2배 해상도)에서 찍었습니다. 라이브러리는 공개 GitHub 스킬 팩 58개, 스킬 969개이며 분류는 시연용으로 배치했습니다. 이미지를 누르면 원본이 열립니다.</sub>
 
 ## 주요 기능
 

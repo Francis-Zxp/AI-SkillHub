@@ -20,29 +20,36 @@ Skills, Prompts, and MCP settings can be hard to find across GitHub repos, local
 
 [**Latest release v3.3.0**](CHANGELOG.md) · Per-tool Skill sync, MCP matrix, island weather and narrow-window fixes. [Report an issue](https://github.com/Francis-Zxp/AI-SkillHub/issues)
 
-## Three ways to explore
+## Four ways to explore
 
 <table>
 <tr>
-<td width="33%" valign="top">
-<a href="docs/images/sky-noon-festival-en.png"><img src="docs/images/thumbs/sky-noon-festival-en.jpg" width="100%" alt="Four islands of different sizes with Skill counts by category"></a><br>
-<strong>Sky noon · Islands</strong><br>
-Each island represents a category and grows with its contents.
+<td width="50%" valign="top">
+<a href="docs/images/views/islands-en.jpg"><img src="docs/images/thumbs/islands-en.jpg" width="100%" alt="Sky islands: eight category islands, each labelled with its Skill count"></a><br>
+<strong>Islands</strong><br>
+Each island is a category, and the more Skills it holds, the bigger it grows. Click an island to open it.
 </td>
-<td width="33%" valign="top">
-<a href="docs/images/midnight-window-en.png"><img src="docs/images/thumbs/midnight-window-en.jpg" width="100%" alt="Clusters of Skill nodes around several sources on the Midnight star map"></a><br>
-<strong>Midnight · Star map</strong><br>
-Drag or zoom to see how Skills connect to their sources.
+<td width="50%" valign="top">
+<a href="docs/images/views/starmap-en.jpg"><img src="docs/images/thumbs/starmap-en.jpg" width="100%" alt="The star map on a deep-blue night sky: packs are bright stars with their Skills around them"></a><br>
+<strong>Star map</strong><br>
+Every Skill pack is a bright star with its Skills around it. Drag to explore and scroll to zoom in.
 </td>
-<td width="33%" valign="top">
-<a href="docs/images/relations-immersive-window-en.png"><img src="docs/images/thumbs/relations-immersive-window-en.jpg" width="100%" alt="Links radiating from a node in the relation graph in focus view"></a><br>
-<strong>Relations · Focus view</strong><br>
-Follow parent and child links and double-click a node for details.
+</tr>
+<tr>
+<td width="50%" valign="top">
+<a href="docs/images/views/summary-en.jpg"><img src="docs/images/thumbs/summary-en.jpg" width="100%" alt="Twelve clusters grouped by purpose, each labelled with its category and count"></a><br>
+<strong>Summary</strong><br>
+Skills grouped by purpose and sorted by size, so you see at a glance what your library is heavy or light on.
+</td>
+<td width="50%" valign="top">
+<a href="docs/images/views/parents-en.jpg"><img src="docs/images/thumbs/parents-en.jpg" width="100%" alt="Sources mode: each pack radiates links to its own Skills"></a><br>
+<strong>Sources</strong><br>
+Draws only the links between each pack and its own Skills, so you can see what every pack brings.
 </td>
 </tr>
 </table>
 
-<sub>All three originals show an English interface and sample library in a regular 1440 × 960 window rendered at 4320 × 2880. The graph uses the in-app focus button. Neither the app nor the desktop is in full-screen mode. Click a thumbnail for the full image.</sub>
+<sub>Screenshots from the v3.3 English interface (1600 × 1000 window at 2×). The library holds 58 public GitHub Skill packs with 969 Skills; the categories are arranged for the demo. Click a thumbnail for the full image.</sub>
 
 ## What you can do
 

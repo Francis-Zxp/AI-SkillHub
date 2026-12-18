@@ -20,29 +20,36 @@ Skills、Prompts 和 MCP 配置散在 GitHub 仓库、本机文件夹和不同�
 
 [**最新正式版 v3.3.0**](CHANGELOG.md) · 支持按工具同步技能，新增 MCP 矩阵和群岛天气，优化窄窗口布局。 [反馈问题](https://github.com/Francis-Zxp/AI-SkillHub/issues)
 
-## 三种看法
+## 四种看法
 
 <table>
 <tr>
-<td width="33%" valign="top">
-<a href="docs/images/sky-noon-festival-en.png"><img src="docs/images/thumbs/sky-noon-festival-en.jpg" width="100%" alt="群岛中大小不同的四座岛屿和各分类的技能数量"></a><br>
-<strong>天空正午 · 群岛</strong><br>
-每座岛代表一个分类，内容越多，岛就越大。
+<td width="50%" valign="top">
+<a href="docs/images/views/islands-zh.jpg"><img src="docs/images/thumbs/islands-zh.jpg" width="100%" alt="天空岛：八座分类岛，各自标着技能数"></a><br>
+<strong>群岛</strong><br>
+每座岛是一个分类，技能越多，岛越大。点岛就能打开这一类。
 </td>
-<td width="33%" valign="top">
-<a href="docs/images/midnight-window-en.png"><img src="docs/images/thumbs/midnight-window-en.jpg" width="100%" alt="极夜星图上的多个来源和周围的技能节点"></a><br>
-<strong>极夜 · 星图</strong><br>
-拖动或缩放星图，查看技能与来源的关系。
+<td width="50%" valign="top">
+<a href="docs/images/views/starmap-zh.jpg"><img src="docs/images/thumbs/starmap-zh.jpg" width="100%" alt="深蓝夜空里的星图：技能包是亮星，技能围在周围，带名字标签"></a><br>
+<strong>星图</strong><br>
+每个技能包是一颗亮星，它的技能围在周围。拖动浏览，滚轮推近。
 </td>
-<td width="33%" valign="top">
-<a href="docs/images/relations-immersive-window-en.png"><img src="docs/images/thumbs/relations-immersive-window-en.jpg" width="100%" alt="沉浸视图中从一个节点向外延伸的连线"></a><br>
-<strong>关系图谱 · 沉浸视图</strong><br>
-沿连线查看父子技能，双击节点打开详情。
+</tr>
+<tr>
+<td width="50%" valign="top">
+<a href="docs/images/views/summary-zh.jpg"><img src="docs/images/thumbs/summary-zh.jpg" width="100%" alt="按用途归成的十二个圆簇，各自标着类别和数量"></a><br>
+<strong>归纳</strong><br>
+按用途把技能归成几类、按数量排开，库里什么多、什么少，一眼就清楚。
+</td>
+<td width="50%" valign="top">
+<a href="docs/images/views/parents-zh.jpg"><img src="docs/images/thumbs/parents-zh.jpg" width="100%" alt="父子模式下，技能包向自己的子技能放射连线"></a><br>
+<strong>父子</strong><br>
+只画技能包和它自己的子技能之间的连线，看清每个包带来了哪些技能。
 </td>
 </tr>
 </table>
 
-<sub>三张原图均使用英文界面和英文演示技能库，按 1440 × 960 的普通窗口布局输出为 4320 × 2880。关系图谱只开启了应用内的沉浸视图，应用和桌面均未全屏。点击缩略图查看原图。</sub>
+<sub>截图来自 v3.3 中文界面（1600 × 1000 窗口，2 倍清晰度）。技能库是 58 个公开的 GitHub 技能包、共 969 个技能，分类为演示编排。点击缩略图查看大图。</sub>
 
 ## 可以做什么
 
