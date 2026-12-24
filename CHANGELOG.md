@@ -2,8 +2,18 @@
 
 All notable changes to AI SkillHub are documented here.
 
-## Unreleased (local candidate, 2026-11-04)
+## 3.3.2 — Updates that keep your packs working, and a lighter app (2026-12-25)
 
+- An update that needs a look no longer takes the pack away. The version in use stays in every AI tool, and the new one waits on the security page under 有新版本, until you press 更新到新版本.
+- A confirmation covers the flagged lines, not the whole file, so an unrelated edit upstream no longer asks again. On a library of 69 packs, 9 instead of 25 now need a look. Quoted warnings, commented-out commands, character lists in patterns and commands in plain documents no longer count as attacks; the same content in a SKILL.md, a prompt, a script or a hook still does. Prompt files and Skills inside `dist` are now checked too.
+- A pack whose author renamed every folder keeps its Skills. If the new layout cannot be fetched, the old version stays; a pack that was already emptied this way repairs itself on the next update.
+- Updates are faster: changed packs are fetched, checked and backed up side by side, and short commands no longer wait a quarter of a second each.
+- Lighter on the computer, same look and behaviour: each Origin MCP process takes about 80 MB instead of 565 MB; the star map no longer draws 240 frames a second on fast screens while it turns by itself; the island scene is released even if the window was minimised while it loaded; old import leftovers, exports and backups are cleaned once a day, only what SkillHub made.
+- Pack descriptions no longer show language bars, badges, sponsor lines or HTML.
+- MCP: two servers in one paste cannot end up sharing a key; removing one server keeps a key another still uses; Codex's own servers stay in its config; undo covers every tool a server reached; a change saved by the client meanwhile is kept; the add sheet submits what it shows; a retry keeps the project scope; a plain web address no longer passes the connection test.
+- A confirmation on the security page applies only to the report you saw. A rollback checks the old version before it lands. One pack that cannot be backed up no longer stops the rest.
+- Imports keep every file the author committed, a ZIP import stays on the branch you chose, and links you made under another name are never removed.
+- Enter while choosing a Chinese, Japanese or Korean input candidate no longer copies a prompt or submits a form.
 - Much faster: a full rebuild takes about 7 seconds instead of 26, and "update all" with five changed packs about 36. The update script now only fetches; SkillHub does the rest once.
 - Prompts: search and copy a single prompt from anywhere with Ctrl+Shift+P, or call it as `/prompt-<name>` in your AI tools. It works as soon as the source is added, with nothing to turn on. It only runs when you call it, you can switch it off per source, and a source with no recognisable prompts gets no entry.
 - Antigravity 2.x sees your skills: real folders plus a declaration in its `skills.json`. SkillHub adds and removes only its own entry there. Antigravity reads skills at startup, so restart it after a change; SkillHub now tells you when.
