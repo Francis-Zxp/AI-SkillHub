@@ -63,18 +63,20 @@ test("the review page shows what was found and never offers to confirm a refused
   const governance = await readFile(new URL("../src-tauri/src/source_governance.rs", import.meta.url), "utf8");
   // Only `review` and `noted` results get a confirm button; the rest can only be checked again.
   assert.ok(page.includes('{item.status === "review" || item.status === "noted" ? ('));
-  assert.ok(page.includes('held: items.filter(item => item.status === "review" && !item.inGrace)'));
+  assert.ok(page.includes('held: items.filter(item => !item.pendingUpdate && item.status === "review" && !item.inGrace)'));
   assert.ok(page.includes('refused: items.filter(item => item.status !== "review" && item.status !== "noted")'));
-  assert.ok(page.includes('const confirmable = [...groups.held, ...groups.working];'));
+  assert.ok(page.includes('const confirmable = [...groups.updates, ...groups.rollbacks, ...groups.held, ...groups.working];'));
+  assert.ok(page.includes("updates: items.filter(item => item.pendingUpdate && item.pendingKind !== \"rollback\")"));
+  assert.ok(page.includes("[item.sourceId, item.reviewToken]"));
   // A noted pack is already in use, so its button only says it was seen, never "confirm and use".
-  assert.ok(page.includes('{item.inGrace || item.status === "noted" ? t("sec.confirmSeen") : t("sec.confirmUse")}'));
+  assert.ok(page.includes('{item.pendingUpdate ? t(item.pendingKind === "rollback" ? "sec.applyRollback" : "sec.applyUpdate") : item.inGrace || item.status === "noted" ? t("sec.confirmSeen") : t("sec.confirmUse")}'));
   assert.ok(drawer.includes('const refused = item !== null && !["review", "noted", "passed"].includes(item.status);'));
   // The backend refuses too, whatever the page sends.
   assert.match(governance, /if status != "review" && status != "noted" \{\s*continue;\s*\}/);
   assert.match(backend, /if status != "review" \{\s*return Err\(SkillHubError::code\("SECURITY_BLOCKED"\)/);
   // The first-scan list appears once on its own. What is only noted waits on the page.
   assert.ok(app.includes('items.some(item => item.inGrace && item.status === "review") && !firstScanListShown()'));
-  for (const key of ["sec.centerTitle", "sec.confirmAll", "sec.groupWorkingHint", "sec.rule.remote-pipe-bash", "sec.rule.unscanned-executable", "sec.level.note"]) {
+  for (const key of ["sec.applyUpdate", "sec.groupUpdatesHint", "sec.pendingUpdate", "sec.centerTitle", "sec.confirmAll", "sec.groupWorkingHint", "sec.rule.remote-pipe-bash", "sec.rule.unscanned-executable", "sec.level.note"]) {
     assert.equal((i18nV33.match(new RegExp(`"${key.replace(".", "\\.")}":`, "g")) ?? []).length, 3, `${key} in en/zh/ko`);
   }
 });

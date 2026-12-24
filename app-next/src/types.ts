@@ -128,6 +128,7 @@ export type SyncSummaryCard = {
 };
 
 export type SourceUpdateOutcome =
+  | "pending-review"
   | "updated"
   | "unchanged"
   | "pinned"
@@ -1291,6 +1292,9 @@ export type SecurityReviewItem = {
   name: string;
   status: "noted" | "review" | "blocked" | "scan-failed" | string;
   inGrace: boolean;
+  pendingUpdate: boolean;
+  pendingKind: string;
+  reviewToken: string;
   enabled: boolean;
   scannedFiles: number;
   highFindings: number;

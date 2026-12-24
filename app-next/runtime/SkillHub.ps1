@@ -224,6 +224,12 @@ if (-not [string]::IsNullOrWhiteSpace([string]$env:AI_SKILLHUB_UNCHANGED_REPOS))
     $UnchangedRepos.Clear()
   }
 }
+$PrefetchedRepos = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+try {
+  foreach ($name in (ConvertFrom-Json -InputObject ([string]$env:AI_SKILLHUB_PREFETCHED_REPOS))) {
+    [void]$PrefetchedRepos.Add([string]$name)
+  }
+} catch { $PrefetchedRepos.Clear() }
 function New-GitResult([int]$ExitCode, [string]$Stdout, [string]$Stderr) {
   return [PSCustomObject]@{ Label = ''; ExitCode = $ExitCode; TimedOut = $false; Stdout = $Stdout; Stderr = $Stderr }
 }
@@ -264,8 +270,10 @@ function Invoke-SourceUpdate([string]$RepoPath, [string]$Label, [int]$TimeoutMil
   if (-not $GatedUpdates) {
     return Invoke-GitCommandWithTimeout @('-C', $RepoPath, 'pull', '--ff-only') $Label $TimeoutMilliseconds
   }
-  $fetch = Invoke-GitCommandWithTimeout @('-C', $RepoPath, 'fetch', '--quiet') $Label $TimeoutMilliseconds
-  if ($fetch.ExitCode -ne 0) { return $fetch }
+  if (-not $PrefetchedRepos.Contains((Split-Path -Leaf $RepoPath))) {
+    $fetch = Invoke-GitCommandWithTimeout @('-C', $RepoPath, 'fetch', '--quiet') $Label $TimeoutMilliseconds
+    if ($fetch.ExitCode -ne 0) { return $fetch }
+  }
   $head = Invoke-GatedGitStep @('-C', $RepoPath, 'rev-parse', '--verify', 'HEAD') $Label $ReservedAfterSeconds
   if ($head.TimedOut) { return $head }
   $upstream = Invoke-GatedGitStep @('-C', $RepoPath, 'rev-parse', '--verify', '@{upstream}') $Label $ReservedAfterSeconds

@@ -9,7 +9,7 @@
 //! Partial clones get every missing object in one fetch instead of one download
 //! per object, which is what made large updates time out.
 //! The caller then fast-forwards: at once when the change is clean, and only
-//! after the pack has been taken out of every AI tool when it needs a review.
+//! after the user reviews the candidate when the working version is still delivered.
 
 use crate::security_scan::{self, ScanTally, SecurityScanLimits, SourceSecurityReport};
 use serde::Deserialize;
@@ -25,9 +25,9 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 const GIT_FETCH_TIMEOUT: Duration = Duration::from_secs(180);
 /// More changed files than an import may hold cannot be checked in one sync;
 /// such an update is held rather than partly scanned.
-const MAX_CHANGED_FILES: usize = 20_000;
+pub(crate) const MAX_CHANGED_FILES: usize = 20_000;
 /// The security scan's own byte budget; checked before any content is read.
-const MAX_CHANGED_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_CHANGED_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub(crate) struct PendingFastForward {
@@ -218,7 +218,13 @@ pub(crate) fn scan_delta(
             to,
         ],
     )?;
-    scan_entries(repo, &parse_raw_diff(&listing)?)
+    let mut entries = parse_raw_diff(&listing)?;
+    let cone = crate::sparse_scope::active_cone(repo)?;
+    if let Some(cone) = &cone {
+        entries.retain(|e| crate::sparse_scope::cone_writes(cone, &e.path));
+    }
+    filter_dist(repo, to, &mut entries, cone.as_ref(), true)?;
+    scan_entries_with(repo, &entries, &HashMap::new())
 }
 
 /// Every entry of `revision`, for the caller to choose from.
@@ -229,11 +235,14 @@ pub(crate) fn tree_entries(repo: &Path, revision: &str) -> Result<Vec<TreeEntry>
 /// Reads the entries out of Git and scans them in memory with the same rules as
 /// a folder scan. Git filters never run, so a repository's `.gitattributes`
 /// cannot start anything here.
+#[cfg(test)]
 pub(crate) fn scan_entries(
     repo: &Path,
     entries: &[TreeEntry],
 ) -> Result<SourceSecurityReport, String> {
-    scan_entries_with(repo, entries, &HashMap::new())
+    let mut entries = entries.to_vec();
+    filter_dist(repo, "HEAD", &mut entries, None, false)?;
+    scan_entries_with(repo, &entries, &HashMap::new())
 }
 
 /// What a wider sparse scope would bring onto the disk. Git keeps a local file
@@ -243,8 +252,18 @@ pub(crate) fn scan_widening(
     repo: &Path,
     entries: &[TreeEntry],
 ) -> Result<SourceSecurityReport, String> {
+    scan_widening_at(repo, entries, "HEAD")
+}
+
+pub(crate) fn scan_widening_at(
+    repo: &Path,
+    entries: &[TreeEntry],
+    rev: &str,
+) -> Result<SourceSecurityReport, String> {
+    let mut entries = entries.to_vec();
+    filter_dist(repo, rev, &mut entries, None, false)?;
     let mut local = HashMap::new();
-    for entry in entries {
+    for entry in &entries {
         let path = repo.join(&entry.path);
         if let Ok(metadata) = fs::symlink_metadata(&path) {
             if metadata.is_dir() {
@@ -253,7 +272,140 @@ pub(crate) fn scan_widening(
             local.insert(entry.path.clone(), metadata);
         }
     }
-    scan_entries_with(repo, entries, &local)
+    scan_entries_with(repo, &entries, &local)
+}
+
+fn filter_dist(
+    repo: &Path,
+    rev: &str,
+    entries: &mut Vec<TreeEntry>,
+    cone: Option<&BTreeSet<String>>,
+    include_new_skill: bool,
+) -> Result<(), String> {
+    let dist = |p: &str| p.split('/').any(|s| s.eq_ignore_ascii_case("dist"));
+    if !entries.iter().any(|e| dist(&e.path)) {
+        return Ok(());
+    }
+    let tree = tree_entries(repo, rev)?;
+    let root = |e: &TreeEntry| {
+        e.path
+            .rsplit_once('/')
+            .filter(|(_, f)| f.eq_ignore_ascii_case("SKILL.md"))
+            .map(|(p, _)| p.to_string())
+            .filter(|p| dist(p))
+    };
+    let roots = tree.iter().filter_map(root).collect::<BTreeSet<_>>();
+    let under = |p: &str, set: &BTreeSet<String>| {
+        Path::new(p)
+            .ancestors()
+            .skip(1)
+            .any(|a| a.to_str().is_some_and(|s| set.contains(s)))
+    };
+    entries.retain(|e| {
+        !dist(&e.path) || under(&e.path, &roots) || security_scan::is_prompt_body(&e.path)
+    });
+    if include_new_skill {
+        let changed = entries.iter().filter_map(root).collect();
+        let mut paths: BTreeSet<_> = entries.iter().map(|e| e.path.clone()).collect();
+        entries.extend(tree.into_iter().filter(|e| {
+            under(&e.path, &changed)
+                && cone.is_none_or(|c| crate::sparse_scope::cone_writes(c, &e.path))
+                && paths.insert(e.path.clone())
+        }));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_scope_size(
+    repo: &Path,
+    revision: &str,
+    entries: &[&TreeEntry],
+) -> Result<(), String> {
+    if entries.len() > MAX_CHANGED_FILES {
+        return Err("新增范围超过 20,000 个文件。".into());
+    }
+    let blobs: Vec<_> = entries
+        .iter()
+        .filter(|e| e.kind != EntryKind::Submodule)
+        .collect();
+    let mut sizes = HashMap::new();
+    // Long Windows command lines and missing promisor blobs use one batch on stdin.
+    let path_bytes: usize = blobs.iter().map(|e| e.path.len() + 3).sum();
+    if !blobs.is_empty() && path_bytes < 16_000 {
+        let mut args = vec![
+            "--literal-pathspecs",
+            "ls-tree",
+            "-r",
+            "-l",
+            "-z",
+            revision,
+            "--",
+        ];
+        args.extend(blobs.iter().map(|e| e.path.as_str()));
+        if let Ok(output) = git_call(repo, &args, None, GIT_TIMEOUT, true) {
+            for record in output.split(|b| *b == 0) {
+                let header = record.split(|b| *b == b'\t').next().unwrap_or_default();
+                let Ok(header) = std::str::from_utf8(header) else {
+                    continue;
+                };
+                let mut fields = header.split_ascii_whitespace().skip(2);
+                if let (Some(oid), Some(size)) = (
+                    fields.next(),
+                    fields.next().and_then(|s| s.parse::<u64>().ok()),
+                ) {
+                    sizes.insert(oid.to_string(), size);
+                }
+            }
+        }
+    }
+    let missing = blobs
+        .iter()
+        .map(|e| e.oid.as_str())
+        .filter(|oid| !sizes.contains_key(*oid))
+        .collect();
+    sizes.extend(object_sizes(repo, &missing)?);
+    let mut total = 0u64;
+    for e in blobs {
+        let size = sizes[&e.oid];
+        if size > crate::GITHUB_FALLBACK_MAX_FILE_BYTES {
+            return Err(format!("{} 超过单文件 16 MB 上限。", e.path));
+        }
+        total = total.saturating_add(size);
+    }
+    if total > MAX_CHANGED_BYTES {
+        return Err("新增范围超过 256 MB。".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn require_local_commit(repo: &Path, revision: &str) -> Result<(), String> {
+    if !is_revision(revision) {
+        return Err("待确认的版本号无效。".into());
+    }
+    git_call(
+        repo,
+        &["cat-file", "-e", &format!("{revision}^{{commit}}")],
+        None,
+        GIT_TIMEOUT,
+        true,
+    )
+    .map(|_| ())
+    .map_err(|_| "缺少已检查的版本，请再次检查更新。".into())
+}
+
+pub(crate) fn verify_clean(repo: &Path) -> Result<(), String> {
+    let status = git(
+        repo,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+    )?;
+    let marker = format!("?? {}", crate::MANAGED_SOURCE_METADATA_FILE);
+    if status
+        .split(|b| *b == 0)
+        .any(|p| !p.is_empty() && p != marker.as_bytes())
+    {
+        return Err("本地文件有改动，请先保存或处理改动，再重试。".into());
+    }
+    Ok(())
 }
 
 fn scan_entries_with(
@@ -292,6 +444,7 @@ fn scan_entries_with(
             .iter()
             .filter(|entry| {
                 entry.kind == EntryKind::Symlink
+                    || security_scan::is_executable_name(&entry.path)
                     || security_scan::wants_content(&entry.path, size_of(entry), &limits)
             })
             .map(|entry| entry.oid.as_str())
@@ -348,7 +501,10 @@ fn scan_entries_with(
                         .ok_or_else(|| "更新里有读不出来的文件内容。".to_string())?;
                     tally.add_content(&entry.path, bytes);
                 } else if security_scan::is_executable_name(&entry.path) {
-                    tally.set_unscanned_digest(&entry.path, entry.oid.clone());
+                    tally.set_unscanned_digest(
+                        &entry.path,
+                        security_scan::content_digest(&contents[&entry.oid]),
+                    );
                 }
             }
         }

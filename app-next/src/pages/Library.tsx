@@ -66,6 +66,7 @@ export function Library({
   onUpdateFolder,
   paused,
   reviewCount,
+  pendingUpdates,
   rows
 }: {
   agents: SkillAgent[];
@@ -100,6 +101,7 @@ export function Library({
   onUpdateFolder: (folderId: string, name: string, note: string, color: string) => Promise<LegacySnapshot | null>;
   paused: boolean;
   reviewCount: number;
+  pendingUpdates: Record<string,string>;
   rows: LibraryRow[];
 }) {
   const [filter, setFilter] = useState<LibraryFilter>("all");
@@ -421,6 +423,8 @@ export function Library({
                 <LibraryRowView
                   agents={agents}
                   expanded={expanded.has(item.row.key)}
+                  pendingUpdate={pendingUpdates[item.row.source?.id ?? ""] ?? ""}
+                  onReview={onOpenReviews}
                   key={item.key}
                   onCopy={onCopySkill}
                   onDragStart={startDrag}
@@ -618,6 +622,8 @@ function avatarHue(name: string) {
 
 function LibraryRowView({
   agents,
+  onReview,
+  pendingUpdate,
   expanded,
   onCopy,
   onDragStart,
@@ -632,6 +638,8 @@ function LibraryRowView({
   selected
 }: {
   agents: SkillAgent[];
+  onReview: () => void;
+  pendingUpdate: string;
   expanded: boolean;
   onCopy: (skill: SkillCard) => void;
   onDragStart: (event: ReactPointerEvent, kind: DragState["kind"], id: string, label: string) => void;
@@ -730,6 +738,7 @@ function LibraryRowView({
         </span>
       </div>
       <span className="lib-badges">
+        {pendingUpdate && <button className="secondary-action small" type="button" onClick={onReview}>{t(pendingUpdate === "rollback" ? "sec.pendingRollback" : "sec.pendingUpdate")}</button>}
         {row.kind === "prompt" ? (
           <button className="chip chip-prompt chip-action-prompt" data-testid={`library-row-prompt-${row.key}`} onClick={() => onOpen("overview")} title={t("lib.promptNotSkill")} type="button">{t("v33.promptChip")}</button>
         ) : row.kind === "empty" ? (

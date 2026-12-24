@@ -1195,6 +1195,7 @@ export function App() {
       toastMessage(t("governance.toastRolledBack"), "ok");
       return true;
     } catch (error) {
+      await refreshSecurityReviews();
       showError(error, "other");
       toastMessage(t("governance.toastFailed"), "error");
       return false;
@@ -1498,6 +1499,7 @@ export function App() {
       }
       setOperation({ title: t("op.syncTitle"), detail: t("op.step3"), step: 1, total: 1, percent: 100 });
       scheduleDeliveryRefresh(200);
+      await refreshSecurityReviews();
       const runToast = sourceUpdateToast(refreshed.lastSyncSummary?.updateRun);
       if (runToast) {
         const stoppedEarly = updateRunStopRef.current && summarizeSourceUpdateRun(refreshed.lastSyncSummary?.updateRun).pending > 0;
@@ -2341,6 +2343,7 @@ export function App() {
                 onOpenReviews={() => setReviewCenterOpen(true)}
                 paused={delivery?.paused ?? false}
                 reviewCount={securityReviews.length}
+                pendingUpdates={Object.fromEntries(securityReviews.filter(item => item.pendingUpdate).map(item => [item.sourceId, item.pendingKind]))}
                 rows={rows}
               />
             )}

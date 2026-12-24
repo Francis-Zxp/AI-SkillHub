@@ -804,12 +804,16 @@ const PREVIEW_FINDINGS = [
 function listReviews(only: string | null) {
   const current = state();
   const library = currentLibrary();
+  const pending = new URLSearchParams(window.location.search).has("pendingUpdate") ? library.sources.find(source => !current.flagged.has(source.id))?.id : undefined;
   const items = library.sources
-    .filter(source => (only ? source.id === only : current.flagged.has(source.id) && !current.reviewConfirmed.has(source.id)))
+    .filter(source => (only ? source.id === only : (current.flagged.has(source.id) || pending === source.id) && !current.reviewConfirmed.has(source.id)))
     .map(source => ({
       sourceId: source.id,
       name: source.name,
       status: "review",
+      pendingKind: source.id === pending ? "git" : "",
+      pendingUpdate: source.id === pending && !current.reviewConfirmed.has(source.id),
+      reviewToken: source.id === pending ? "preview-update" : "",
       inGrace: false,
       enabled: true,
       scannedFiles: 42,
@@ -825,6 +829,9 @@ function listReviews(only: string | null) {
       sourceId: "preview-grace",
       name: "older-pack--demo",
       status: "review",
+      pendingKind: "",
+      pendingUpdate: false,
+      reviewToken: "",
       inGrace: true,
       enabled: true,
       scannedFiles: 120,

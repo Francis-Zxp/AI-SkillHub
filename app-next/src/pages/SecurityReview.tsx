@@ -80,7 +80,7 @@ function PackRow({
             }}
             type="button"
           >
-            {item.inGrace || item.status === "noted" ? t("sec.confirmSeen") : t("sec.confirmUse")}
+            {item.pendingUpdate ? t(item.pendingKind === "rollback" ? "sec.applyRollback" : "sec.applyUpdate") : item.inGrace || item.status === "noted" ? t("sec.confirmSeen") : t("sec.confirmUse")}
           </button>
         ) : (
           <button
@@ -145,13 +145,15 @@ export function SecurityReviewCenter({
   const [error, setError] = useState("");
   const groups = useMemo(
     () => ({
-      held: items.filter(item => item.status === "review" && !item.inGrace),
+      updates: items.filter(item => item.pendingUpdate && item.pendingKind !== "rollback"),
+      rollbacks: items.filter(item => item.pendingKind === "rollback"),
+      held: items.filter(item => !item.pendingUpdate && item.status === "review" && !item.inGrace),
       refused: items.filter(item => item.status !== "review" && item.status !== "noted"),
       working: items.filter(item => item.status === "noted" || (item.status === "review" && item.inGrace))
     }),
     [items]
   );
-  const confirmable = [...groups.held, ...groups.working];
+  const confirmable = [...groups.updates, ...groups.rollbacks, ...groups.held, ...groups.working];
 
   function update(next: SecurityReviewItem[]) {
     setItems(next);
@@ -162,7 +164,8 @@ export function SecurityReviewCenter({
     setBusy(true);
     setError("");
     try {
-      const result = await skillApi.confirmSecurityReviews(targets.map(item => item.sourceId));
+      const result = await skillApi.confirmSecurityReviews(targets.map(item => item.sourceId),
+        Object.fromEntries(targets.filter(item => item.pendingUpdate).map(item => [item.sourceId, item.reviewToken])));
       update(result.reviews);
     } catch (failure) {
       setError(skillHubErrorText(normalizeSkillHubError(failure), t));
@@ -213,6 +216,22 @@ export function SecurityReviewCenter({
         <p className="dialog-text">{t("sec.centerBody")}</p>
       )}
       {error && <p className="dialog-text sec-error" role="alert">{error}</p>}
+      <PackGroup
+        busy={busy}
+        hint={t("sec.groupUpdatesHint")}
+        items={groups.updates}
+        onConfirm={item => void confirm([item])}
+        onRescan={item => void rescan(item)}
+        title={t("sec.groupUpdates", { count: groups.updates.length })}
+      />
+      <PackGroup
+        busy={busy}
+        hint={t("sec.groupRollbacksHint")}
+        items={groups.rollbacks}
+        onConfirm={item => void confirm([item])}
+        onRescan={item => void rescan(item)}
+        title={t("sec.groupRollbacks", { count: groups.rollbacks.length })}
+      />
       <PackGroup
         busy={busy}
         hint={t("sec.groupHeldHint")}

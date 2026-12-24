@@ -153,9 +153,9 @@ export async function listSecurityReviews(sourceId?: string): Promise<SecurityRe
   return wrap(invoke<SecurityReviewItem[]>("list_security_reviews", { sourceId: sourceId ?? null }));
 }
 
-export async function confirmSecurityReviews(sourceIds: string[]): Promise<SecurityConfirmResult> {
-  if (!desktop()) return preview("confirm_security_reviews", { sourceIds });
-  return wrap(invoke<SecurityConfirmResult>("confirm_security_reviews", { sourceIds }));
+export async function confirmSecurityReviews(sourceIds: string[], reviewTokens: Record<string,string> = {}): Promise<SecurityConfirmResult> {
+  if (!desktop()) return preview("confirm_security_reviews", { sourceIds, reviewTokens });
+  return wrap(invoke<SecurityConfirmResult>("confirm_security_reviews", { sourceIds, reviewTokens }));
 }
 
 export async function rescanSourceSecurity(sourceId: string): Promise<SecurityReviewItem> {

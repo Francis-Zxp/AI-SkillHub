@@ -5,6 +5,7 @@ import type { SourceCard, SourceUpdateOutcome, SourceUpdateRun, SourceUpdateRunE
 /** Display order: what needs attention first, quiet results last. */
 export const SOURCE_UPDATE_OUTCOMES: SourceUpdateOutcome[] = [
   "failed",
+  "pending-review",
   "local-changes",
   "deferred",
   "updated",
@@ -131,6 +132,8 @@ const zh: Dictionary = {
   "run.toastPending": "，{n} 个待继续",
   "run.toastFailed": "，{n} 个失败",
   "run.toastAdded": "，新增 {n} 个 Skill",
+  "outcome.pending-review": "有新版本，等你看一眼",
+  "run.toastReview": "，{n} 个新版本待确认",
   "outcome.updated": "已更新",
   "outcome.unchanged": "无变化",
   "outcome.pinned": "固定版本",
@@ -178,6 +181,8 @@ const en: Dictionary = {
   "run.toastPending": ", {n} waiting",
   "run.toastFailed": ", {n} failed",
   "run.toastAdded": ", {n} new Skills",
+  "outcome.pending-review": "Update awaits review",
+  "run.toastReview": ", {n} updates to review",
   "outcome.updated": "Updated",
   "outcome.unchanged": "Unchanged",
   "outcome.pinned": "Pinned",
@@ -225,6 +230,8 @@ const ko: Dictionary = {
   "run.toastPending": ", {n}개 대기",
   "run.toastFailed": ", {n}개 실패",
   "run.toastAdded": ", 새 Skill {n}개",
+  "outcome.pending-review": "새 버전 확인 필요",
+  "run.toastReview": ", 새 버전 {n}개 확인 필요",
   "outcome.updated": "업데이트됨",
   "outcome.unchanged": "변경 없음",
   "outcome.pinned": "버전 고정",
@@ -254,7 +261,7 @@ export function sourceUpdateToast(run: SourceUpdateRun | null | undefined): { me
   if (summary.counts.unchanged === summary.total && summary.keptLocal === 0) {
     return { message: rt("run.latestToast", { n: summary.total }), tone: "ok" };
   }
-  let rest = "";
+  let rest = summary.counts["pending-review"] ? rt("run.toastReview", { n: summary.counts["pending-review"] }) : "";
   if (summary.addedSkills > 0) rest += rt("run.toastAdded", { n: summary.addedSkills });
   if (summary.counts.failed > 0) rest += rt("run.toastFailed", { n: summary.counts.failed });
   if (summary.pending > 0) rest += rt("run.toastPending", { n: summary.pending });
@@ -294,6 +301,7 @@ export function sourceUpdateFeedback(run: SourceUpdateRun | null | undefined, so
   if (!toast) return null;
   const { counts, pending, total, keptLocal } = summarizeSourceUpdateRun(run);
   const label = counts.failed > 0 ? rt(counts.failed === total ? "run.checkFailed" : "run.partialFailed")
+    : counts["pending-review"] > 0 ? rt("outcome.pending-review")
     : pending > 0 ? rt("run.waitingShort")
     : counts.pinned + counts["not-git"] + counts["local-changes"] + keptLocal > 0 ? rt("run.skippedShort")
     : counts.updated > 0 ? rt("run.updatedShort", { n: counts.updated })

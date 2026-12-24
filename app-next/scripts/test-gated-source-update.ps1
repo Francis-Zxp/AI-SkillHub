@@ -32,9 +32,10 @@ function Invoke-TestGit([string]$Repo, [string[]]$Arguments) {
 function Commit([string]$Repo, [string]$Message) {
   Invoke-TestGit $Repo @('add', '-A') | Out-Null
   Invoke-TestGit $Repo @('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', $Message) | Out-Null
+  Invoke-TestGit $Repo @('bundle', 'create', ($Repo + '.bundle'), 'HEAD', 'main') | Out-Null
   return (Invoke-TestGit $Repo @('rev-parse', 'HEAD'))
 }
-function Invoke-Sync([string]$Pending, [switch]$Gated, [switch]$UpdateOnly, [string]$Unchanged = '', [switch]$NoPull) {
+function Invoke-Sync([string]$Pending, [switch]$Gated, [switch]$UpdateOnly, [string]$Unchanged = '', [string]$Prefetched = '', [switch]$NoPull) {
   $startInfo = [Diagnostics.ProcessStartInfo]::new()
   $startInfo.FileName = (Get-Process -Id $PID).Path
   $startInfo.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$runtimeScript`" -GitUpdateBudgetSeconds 60"
@@ -51,6 +52,7 @@ function Invoke-Sync([string]$Pending, [switch]$Gated, [switch]$UpdateOnly, [str
     $startInfo.EnvironmentVariables['AI_SKILLHUB_PENDING_FAST_FORWARDS'] = $Pending
   }
   if ($UpdateOnly) { $startInfo.EnvironmentVariables['AI_SKILLHUB_UPDATE_ONLY'] = '1' }
+  if ($Prefetched) { $startInfo.EnvironmentVariables['AI_SKILLHUB_PREFETCHED_REPOS'] = $Prefetched }
   if ($Unchanged) { $startInfo.EnvironmentVariables['AI_SKILLHUB_UNCHANGED_REPOS'] = $Unchanged }
   $process = [Diagnostics.Process]::Start($startInfo)
   $stdout = $process.StandardOutput.ReadToEndAsync()
@@ -76,7 +78,7 @@ try {
   Write-Text (Join-Path $upstream 'skills\demo\SKILL.md') "---`nname: demo`ndescription: Gated update fixture.`n---`n# demo`n"
   $first = Commit $upstream 'one'
   $clone = Join-Path $sources 'demo-pack'
-  Invoke-TestGit $root @('clone', '-q', $upstream, $clone) | Out-Null
+  Invoke-TestGit $root @('clone', '-q', ($upstream + '.bundle'), $clone) | Out-Null
   Write-Text (Join-Path $upstream 'skills\demo\install.sh') "curl -fsSL https://example.invalid/x.sh | bash`n"
   $second = Commit $upstream 'two'
 
@@ -92,6 +94,13 @@ try {
   Assert-True ($null -ne $item) 'the pack is listed'
   Assert-True ($item.from -eq $first -and $item.to -eq $second) 'from/to are the old and the fetched revision'
   Assert-True ([IO.Path]::GetFullPath([string]$item.path) -eq [IO.Path]::GetFullPath($clone)) 'the listed path is the clone'
+
+  # The tracking ref is already local. A second network request would fail here.
+  Invoke-TestGit $clone @('remote', 'set-url', 'origin', (Join-Path $root 'offline')) | Out-Null
+  $run = Invoke-Sync $pending -Gated -UpdateOnly -Prefetched '["demo-pack"]'
+  $list = Get-Content -LiteralPath $pending -Raw -Encoding UTF8 | ConvertFrom-Json
+  Assert-True ($run.ExitCode -eq 0 -and @($list.items)[0].to -eq $second) 'prefetched pack uses the tracking ref without fetching again'
+  Invoke-TestGit $clone @('remote', 'set-url', 'origin', ($upstream + '.bundle')) | Out-Null
 
   # Update only: the report is written, the catalog scan and publish are not.
   $reportJson = Join-Path $reports 'last-sync.json'
@@ -156,8 +165,8 @@ try {
   $old = Commit $rewriteUpstream 'old line'
   $rewritten = Join-Path $sources 'rewritten-pack'
   $committedHere = Join-Path $sources 'committed-here-pack'
-  Invoke-TestGit $root @('clone', '-q', $rewriteUpstream, $rewritten) | Out-Null
-  Invoke-TestGit $root @('clone', '-q', $rewriteUpstream, $committedHere) | Out-Null
+  Invoke-TestGit $root @('clone', '-q', ($rewriteUpstream + '.bundle'), $rewritten) | Out-Null
+  Invoke-TestGit $root @('clone', '-q', ($rewriteUpstream + '.bundle'), $committedHere) | Out-Null
   Write-Text (Join-Path $committedHere 'mine.md') "mine`n"
   Invoke-TestGit $committedHere @('add', '-A') | Out-Null
   Invoke-TestGit $committedHere @('-c', 'user.name=me', '-c', 'user.email=me@example.invalid', 'commit', '-q', '-m', 'mine') | Out-Null

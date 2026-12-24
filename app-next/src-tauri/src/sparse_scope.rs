@@ -20,8 +20,7 @@ use crate::update_gate::{self, TreeEntry};
 use crate::{
     command_output_with_input_timeout_and_cancel, command_output_with_timeout_and_cancel,
     compact_note, configure_safe_git_materialization, format_unix_epoch_utc, SourceImportControl,
-    GITHUB_FALLBACK_MAX_BYTES, GITHUB_FALLBACK_MAX_FILES, GITHUB_FALLBACK_MAX_FILE_BYTES,
-    SOURCE_IMPORT_MAX_DEPTH,
+    GITHUB_FALLBACK_MAX_FILE_BYTES, SOURCE_IMPORT_MAX_DEPTH,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -58,7 +57,7 @@ pub(crate) type WidenGate<'a> = dyn FnMut(&str, &Path, &[TreeEntry]) -> WidenVer
 
 /// Whether cone mode writes this file: every top-level file, the files directly in
 /// an ancestor of a pattern, and everything below a pattern.
-fn cone_writes(patterns: &BTreeSet<String>, path: &str) -> bool {
+pub(crate) fn cone_writes(patterns: &BTreeSet<String>, path: &str) -> bool {
     let Some((parent, _)) = path.rsplit_once('/') else {
         return true;
     };
@@ -706,6 +705,7 @@ fn has_skill_file(directory: &Path) -> bool {
 
 /// Bounded size check for folders that this reconciliation added.
 fn added_folders_within_bounds(repo: &Path, folders: &[String]) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
     let mut files = 0usize;
     let mut bytes = 0u64;
     for folder in folders {
@@ -726,8 +726,14 @@ fn added_folders_within_bounds(repo: &Path, folders: &[String]) -> Result<(), St
                 if file_type.is_symlink() {
                     continue;
                 }
+                if entry.file_name().eq_ignore_ascii_case(".git") {
+                    continue;
+                }
                 if file_type.is_dir() {
                     stack.push((entry.path(), depth + 1));
+                    continue;
+                }
+                if !seen.insert(entry.path()) {
                     continue;
                 }
                 let size = entry.metadata().map(|metadata| metadata.len()).unwrap_or(0);
@@ -736,8 +742,11 @@ fn added_folders_within_bounds(repo: &Path, folders: &[String]) -> Result<(), St
                 }
                 files += 1;
                 bytes = bytes.saturating_add(size);
-                if files > GITHUB_FALLBACK_MAX_FILES || bytes > GITHUB_FALLBACK_MAX_BYTES {
-                    return Err("新增内容超过单次更新的文件数或 80 MB 容量上限。".to_string());
+                if files > update_gate::MAX_CHANGED_FILES || bytes > update_gate::MAX_CHANGED_BYTES
+                {
+                    return Err(
+                        "新增内容超过单次更新的20,000 个文件或 256 MB 容量上限。".to_string()
+                    );
                 }
             }
         }
@@ -818,6 +827,62 @@ fn already_settled(repo: &Path, policy: &ScopePolicy) -> bool {
 fn sparse_checkout_on(git_program: &str, repo: &Path) -> bool {
     crate::git_files::sparse_checkout_setting(repo)
         .unwrap_or_else(|| git_bool_config(git_program, repo, "core.sparseCheckout"))
+}
+
+pub(crate) fn active_cone(repo: &Path) -> Result<Option<BTreeSet<String>>, String> {
+    if !sparse_checkout_on("git", repo) || !git_bool_config("git", repo, "core.sparseCheckoutCone")
+    {
+        return Ok(None);
+    }
+    current_cone_patterns("git", repo).map(Some)
+}
+
+pub(crate) fn candidate_scope(
+    repo: &Path,
+    revision: &str,
+    policy: &ScopePolicy,
+) -> Result<(Vec<TreeEntry>, bool), String> {
+    let Some(current) = active_cone(repo)? else {
+        return Ok((Vec::new(), false));
+    };
+    let entries = update_gate::tree_entries(repo, revision)?;
+    let tree = HeadTree::from_paths(entries.iter().map(|e| &e.path));
+    let roots = tree.skill_roots();
+    let wanted = policy.explicit_paths.as_ref().unwrap_or(&roots);
+    let full = policy.explicit_paths.is_none() && tree.has_root_skill();
+    let desired = current
+        .iter()
+        .chain(wanted.iter())
+        .filter(|p| tree.contains_dir(p))
+        .cloned()
+        .collect();
+    if !roots.iter().any(|p| {
+        full || cone_writes(
+            &desired,
+            &if p.is_empty() {
+                "SKILL.md".into()
+            } else {
+                format!("{p}/SKILL.md")
+            },
+        )
+    }) && !crate::active_catalog::native_skill_files(repo).is_empty()
+    {
+        return Err("新版本在所选范围内没有技能。".into());
+    }
+    let added = entries
+        .iter()
+        .filter(|e| (full || cone_writes(&desired, &e.path)) && !cone_writes(&current, &e.path))
+        .collect::<Vec<_>>();
+    if full {
+        update_gate::check_scope_size(repo, revision, &entries.iter().collect::<Vec<_>>())?;
+    } else {
+        update_gate::check_scope_size(repo, revision, &added)?;
+    }
+    let needs_immediate_scope = !roots
+        .iter()
+        .any(|p| p.is_empty() || cone_writes(&current, &format!("{p}/SKILL.md")))
+        && !crate::active_catalog::native_skill_files(repo).is_empty();
+    Ok((added.into_iter().cloned().collect(), needs_immediate_scope))
 }
 
 /// Brings one sparse source in line with its HEAD. Returns `None` for a
@@ -1249,12 +1314,12 @@ fn enable_full_checkout(
     gate: &mut WidenGate<'_>,
 ) -> SparseScopeOutcome {
     let mut outcome = SparseScopeOutcome::new(folder, "full-checkout", "");
-    if tree.file_count() > GITHUB_FALLBACK_MAX_FILES {
+    if tree.file_count() > update_gate::MAX_CHANGED_FILES {
         outcome.status = "failed".to_string();
         outcome.detail = format!(
             "仓库根目录新增了 SKILL.md，但完整仓库文件数超过安全上限（{} > {}）；保持原检出范围。",
             tree.file_count(),
-            GITHUB_FALLBACK_MAX_FILES
+            update_gate::MAX_CHANGED_FILES
         );
         return outcome;
     }
@@ -1277,7 +1342,7 @@ fn enable_full_checkout(
         Ok(output) => Some(git_failure_detail(&output)),
         Err(error) => Some(error),
     };
-    let failure = failure.or_else(|| crate::validate_staged_repository_bounds(repo).err());
+    let failure = failure.or_else(|| added_folders_within_bounds(repo, &[String::new()]).err());
     if let Some(failure) = failure {
         let restored = restore_patterns(git_program, repo, current, control);
         outcome.status = classify_git_failure(&failure).to_string();
@@ -1294,6 +1359,21 @@ fn enable_full_checkout(
     outcome
 }
 
+thread_local! {
+    static DEADLINE: std::cell::Cell<Option<Instant>> = const {std::cell::Cell::new(None)};
+}
+pub(crate) fn with_deadline<T>(deadline: Instant, work: impl FnOnce() -> T) -> T {
+    let old = DEADLINE.replace(Some(deadline));
+    let result = work();
+    DEADLINE.set(old);
+    result
+}
+pub(crate) fn remaining_timeout(timeout: Duration) -> Duration {
+    DEADLINE.get().map_or(timeout, |end| {
+        timeout.min(end.saturating_duration_since(Instant::now()))
+    })
+}
+
 /// Reconciles every sparse clone inside `sources_dir`. A source the budget
 /// cannot reach is reported as deferred; the next sync repairs it because the
 /// comparison is always against HEAD.
@@ -1302,6 +1382,7 @@ pub(crate) fn reconcile_sources(
     sources_dir: &Path,
     config: Option<&Value>,
     budget: Duration,
+    cursor_path: &Path,
     gate: &mut WidenGate<'_>,
 ) -> SparseScopeReport {
     let started = Instant::now();
@@ -1316,11 +1397,18 @@ pub(crate) fn reconcile_sources(
         })
         .unwrap_or_default();
     folders.sort_by_key(|name| name.to_lowercase());
+    if let Ok(cursor) = fs::read_to_string(cursor_path) {
+        if let Some(index) = folders.iter().position(|folder| folder == &cursor) {
+            folders.rotate_left(index);
+        }
+    }
+    let mut first_deferred = None;
     let mut sources = Vec::new();
     for folder in folders {
         let repo = sources_dir.join(&folder);
         if started.elapsed() >= budget {
             if repo.join(".git").is_dir() && sparse_checkout_on(git_program, &repo) {
+                first_deferred.get_or_insert_with(|| folder.clone());
                 sources.push(SparseScopeOutcome::new(
                     &folder,
                     "deferred",
@@ -1331,11 +1419,24 @@ pub(crate) fn reconcile_sources(
         }
         let policy = ScopePolicy::from_config(config, &folder);
         let control = SourceImportControl::detached(format!("sparse-scope-{folder}"));
-        if let Some(outcome) =
+        if let Some(mut outcome) = with_deadline(started + budget, || {
             reconcile_repository(git_program, &repo, &folder, &policy, &control, gate)
-        {
+        }) {
+            if matches!(
+                outcome.status.as_str(),
+                "deferred" | "failed" | "network-failed" | "local-conflict"
+            ) {
+                if let Some(head) = crate::git_files::head_revision(&repo) {
+                    outcome.detail = format!("{}：{} 当前版本：{}", folder, outcome.detail, head);
+                }
+            }
             sources.push(outcome);
         }
+    }
+    if let Some(folder) = first_deferred {
+        let _ = fs::write(cursor_path, folder);
+    } else {
+        let _ = fs::remove_file(cursor_path);
     }
     SparseScopeReport {
         schema_version: 1,
@@ -1404,6 +1505,34 @@ pub(crate) fn read_report(state_dir: &Path) -> Option<SparseScopeReport> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn budget_resumes_at_the_first_unvisited_sparse_source() {
+        let root = std::env::temp_dir().join(format!("scope-cursor-{}", uuid::Uuid::new_v4()));
+        for folder in ["a", "b"] {
+            fs::create_dir_all(root.join(folder).join(".git")).unwrap();
+            fs::write(
+                root.join(folder).join(".git/config"),
+                "[core]\n\tsparseCheckout = true\n",
+            )
+            .unwrap();
+        }
+        let cursor = root.join("cursor");
+        fs::write(&cursor, "b").unwrap();
+        let report = reconcile_sources(
+            "git",
+            &root,
+            None,
+            Duration::ZERO,
+            &cursor,
+            &mut |_, _, _| WidenVerdict::Allow,
+        );
+        assert_eq!(report.sources[0].folder, "b");
+        assert_eq!(fs::read_to_string(&cursor).unwrap(), "b");
+        with_deadline(Instant::now() + Duration::from_millis(25), || {
+            assert!(remaining_timeout(GIT_MATERIALIZE_TIMEOUT) <= Duration::from_millis(25))
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn head_tree_finds_nested_and_root_skill_folders() {
         let tree = HeadTree::from_paths([
@@ -2171,6 +2300,7 @@ mod tests {
                 &fixture.sources,
                 None,
                 Duration::from_secs(120),
+                &fixture.sources.join("cursor"),
                 &mut allow_all,
             );
             let status = |folder: &str| {
@@ -2475,6 +2605,7 @@ mod tests {
                 &fixture.sources,
                 None,
                 Duration::ZERO,
+                &fixture.sources.join("cursor"),
                 &mut allow_all,
             );
             assert_eq!(report.sources.len(), 1);

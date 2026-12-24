@@ -76,13 +76,34 @@ fn remote_object(listing: &str, remote_ref: &str) -> Option<String> {
     })
 }
 
-fn is_unchanged(repo: &Path, deadline: Instant) -> bool {
-    let Some((head, remote, remote_ref)) = tracked_upstream(repo, deadline) else {
-        return false;
-    };
+fn remote_unchanged(repo: &Path, deadline: Instant) -> Option<bool> {
+    let (head, remote, remote_ref) = tracked_upstream(repo, deadline)?;
     git(repo, &["ls-remote", &remote, &remote_ref], deadline)
         .and_then(|listing| remote_object(&listing, &remote_ref))
-        .is_some_and(|remote_head| remote_head == head)
+        .map(|tip| tip == head)
+}
+
+pub(crate) fn prefetch_changed(changed: Vec<(String, PathBuf)>) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    crate::parallel_map_limited(changed, 6, |(name, repo)| {
+        let timeout =
+            Duration::from_secs(60).min(deadline.saturating_duration_since(Instant::now()));
+        if timeout.is_zero() {
+            return None;
+        }
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
+            .arg(repo)
+            .args(["fetch", "--quiet"])
+            .env("GIT_TERMINAL_PROMPT", "0");
+        crate::command_output_with_timeout(&mut cmd, timeout, "Git fetch timed out.")
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|_| name)
+    })
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 fn git_folders(sources_dir: &Path) -> Vec<(String, PathBuf)> {
@@ -104,7 +125,10 @@ fn git_folders(sources_dir: &Path) -> Vec<(String, PathBuf)> {
 
 /// Folder names of the Git sources whose branch is exactly at its remote ref. Pinned
 /// sources (`skip`, lowercase) never update, so nothing goes over the network for them.
-pub(crate) fn unchanged_sources(sources_dir: &Path, skip: &BTreeSet<String>) -> Vec<String> {
+pub(crate) fn probe_sources(
+    sources_dir: &Path,
+    skip: &BTreeSet<String>,
+) -> (Vec<String>, Vec<(String, PathBuf)>) {
     let deadline = Instant::now() + DEADLINE;
     let queue = Mutex::new(
         git_folders(sources_dir)
@@ -112,6 +136,7 @@ pub(crate) fn unchanged_sources(sources_dir: &Path, skip: &BTreeSet<String>) -> 
             .filter(|(name, _)| !skip.contains(&name.to_lowercase()))
             .collect::<VecDeque<_>>(),
     );
+    let changed = Mutex::new(Vec::new());
     let unchanged = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..WORKERS {
@@ -126,11 +151,18 @@ pub(crate) fn unchanged_sources(sources_dir: &Path, skip: &BTreeSet<String>) -> 
                 let Some((name, repo)) = next else {
                     return;
                 };
-                if is_unchanged(&repo, deadline) {
-                    unchanged
+                match remote_unchanged(&repo, deadline) {
+                    Some(true) => {
+                        unchanged
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push(name);
+                    }
+                    Some(false) => changed
                         .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .push(name);
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((name, repo)),
+                    None => (),
                 }
             });
         }
@@ -139,7 +171,10 @@ pub(crate) fn unchanged_sources(sources_dir: &Path, skip: &BTreeSet<String>) -> 
         .into_inner()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     names.sort();
-    names
+    (
+        names,
+        changed.into_inner().unwrap_or_else(|e| e.into_inner()),
+    )
 }
 
 #[cfg(test)]
@@ -235,16 +270,19 @@ mod tests {
         // "tracks-vendor" follows its own upstream branch, which did not move,
         // although main did.
         assert_eq!(
-            unchanged_sources(&sources, &BTreeSet::new()),
+            probe_sources(&sources, &BTreeSet::new()).0,
             ["same", "tracks-vendor"]
         );
         // Pinned: not asked about at all.
         assert_eq!(
-            unchanged_sources(&sources, &BTreeSet::from(["same".to_string()])),
+            probe_sources(&sources, &BTreeSet::from(["same".to_string()])).0,
             ["tracks-vendor"]
         );
         // Out of time: nothing is claimed.
-        assert!(!is_unchanged(&sources.join("same"), Instant::now()));
+        assert_eq!(
+            remote_unchanged(&sources.join("same"), Instant::now()),
+            None
+        );
         assert_eq!(
             remote_object(
                 "aaa\trefs/heads/x/refs/heads/main\nbbb\trefs/heads/main\n",

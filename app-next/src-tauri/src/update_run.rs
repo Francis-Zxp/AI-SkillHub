@@ -123,6 +123,7 @@ fn compact(message: &str) -> String {
 
 fn snapshot_outcome(status: &str, detail: &str) -> (&'static str, String) {
     match status {
+        "pending-review" => ("pending-review", String::new()),
         "ok" => ("updated", String::new()),
         "unchanged" => ("unchanged", String::new()),
         "pinned" => ("pinned", String::new()),
