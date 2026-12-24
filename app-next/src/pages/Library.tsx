@@ -738,7 +738,7 @@ function LibraryRowView({
         </span>
       </div>
       <span className="lib-badges">
-        {pendingUpdate && <button className="secondary-action small" type="button" onClick={onReview}>{t(pendingUpdate === "rollback" ? "sec.pendingRollback" : "sec.pendingUpdate")}</button>}
+        {pendingUpdate && <button className="chip chip-action" type="button" onClick={onReview}>{t(pendingUpdate === "rollback" ? "sec.pendingRollback" : "sec.pendingUpdate")}</button>}
         {row.kind === "prompt" ? (
           <button className="chip chip-prompt chip-action-prompt" data-testid={`library-row-prompt-${row.key}`} onClick={() => onOpen("overview")} title={t("lib.promptNotSkill")} type="button">{t("v33.promptChip")}</button>
         ) : row.kind === "empty" ? (

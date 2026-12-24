@@ -305,7 +305,7 @@ main.shell.v33.dashboard-immersive { grid-template-columns: 0 minmax(0, 1fr); }
 }
 .dialog:focus { outline: none; }
 .dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 18px 8px; font-size: 16px; }
-.dialog-body { display: grid; gap: 12px; padding: 4px 18px 12px; overflow: auto; }
+.dialog-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 4px 18px 12px; overflow: auto; }
 .dialog-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 18px 16px; border-top: 1px solid var(--border); }
 /* A third, quieter choice (不再提示) sits at the start, apart from 取消 / the action. */
 .dialog-foot .dialog-foot-aside { margin-right: auto; }

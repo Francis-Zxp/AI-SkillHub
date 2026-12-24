@@ -3,7 +3,7 @@
 .dialog.sec-center { width: min(760px, calc(100vw - 48px)); max-height: min(86vh, 860px); display: flex; flex-direction: column; }
 .dialog.sec-center .dialog-body { flex: 1 1 auto; min-height: 0; }
 
-.sec-group { display: grid; gap: 6px; }
+.sec-group { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
 .sec-group > header { display: grid; gap: 2px; padding-top: 6px; }
 .sec-group > header span { color: var(--text-soft); font-size: 12.5px; line-height: 1.5; }
 
