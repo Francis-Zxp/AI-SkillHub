@@ -714,7 +714,9 @@ fn folder_has_skillhub_entry(folder: &Path, active_root: &Path) -> bool {
     entries.flatten().take(4096).any(|entry| {
         let path = entry.path();
         if external_skills::is_link(&path) {
-            delivery_link_target(&path).is_some_and(|target| path_is_under(&target, active_root))
+            delivery_link_target(&path).is_some_and(|target| {
+                super::delivery_paths_equal(&target, &active_root.join(entry.file_name()))
+            })
         } else {
             shared_skill_catalog::is_managed_entry(&path)
         }
@@ -1420,6 +1422,7 @@ pub(crate) struct TargetsPlan {
     pub recipients: Vec<RecipientPlan>,
     pub shared: Option<SharedPlan>,
     pub real_shared: bool,
+    pub recorded_links: BTreeMap<String, BTreeMap<String, PathBuf>>,
 }
 
 /// Deliverable-tool evidence derived from the recipient states.
@@ -1625,8 +1628,8 @@ pub(crate) fn compute_targets_plan(
         });
     }
     if let Some(legacy) = &evidence.codex_legacy {
-        let action = if evidence.real_shared && !evidence.installed("codex") {
-            RecipientAction::Skip
+        let action = if !evidence.installed("codex") {
+            RecipientAction::Release
         } else {
             codex_action
         };
@@ -1665,7 +1668,28 @@ pub(crate) fn compute_targets_plan(
             prune,
         }
     });
+    let mut recorded_links: BTreeMap<String, BTreeMap<String, PathBuf>> = BTreeMap::new();
+    for row in targets
+        .values()
+        .filter(|row| row.mode == "link" && row.status == "synced" && !row.verified_at.is_empty())
+    {
+        if !row.entry_name.eq_ignore_ascii_case(
+            Path::new(&row.target_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default(),
+        ) {
+            recorded_links
+                .entry(row.agent_id.clone())
+                .or_default()
+                .insert(
+                    row.entry_name.to_lowercase(),
+                    PathBuf::from(super::strip_extended_length_prefix(&row.target_path)),
+                );
+        }
+    }
     TargetsPlan {
+        recorded_links,
         union: union.to_vec(),
         recipients,
         shared,
@@ -1748,6 +1772,8 @@ struct TargetsFileShared<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TargetsFileRecipient {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recorded_links: Option<BTreeMap<String, PathBuf>>,
     id: String,
     action: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1770,6 +1796,7 @@ pub(crate) fn targets_file_json(
         .map(|recipient| {
             if recipient.action == RecipientAction::Skip {
                 return TargetsFileRecipient {
+                    recorded_links: None,
                     id: recipient.id.to_string(),
                     action: "skip",
                     path: None,
@@ -1779,6 +1806,7 @@ pub(crate) fn targets_file_json(
                 };
             }
             TargetsFileRecipient {
+                recorded_links: plan.recorded_links.get(recipient.id).cloned(),
                 id: recipient.id.to_string(),
                 action: recipient.action.as_str(),
                 path: Some(recipient.path.display().to_string()),
@@ -2113,7 +2141,7 @@ fn manifest_hash(dir: &Path) -> String {
 }
 
 /// Inspects `<recipient>/<entry>` without following anything that is not ours.
-/// `link_roots`: a reparse point whose target is under one of these is ours.
+/// A managed link points to its same-name entry in one of the link roots.
 /// `managed_dirs`: real wrapper directories (`is_managed_entry`) are ours.
 pub(crate) fn inspect_entry(
     recipient_root: &Path,
@@ -2129,7 +2157,10 @@ pub(crate) fn inspect_entry(
     let original_hash = || manifest_hash(original_dir);
     if external_skills::is_link(&path) {
         let target = delivery_link_target(&path).unwrap_or_default();
-        if link_roots.iter().any(|root| path_is_under(&target, root)) {
+        if link_roots
+            .iter()
+            .any(|root| super::delivery_paths_equal(&target, &root.join(entry)))
+        {
             return DiskState::Ours {
                 manifest_ok: manifest_name_and_description(
                     &fs::read_to_string(path.join("SKILL.md")).unwrap_or_default(),
@@ -3783,6 +3814,79 @@ mod tests {
     }
 
     #[test]
+    fn only_verified_link_records_authorize_old_names_for_their_recipient() {
+        let (key, mut old) = row("pack", "claude", true);
+        old.entry_name = "former".into();
+        old.target_path = "C:/active/current".into();
+        old.mode = "link".into();
+        old.status = "synced".into();
+        old.verified_at = "1".into();
+        let mut personal = old.clone();
+        personal.agent_id = "workbuddy".into();
+        personal.status = "conflict".into();
+        let targets = BTreeMap::from([(key, old), (("pack".into(), "workbuddy".into()), personal)]);
+        let plan = compute_targets_plan(&[], &[], &targets, &BTreeMap::new(), &evidence(false));
+        let json = targets_file_json(&plan, "test").unwrap();
+        let file: serde_json::Value = serde_json::from_str(&json).unwrap();
+        for recipient in file["recipients"].as_array().unwrap() {
+            if recipient["id"] == "claude" {
+                assert_eq!(recipient["recordedLinks"]["former"], "C:/active/current");
+            } else {
+                assert!(recipient.get("recordedLinks").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn uninstalled_codex_releases_existing_legacy_folder_even_in_shared_mode() {
+        let folder =
+            std::env::temp_dir().join(format!("skillhub-codex-legacy-{}", uuid::Uuid::new_v4()));
+        for exists in [false, true] {
+            if exists {
+                fs::create_dir(&folder).unwrap();
+            }
+            for shared in [false, true] {
+                let recipients = [
+                    AgentDeliveryRecipientState {
+                        id: "coze-shared",
+                        detected: shared,
+                        path: folder.with_extension("shared"),
+                    },
+                    AgentDeliveryRecipientState {
+                        id: "coze",
+                        detected: shared,
+                        path: folder.with_extension("shared"),
+                    },
+                    AgentDeliveryRecipientState {
+                        id: "codex",
+                        detected: false,
+                        path: folder.with_extension("shared"),
+                    },
+                    AgentDeliveryRecipientState {
+                        id: "codex-legacy",
+                        detected: folder.is_dir(),
+                        path: folder.clone(),
+                    },
+                ];
+                let plan = compute_targets_plan(
+                    &[],
+                    &[],
+                    &BTreeMap::new(),
+                    &takeover_of(DELIVERABLE_AGENTS),
+                    &Evidence::from_recipients(&recipients),
+                );
+                let legacy = plan.recipients.iter().find(|r| r.id == "codex-legacy");
+                assert_eq!(
+                    legacy.map(|r| r.action),
+                    exists.then_some(RecipientAction::Release)
+                );
+                assert_eq!(folder.exists(), exists);
+            }
+        }
+        fs::remove_dir(folder).unwrap();
+    }
+
+    #[test]
     fn an_uninstalled_taken_over_tool_prunes_only_the_entries_the_user_removed() {
         let folder = std::env::temp_dir().join(format!("skillhub-prune-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&folder).unwrap();
@@ -4567,6 +4671,7 @@ mod tests {
             }],
             shared: None,
             real_shared: false,
+            recorded_links: BTreeMap::new(),
         };
         let takeover = takeover_of(&["claude"]);
         let base = fingerprint_lines(false, "completed", &takeover, &plan);

@@ -27,7 +27,8 @@ test("sources installed without Git are refreshed from GitHub during a full sync
     backend,
     /let snapshot_refresh = refresh_snapshot_github_sources\(&root, &connection\);\s*\n\s*write_snapshot_refresh_report\(&root, &snapshot_refresh\)\?;\s*\n(?:\s*write_disabled_child_skills\(&root, &connection\)\?;\s*\n)?[\s\S]*?run_skillhub_script_gated\(&root, &pending_path, &unchanged_path\)/
   );
-  assert.match(backend, /stage_github_source_import_via_codeload_with_control\(&plan, &staged_path, &control\)/);
+  assert.match(backend, /let git_ref = snapshot_download_ref\(target_path\)\?;/);
+  assert.match(backend, /stage_github_source_import_via_codeload_with_control\(\s*&plan,\s*&staged_path,\s*&control,\s*&git_ref,?\s*\)/);
 });
 
 test("a snapshot refresh never silently replaces a verified local copy", () => {

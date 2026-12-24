@@ -95,11 +95,13 @@ try {
   Assert-True ((Recipient $report 'claude').outcome -eq 'ok') '(a) Claude outcome ok'
   Assert-True ([IO.File]::ReadAllText((Join-Path $claude 'alpha\SKILL.md')).Contains('Targets fixture alpha')) '(a) delivered manifest reads back'
 
+  New-Item -ItemType Junction -Path (Join-Path $workbuddy 'my-writing') -Target (Join-Path $shared 'alpha') | Out-Null
+  New-Item -ItemType Junction -Path (Join-Path $workbuddy 'former-parent') -Target (Join-Path $shared 'alpha') | Out-Null
   # Turning a pack off for one tool removes only that link.
   $report = Invoke-Targets @('alpha', 'beta', 'gamma') @(
-    [PSCustomObject]@{ id = 'workbuddy'; action = 'deliver'; path = $workbuddy; names = @('beta') }
+    [PSCustomObject]@{ id = 'workbuddy'; action = 'deliver'; path = $workbuddy; names = @('beta'); recordedLinks = @{ 'former-parent' = (Join-Path $shared 'alpha'); 'my-writing' = (Join-Path $shared 'gamma') } }
   ) $presence
-  Assert-True ((Linked $workbuddy) -join ',' -eq 'beta') '(a) WorkBuddy drops alpha when its target goes off'
+  Assert-True ((Linked $workbuddy) -join ',' -eq 'beta,my-writing') '(a) sync removes the recorded alias and preserves the personal alias'
   Assert-True (@((Recipient $report 'workbuddy').entries | Where-Object { $_.name -eq 'alpha' -and $_.state -eq 'removed' }).Count -eq 1) '(a) removal is reported'
 
   # (b) Release removes only SkillHub reparse points.
@@ -115,7 +117,8 @@ try {
     [PSCustomObject]@{ id = 'workbuddy'; action = 'release'; path = $workbuddy; names = @() }
   ) $presence
   Assert-True ((Recipient $report 'workbuddy').outcome -eq 'released') '(b) release outcome'
-  Assert-True ((Linked $workbuddy) -join ',' -eq 'external-link') '(b) only SkillHub links are removed'
+  Assert-True ((Linked $workbuddy) -join ',' -eq 'external-link,my-writing') '(b) only SkillHub links are removed'
+  [IO.Directory]::Delete((Join-Path $workbuddy 'my-writing'))
   Assert-True ([IO.File]::ReadAllText((Join-Path $personal 'SKILL.md')) -eq 'User-owned fixture') '(b) personal folder untouched'
   Assert-True ((Get-TreeHash $claude) -eq $claudeBefore) '(b) Claude is byte-identical'
   $missingRelease = Invoke-Targets @('alpha') @(

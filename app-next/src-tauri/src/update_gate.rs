@@ -13,7 +13,7 @@
 
 use crate::security_scan::{self, ScanTally, SecurityScanLimits, SourceSecurityReport};
 use serde::Deserialize;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -64,7 +64,7 @@ fn is_revision(value: &str) -> bool {
     (7..=64).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+pub(super) fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     git_call(repo, args, None, GIT_TIMEOUT, false)
 }
 
@@ -665,6 +665,80 @@ fn git_merge(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     Ok(output.stdout)
 }
 
+/// Missing paths from the old filtered promotion. Any other change keeps the normal dirty check.
+pub(super) fn missing_import_files(repo: &Path) -> Result<Option<Vec<TreeEntry>>, String> {
+    let status = git(
+        repo,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+    )?;
+    let mut missing = BTreeSet::new();
+    for line in status.split(|b| *b == 0).filter(|line| !line.is_empty()) {
+        if matches!(
+            line,
+            b"?? .skillhub-source.json" | b"?? .skillhub-extracted/"
+        ) {
+            continue;
+        }
+        let Some(raw) = line.strip_prefix(b" D ") else {
+            return Ok(None);
+        };
+        let path = checked_path(raw)?;
+        let parents = Path::new(&path).parent().unwrap_or(Path::new(""));
+        if !parents
+            .iter()
+            .any(|component| super::should_skip_import_scan_dir(&component.to_string_lossy()))
+            || parents
+                .ancestors()
+                .any(|parent| crate::external_skills::is_link(&repo.join(parent)))
+        {
+            return Ok(None);
+        }
+        missing.insert(path);
+    }
+    if missing.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let entries = tree_entries(repo, "HEAD")?
+        .into_iter()
+        .filter(|entry| missing.contains(&entry.path))
+        .collect::<Vec<_>>();
+    if entries.len() != missing.len()
+        || entries
+            .iter()
+            .any(|entry| entry.kind == EntryKind::Submodule)
+        || (entries.iter().any(|entry| entry.kind == EntryKind::Symlink)
+            && !links_stay_plain_files(repo))
+    {
+        return Ok(None);
+    }
+    Ok(Some(entries))
+}
+
+/// checkout-index without --force cannot overwrite a file that reappeared during the scan.
+pub(super) fn restore_import_files(repo: &Path, entries: &[TreeEntry]) -> Result<(), String> {
+    if missing_import_files(repo)?.as_deref() != Some(entries) {
+        return Err("本地版本在检查之后变了，这次不更新。".into());
+    }
+    keep_blob_encoding(repo)?;
+    let mut args = Vec::new();
+    for setting in filter_off_settings(repo)? {
+        args.extend(["-c".to_string(), setting]);
+    }
+    args.extend(["checkout-index", "-z", "--stdin"].map(str::to_owned));
+    let paths = entries
+        .iter()
+        .flat_map(|entry| entry.path.bytes().chain(std::iter::once(0)))
+        .collect();
+    git_call(
+        repo,
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        Some(paths),
+        GIT_TIMEOUT,
+        true,
+    )?;
+    Ok(())
+}
+
 /// Whether the branch is still at `revision` (e.g. after a refused move).
 pub(crate) fn is_at(repo: &Path, revision: &str) -> bool {
     head(repo).is_ok_and(|head| head == revision.to_lowercase())
@@ -717,39 +791,106 @@ pub(crate) fn follow_rewritten_history(repo: &Path, from: &str, to: &str) -> Res
             to,
         ],
     )?;
-    for path in added
+    let added = added
         .split(|byte| *byte == 0)
-        .filter(|path| !path.is_empty())
-    {
-        let path = checked_path(path)?;
-        if !path_is_free(repo, &path) {
+        .filter(|raw| !raw.is_empty())
+        .map(checked_path)
+        .collect::<Result<Vec<_>, _>>()?;
+    if !added.is_empty() {
+        // A local deletion is a change too, even though its path is now free on disk.
+        let status = git(
+            repo,
+            &["status", "--porcelain=v1", "--no-renames", "-z", "-uno"],
+        )?;
+        for line in status.split(|b| *b == 0).filter(|line| !line.is_empty()) {
+            let changed = PathBuf::from(checked_path(line.get(3..).unwrap_or_default())?);
+            if added
+                .iter()
+                .any(|path| changed.starts_with(path) || Path::new(path).starts_with(&changed))
+            {
+                return Err(format!("新版本会覆盖本地文件：{}", changed.display()));
+            }
+        }
+    }
+    let mut replaceable = HashSet::new();
+    for path in added {
+        if !path_is_free(repo, &path, &mut replaceable)? {
             return Err(format!("新版本会覆盖本地文件：{path}"));
         }
     }
     land(repo, to, &["reset", "--quiet", "--keep", to])
 }
 
-/// Nothing is at `path` and every folder above it is a real folder or absent. Anything
-/// that cannot be determined is not free.
-fn path_is_free(repo: &Path, path: &str) -> bool {
+fn path_is_free(
+    repo: &Path,
+    path: &str,
+    replaceable: &mut HashSet<PathBuf>,
+) -> Result<bool, String> {
     let mut current = repo.to_path_buf();
     let mut parts = path.split('/').peekable();
     while let Some(part) = parts.next() {
         current.push(part);
+        if replaceable.contains(&current) {
+            return Ok(true);
+        }
         match fs::symlink_metadata(&current) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
-            Err(_) => return false,
-            Ok(metadata) => {
-                if parts.peek().is_none()
-                    || !metadata.is_dir()
-                    || crate::external_skills::is_link(&current)
-                {
-                    return false;
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(_) => return Ok(false),
+            Ok(_) if crate::external_skills::is_link(&current) => return Ok(false),
+            Ok(metadata) if metadata.is_dir() && parts.peek().is_some() => continue,
+            Ok(_) => {
+                let relative = current
+                    .strip_prefix(repo)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                // Include ignored files, empty folders and junctions in the on-disk check.
+                let index = git(
+                    repo,
+                    &[
+                        "--literal-pathspecs",
+                        "ls-files",
+                        "-v",
+                        "-z",
+                        "--",
+                        &relative,
+                    ],
+                )?;
+                let mut tracked = HashSet::new();
+                for record in index.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+                    // Status can hide local edits for assume-unchanged and skip-worktree entries.
+                    let Some(raw) = record.strip_prefix(b"H ") else {
+                        return Ok(false);
+                    };
+                    tracked.insert(repo.join(checked_path(raw)?));
                 }
+                if tracked.is_empty() || !contains_only_tracked_files(&current, &tracked) {
+                    return Ok(false);
+                }
+                replaceable.insert(current);
+                return Ok(true);
             }
         }
     }
-    true
+    Ok(true)
+}
+
+fn contains_only_tracked_files(path: &Path, tracked: &HashSet<PathBuf>) -> bool {
+    if crate::external_skills::is_link(path) {
+        return false;
+    }
+    if path.is_file() {
+        return tracked.contains(path);
+    }
+    let Ok(mut entries) = fs::read_dir(path) else {
+        return false;
+    };
+    let mut nonempty = false;
+    let clean = entries.all(|entry| {
+        nonempty = true;
+        entry.is_ok_and(|entry| contains_only_tracked_files(&entry.path(), tracked))
+    });
+    nonempty && clean
 }
 
 /// What lands must be the bytes that were scanned: no filter program may turn a clean
@@ -866,6 +1007,43 @@ mod tests {
             "SkillHub's own record stays"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rewritten_history_replaces_only_clean_tracked_files_in_both_directions() {
+        let repo =
+            std::env::temp_dir().join(format!("skillhub-rewrite-shape-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(repo.join("tools")).unwrap();
+        run(&repo, &["init", "-q"]);
+        fs::write(repo.join(".gitignore"), "*.cache\n").unwrap();
+        let export = repo.join("tools/export");
+        fs::write(&export, "original").unwrap();
+        let file = commit_all(&repo, "file");
+        fs::remove_file(&export).unwrap();
+        fs::create_dir(&export).unwrap();
+        fs::write(export.join("main.py"), "pass").unwrap();
+        let directory = commit_all(&repo, "directory");
+        run(&repo, &["reset", "--hard", &file]);
+        fs::remove_file(&export).unwrap();
+        assert!(follow_rewritten_history(&repo, &file, &directory).is_err());
+        assert!(!export.exists());
+        fs::write(&export, "local edits").unwrap();
+        assert!(follow_rewritten_history(&repo, &file, &directory).is_err());
+        assert_eq!(fs::read_to_string(&export).unwrap(), "local edits");
+        run(&repo, &["checkout", "HEAD", "--", "tools/export"]);
+        follow_rewritten_history(&repo, &file, &directory).unwrap();
+        for name in ["mine.txt", "mine.cache"] {
+            fs::write(export.join(name), "local").unwrap();
+            assert!(follow_rewritten_history(&repo, &directory, &file).is_err());
+            assert_eq!(fs::read_to_string(export.join(name)).unwrap(), "local");
+            fs::remove_file(export.join(name)).unwrap();
+        }
+        fs::write(export.join("main.py"), "local").unwrap();
+        assert!(follow_rewritten_history(&repo, &directory, &file).is_err());
+        run(&repo, &["checkout", "HEAD", "--", "tools/export/main.py"]);
+        follow_rewritten_history(&repo, &directory, &file).unwrap();
+        assert_eq!(fs::read_to_string(export).unwrap(), "original");
+        fs::remove_dir_all(repo).unwrap();
     }
 
     fn commit_all(repo: &Path, message: &str) -> String {

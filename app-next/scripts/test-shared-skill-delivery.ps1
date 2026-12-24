@@ -60,6 +60,7 @@ try {
   foreach ($case in @(@('old-disabled', $shared), @('shared-disabled', $realRoot))) {
     $target = Join-Path $case[1] $case[0]
     New-Item -ItemType Directory -Force -Path $target | Out-Null
+    if ($case[1] -eq $realRoot) { Write-Wrapper $target (Join-Path $shared "$($case[0])\SKILL.md") }
     New-Item -ItemType Junction -Path (Join-Path $legacy $case[0]) -Target $target | Out-Null
   }
   $legacyPersonal = Join-Path $legacy 'personal\SKILL.md'
