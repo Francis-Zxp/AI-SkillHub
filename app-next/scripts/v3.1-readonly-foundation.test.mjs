@@ -166,7 +166,8 @@ test("an unfinished add is kept as text only and restored only when the user ask
   // v3.3 (bug #17): no automatic reopening; only the typed address is remembered.
   const sheet = files.app.slice(files.app.indexOf('const DRAFT_KEY = "ai-skillhub-import-draft-v33";'), files.app.indexOf("function ProbePreview"));
   assert.ok(sheet.length > 0);
-  assert.ok(sheet.includes("window.localStorage.setItem(DRAFT_KEY, value.slice(0, 2048));"));
+  assert.ok(sheet.includes("value.length > 2048"));
+  assert.ok(sheet.includes("if (isDraftAddress(value)) window.localStorage.setItem(DRAFT_KEY, value);"));
   assert.ok(sheet.includes("const [input, setInput] = useState(initialText);"));
   assert.ok(sheet.includes('const [draft] = useState(() => (initialText ? "" : readDraft()));'));
   assert.ok(sheet.includes('{empty && draft && phase.kind === "idle" && ('));

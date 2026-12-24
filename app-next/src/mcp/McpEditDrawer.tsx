@@ -655,7 +655,7 @@ export function McpEditDrawer(props: Props) {
       </div>
       <footer className="mcp-sheet-foot row">
         <button className="mcp-btn quiet danger" disabled={!detail || saving} onClick={() => detail && props.onDelete(detail.id)} type="button">
-          {t("mcp.row.delete")}
+          {t(row?.libraryOnlyRemoval ? "mcp.row.removeLibraryOnly" : "mcp.row.delete")}
         </button>
         <span className="mcp-foot-spacer" />
         {saveError && <span className="mcp-field-error" role="alert">{saveError}</span>}

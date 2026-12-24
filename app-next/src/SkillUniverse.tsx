@@ -165,6 +165,8 @@ const GREAT_CIRCLES: Array<[Point3, Point3]> = [
 ];
 const UNIVERSE_CACHE_KEY = "ai-skillhub-universe-cache-v2";
 
+const EMPTY_MODEL = emptyUniverseModel();
+
 export function SkillUniverse({
   visible = true,
   centered,
@@ -193,7 +195,7 @@ export function SkillUniverse({
   // the cleanup nulls runtimeRef before the next run, so keep it here.
   const viewRef = useRef<{ rotationX: number; rotationY: number; zoom: number; targetZoom: number; selectedId: string } | null>(null);
   const hoverRef = useRef("");
-  const cachedModelRef = useRef<UniverseModel | null>(readUniverseModelCache());
+  const [cachedModel] = useState(readUniverseModelCache);
   const [promotingCache, setPromotingCache] = useState(false);
   const builtModel = useMemo(() => snapshot ? buildUniverseModel(snapshot) : null, [snapshot]);
   // The app replaces the snapshot object on every sync round, scan and
@@ -201,15 +203,15 @@ export function SkillUniverse({
   // map is not rebuilt (and its view and selection are not reset).
   const builtModelKey = useMemo(() => builtModel ? universeModelKey(builtModel) : "", [builtModel]);
   const liveModel = useMemo(() => builtModel, [builtModelKey]);
-  const model = liveModel ?? cachedModelRef.current ?? emptyUniverseModel();
-  const showingCachedModel = !snapshot && Boolean(cachedModelRef.current);
+  const model = liveModel ?? cachedModel ?? EMPTY_MODEL;
+  const showingCachedModel = !snapshot && Boolean(cachedModel);
   modeRef.current = mode;
   centeredRef.current = centered;
 
   useEffect(() => {
     if (!liveModel) return;
     writeUniverseModelCache(liveModel);
-    if (!cachedModelRef.current) return;
+    if (!cachedModel) return;
     setPromotingCache(true);
     const timer = window.setTimeout(() => setPromotingCache(false), 900);
     return () => window.clearTimeout(timer);

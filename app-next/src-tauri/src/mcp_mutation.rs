@@ -3409,6 +3409,8 @@ pub(crate) fn dry_run_entry_changes(
     })
 }
 
+pub(crate) const PREFLIGHT_ENTRY_CHANGED: &str = "目标 MCP 在预检后发生变化，已保留外部修改。";
+
 /// One target file per call: read + fingerprint, compute the final text with
 /// `mcp_json_doc` / `toml_edit`, validate and verify, then run the shared
 /// executor (DPAPI snapshot, atomic write with fingerprint recheck, read-back).
@@ -3418,6 +3420,7 @@ pub(crate) fn apply_entry_changes_now(
     changes: Vec<EntryChange>,
     operation_id: &str,
     target_index: usize,
+    expected_before: &[(String, Option<Node>)],
 ) -> Result<EntryApplyOutcome, String> {
     validate_stored_id(operation_id, "operation")?;
     let snapshot_id = &format!(
@@ -3425,6 +3428,15 @@ pub(crate) fn apply_entry_changes_now(
         operation_id.trim_start_matches("mcp-op-")
     );
     let dry_run = dry_run_entry_changes(context, &changes)?;
+    if dry_run.before.len() != expected_before.len()
+        || dry_run.before.iter().zip(expected_before).any(
+            |((name, current), (expected_name, expected))| {
+                name != expected_name || !nodes_equivalent(current.as_ref(), expected.as_ref())
+            },
+        )
+    {
+        return Err(PREFLIGHT_ENTRY_CHANGED.to_string());
+    }
     if !dry_run.changed {
         return Ok(EntryApplyOutcome {
             changed: false,

@@ -2,6 +2,7 @@
 // /tree/ link, a local folder or a .zip; it checks automatically, shows what is inside, the
 // safety result and which AI tools get it, then installs with one click. A flagged source can
 // only be added to the library and stays off (I-5). Nothing here runs anything from the source.
+import { isImeComposing } from "../keyboard";
 import { type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Icon } from "../icons";
@@ -55,13 +56,13 @@ type Phase =
 
 function readDraft(): string {
   try {
-    const value = window.localStorage.getItem(DRAFT_KEY)?.slice(0, 2048) ?? "";
+    const value = window.localStorage.getItem(DRAFT_KEY);
     // A draft stored before these rules existed is dropped rather than offered again.
-    if (value && draftLooksSecret(value)) {
+    if (value !== null && !isDraftAddress(value)) {
       window.localStorage.removeItem(DRAFT_KEY);
       return "";
     }
-    return value;
+    return value ?? "";
   } catch {
     return "";
   }
@@ -72,13 +73,27 @@ function readDraft(): string {
  * a URL with user:password@) and never a pasted MCP config or other multi-line text, which can
  * carry API keys in forms the token patterns don't recognise.
  */
-function draftLooksSecret(value: string) {
-  return redactSecrets(value) !== value || /\/\/[^/\s@]+@/.test(value) || /[\r\n]/.test(value.trim()) || looksLikeMcpConfig(value);
+function isDraftAddress(value: string) {
+  if (!value || value.length > 2048 || /[\x00-\x1f\x7f\u2028\u2029]/.test(value) || redactSecrets(value) !== value) return false;
+  const text = value.trim().replace(/^(["'])(.*)\1$/, "$2");
+  if (/[<>"|?*{}#]/.test(text)) return false;
+  const github = text.replace(/^(?:(?:(?:https?|git):\/\/)?(?:www\.)?github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)/i, "");
+  const repo = /^[-\w]{1,100}\/(?!\.{1,2}(?:\/|$))[-\w.]{1,100}$/;
+  if (repo.test(github.replace(/\/$/, ""))) return true;
+  if (github !== text) {
+    const [owner, name, kind, ...path] = github.replace(/\/$/, "").split("/");
+    return repo.test(owner + "/" + name) && kind === "tree" && path.length > 0
+      && path.every(part => /^[\p{L}\p{N}._%-]+$/u.test(part) && part !== "." && part !== "..");
+  }
+  if (/^file:\/\//i.test(text)) {
+    return /^file:\/\/(?:\/|localhost\/|[\w.-]+\/[^/@\\]+\/)[^@]+$/i.test(text);
+  }
+  return /^(?:[a-z]:[\\/]|~[\\/]|\/(?!\/)|\\\\[^\\/]+\\[^\\/]+(?:\\|$))/i.test(text) && !text.includes("://");
 }
 
 function writeDraft(value: string) {
   try {
-    if (value.trim() && !draftLooksSecret(value)) window.localStorage.setItem(DRAFT_KEY, value.slice(0, 2048));
+    if (isDraftAddress(value)) window.localStorage.setItem(DRAFT_KEY, value);
     else window.localStorage.removeItem(DRAFT_KEY);
   } catch {
     // The draft is a convenience only.
@@ -399,6 +414,7 @@ export function ImportSheet({
                 scheduleCheck(event.target.value, 300, false);
               }}
               onKeyDown={event => {
+                if (isImeComposing(event.nativeEvent)) return;
                 if (event.key === "Enter" && input.trim() && !installing) {
                   event.preventDefault();
                   scheduleCheck(input, 0, true);

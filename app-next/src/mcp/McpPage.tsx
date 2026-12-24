@@ -412,20 +412,15 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
     // A failed client is retried by writing the same desired state again; failed undo, rollback or
     // removal cannot be "retried" that way, so they point to the file instead.
     const retryable = ["add", "enable", "disable", "update", "resync", "resolve", "secret"].includes(summary.kind);
-    const desired = summary.kind !== "disable";
     for (const failed of outcome.results.filter(item => item.status === "failed").slice(0, 2)) {
       const clientId = failed.clientId;
-      const serverIds = failed.serverIds;
-      actions.push(retryable
+      const retries = failed.retryCells ?? [];
+      actions.push(retryable && retries.length > 0
         ? {
             label: t("mcp.toast.retryClient", { client: clientLabel(clientId, clients) }),
             run: () => {
-              // One operation can switch some servers on and others off (resync, resolve): each
-              // retry re-applies that cell's own desired state from the library.
-              for (const serverId of serverIds) {
-                const row = latestSnapshot.current?.servers.find(item => item.id === serverId);
-                const cell = row ? cellFor(row, clientId) : undefined;
-                void setCell(serverId, clientId, cell ? cell.desiredEnabled : desired);
+              for (const retry of retries) {
+                void setCell(retry.serverId, retry.clientId, retry.enabled, retry.allowInline, retry.placement);
               }
             }
           }
@@ -462,8 +457,8 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
     setEditing({ serverId, focus: "secret", focusKey: keyFocus.current });
   }
 
-  async function setCell(serverId: string, clientId: McpClientId, enabled: boolean, allowInline?: boolean) {
-    const result = await runWrite(answer => mcpApi.setCell({ serverId, clientId, enabled, allowInline, confirmToken: answer?.token }), {
+  async function setCell(serverId: string, clientId: McpClientId, enabled: boolean, allowInline?: boolean, placement?: McpAddRequest["placement"]) {
+    const result = await runWrite(answer => mcpApi.setCell({ serverId, clientId, enabled, allowInline, placement, confirmToken: answer?.token }), {
       pending: [pendingKey(serverId, clientId)]
     });
     // Nothing was written: say why, so a click never looks ignored. A missing key (e.g. after the

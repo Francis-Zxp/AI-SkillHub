@@ -74,7 +74,7 @@ function rowMenu(row: McpServerRow, handlers: MatrixHandlers, busy: boolean): Me
     { kind: "action", icon: "play", label: t("mcp.row.testConnection"), onSelect: () => handlers.onTest(row) },
     { kind: "action", icon: "copy", label: t("mcp.row.copyJson"), onSelect: () => handlers.onCopyJson(row) },
     { kind: "separator" },
-    { kind: "action", icon: "close", label: t("mcp.row.delete"), danger: true, disabled: busy, onSelect: () => handlers.onDelete(row) }
+    { kind: "action", icon: "close", label: t(row.libraryOnlyRemoval ? "mcp.row.removeLibraryOnly" : "mcp.row.delete"), danger: true, disabled: busy, onSelect: () => handlers.onDelete(row) }
   ];
 }
 

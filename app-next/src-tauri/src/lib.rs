@@ -1225,8 +1225,12 @@ async fn scan_legacy_snapshot() -> Result<LegacySnapshot, String> {
 }
 
 #[tauri::command]
-async fn load_indexed_snapshot() -> Result<LegacySnapshot, String> {
-    run_blocking_task(load_startup_indexed_snapshot_blocking).await
+async fn load_indexed_snapshot(startup: Option<bool>) -> Result<LegacySnapshot, String> {
+    if startup == Some(true) {
+        run_blocking_task(load_startup_indexed_snapshot_blocking).await
+    } else {
+        run_blocking_task(load_indexed_snapshot_blocking).await
+    }
 }
 
 #[tauri::command]

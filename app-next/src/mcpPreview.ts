@@ -781,6 +781,7 @@ function applyCell(server: MockServer, clientId: McpClientId, enabled: boolean, 
     value.errorCode = "config-changed";
     value.desiredEnabled = enabled;
     return result(clientId, [server.id], "failed", {
+      retryCells: [{ serverId: server.id, clientId, enabled }],
       error: mcpError("config-changed", "Codex 正在改写自己的配置，稍后点按重试。", { clientId })
     });
   }
@@ -843,7 +844,7 @@ function setColumn(request: { clientId: McpClientId; enabled: boolean; serverIds
   const failed = outcomes.filter(item => item.status === "failed");
   const results: McpClientResult[] = [];
   if (ok.length > 0) results.push(result(request.clientId, ok.flatMap(item => item.serverIds), "written"));
-  if (failed.length > 0) results.push({ ...failed[0], serverIds: failed.flatMap(item => item.serverIds) });
+  if (failed.length > 0) results.push({ ...failed[0], serverIds: failed.flatMap(item => item.serverIds), retryCells: failed.flatMap(item => item.retryCells ?? []) });
   operation.serverNames = targets.filter(server => ok.some(item => item.serverIds.includes(server.id))).map(server => server.name);
   return finishOperation(operation, results);
 }

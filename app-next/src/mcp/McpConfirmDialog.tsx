@@ -2,12 +2,13 @@
 // `needs-confirmation`; every string goes through i18n, never backend tokens (bug MCP#13).
 import { useRef, useState } from "react";
 import type { McpClient, McpConfirmation, McpConfirmationItem, McpConfirmationKind } from "./mcpTypes";
-import { clientLabel, clientNames, joinNames } from "./mcpLogic";
+import { clientLabel, clientNames, historyLabel, joinNames } from "./mcpLogic";
 import { Glyph, Overlay, t } from "./mcpUi";
 
 export type ConfirmAnswer = { token: string; deleteEnvVars: string[] };
 
 const VERB: Record<McpConfirmationKind, string> = {
+  "remove-library-only": "mcp.row.removeLibraryOnly",
   "remove-from-library": "mcp.confirm.verb.delete",
   "remove-from-client": "mcp.confirm.verb.delete",
   "overwrite-different": "mcp.confirm.verb.overwrite",
@@ -20,7 +21,7 @@ const VERB: Record<McpConfirmationKind, string> = {
 };
 
 const KIND_ORDER: McpConfirmationKind[] = [
-  "remove-from-library", "remove-from-client", "rollback", "inline-secret", "overwrite-env-var",
+  "remove-library-only", "remove-from-library", "remove-from-client", "rollback", "inline-secret", "overwrite-env-var",
   "delete-env-var", "changed-outside", "overwrite-different", "resync"
 ];
 
@@ -92,7 +93,7 @@ export function McpConfirmDialog({
   const deletable = (confirmation.envVars ?? []).filter(item => item.action === "delete" && item.createdBySkillHub);
   const [deleteEnv, setDeleteEnv] = useState<string[]>([]);
   const cancelRef = useRef<HTMLButtonElement>(null);
-  const danger = kind === "remove-from-library" || kind === "remove-from-client";
+  const danger = kind === "remove-library-only" || kind === "remove-from-library" || kind === "remove-from-client";
   return (
     <Overlay initialFocus={cancelRef} label={t(`mcp.confirm.${kind}.title`, values)} onClose={() => onAnswer(null)} variant="dialog">
       <div className="mcp-dialog-body">
@@ -101,6 +102,9 @@ export function McpConfirmDialog({
         </div>
         <h2>{t(`mcp.confirm.${kind}.title`, values)}</h2>
         <p>{t(`mcp.confirm.${kind}.body`, values)}</p>
+        {confirmation.steps && confirmation.steps.length > 1 && (
+          <ol>{confirmation.steps.map((step, index) => <li key={index}>{historyLabel(step, t, clients)}</li>)}</ol>
+        )}
         {confirmation.items.length > 0 && (
           <ul className="mcp-confirm-list">
             {confirmation.items.map((item, index) => (

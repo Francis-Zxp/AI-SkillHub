@@ -337,6 +337,6 @@ test("review: pasted MCP text and add-sheet drafts never reach disk storage", as
   // WebView2 persists sessionStorage/localStorage in the user-data folder; MCP configs can hold keys.
   assert.doesNotMatch(bridge, /window.(sessionStorage|localStorage)/);
   assert.match(bridge, /export function takePendingMcpPaste\(\): string \| null/);
-  assert.ok(importSheetSource.includes("/[\\r\\n]/.test(value.trim()) || looksLikeMcpConfig(value)"), "multi-line text and MCP configs are never drafts");
-  assert.match(importSheetSource, /if \(value && draftLooksSecret\(value\)\) \{\s*window\.localStorage\.removeItem\(DRAFT_KEY\);/);
+  assert.match(importSheetSource, /if \(isDraftAddress\(value\)\) window\.localStorage\.setItem/);
+  assert.match(importSheetSource, /if \(value !== null && !isDraftAddress\(value\)\) \{\s*window\.localStorage\.removeItem\(DRAFT_KEY\);/);
 });

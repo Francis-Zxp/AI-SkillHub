@@ -309,9 +309,8 @@ export function SkillArchipelago({ lightTheme, snapshot, onOpenFolder, onAdd, ph
     let cancelled = false;
     const timer = window.setTimeout(() => {
       const sleeping = world.current;
-      if (!sleeping) return;
-      const canvas = sleeping.snapshot();
-      if (!canvas) {
+      const canvas = sleeping?.snapshot();
+      if (!sleeping || !canvas) {
         setAsleep(true);
         return;
       }

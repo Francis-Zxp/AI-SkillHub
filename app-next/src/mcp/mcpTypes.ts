@@ -27,7 +27,7 @@ export type McpErrorCode =
   | "client-not-installed" | "client-unsupported" | "transport-unsupported"
   | "config-unreadable" | "config-jsonc" | "config-parse-failed" | "config-too-large"
   | "config-changed" | "config-ambiguous-project" | "codex-structured-env" | "stuck-transaction"
-  | "secret-name-invalid" | "secret-name-reserved" | "secret-value-invalid" | "env-write-failed"
+  | "batch-env-conflict" | "secret-name-invalid" | "secret-name-reserved" | "secret-value-invalid" | "env-write-failed"
   | "paste-unrecognized" | "paste-too-large" | "paste-expired"
   | "undo-unavailable" | "undo-conflict"
   | "test-preview-required" | "test-busy"
@@ -127,6 +127,7 @@ export type McpServerSource =
   | { kind: "manual" };
 
 export type McpServerRow = {
+  libraryOnlyRemoval?: boolean;
   id: string;
   name: string;
   displayName: string;
@@ -215,6 +216,7 @@ export type McpServerDetail = {
 
 // ---------- write outcomes ----------
 export type McpClientResult = {
+  retryCells?: McpSetCellRequest[];
   clientId: McpClientId;
   scope: McpScope;
   projectLabel?: string;
@@ -244,7 +246,7 @@ export type McpEntryPreview = {
 };
 
 export type McpConfirmationKind =
-  | "remove-from-library" | "remove-from-client" | "overwrite-different" | "changed-outside"
+  | "remove-library-only" | "remove-from-library" | "remove-from-client" | "overwrite-different" | "changed-outside"
   | "rollback" | "overwrite-env-var" | "delete-env-var" | "inline-secret" | "resync";
 
 export type McpConfirmationItem = {
@@ -258,6 +260,7 @@ export type McpConfirmationItem = {
 };
 
 export type McpConfirmation = {
+  steps?: McpOperationSummary[];
   kinds: McpConfirmationKind[];                 // usually one; e.g. ["changed-outside","overwrite-different"]
   confirmToken: string;
   items: McpConfirmationItem[];
@@ -276,6 +279,7 @@ export type McpEmptyRequest = Record<string, never>;
 export type McpGetServerRequest = { serverId: string };
 export type McpImportRequest = { reason: "first-run" | "onboarding" | "user"; clientIds?: McpClientId[] };
 export type McpSetCellRequest = {
+  placement?: McpAddRequest["placement"];
   serverId: string; clientId: McpClientId; enabled: boolean;
   allowInline?: boolean;                        // consent: write literal secret values into this client file
   confirmToken?: string;

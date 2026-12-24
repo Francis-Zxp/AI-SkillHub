@@ -482,6 +482,7 @@ export function sameConfirmation(a: McpConfirmation, b: McpConfirmation): boolea
   const strip = (value: McpConfirmation) => JSON.stringify({
     kinds: [...value.kinds].sort(),
     items: value.items,
+    steps: value.steps ?? [],
     envVars: value.envVars ?? [],
     undoable: value.undoable
   });
@@ -521,7 +522,7 @@ export function formatWhen(value: string, locale: string, now: Date, t: Translat
   return `${date.toLocaleDateString(locale, { month: "short", day: "numeric" })} ${time}`;
 }
 
-export function historyLabel(entry: McpHistoryEntry, t: Translate, clients?: readonly McpClient[] | null): string {
+export function historyLabel(entry: Pick<McpHistoryEntry, "kind" | "clientIds" | "serverNames" | "envVarNames">, t: Translate, clients?: readonly McpClient[] | null): string {
   if (entry.kind === "legacy") {
     return entry.clientIds.length > 0
       ? t("mcp.history.legacyFiles", { n: entry.clientIds.length })

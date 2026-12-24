@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { isImeComposing } from "./keyboard";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { type CSSProperties, Suspense, lazy, startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -710,7 +711,7 @@ export function App() {
   /* ---- backend bridges ---- */
 
   async function loadSnapshot(
-    mode: "indexed" | "refresh" | "scan" = "indexed",
+    mode: "startup" | "indexed" | "refresh" | "scan" = "indexed",
     options: { background?: boolean; quiet?: boolean; continueRun?: boolean } = {}
   ): Promise<LegacySnapshot | null> {
     if (!options.background) setLoading(true);
@@ -729,11 +730,13 @@ export function App() {
           : "load_indexed_snapshot";
       const result = mode === "refresh" && options.continueRun
         ? await invoke<LegacySnapshot>(command, { continueRun: true })
-        : await invoke<LegacySnapshot>(command);
+        : mode === "indexed" || mode === "startup"
+          ? await invoke<LegacySnapshot>(command, { startup: mode === "startup" })
+          : await invoke<LegacySnapshot>(command);
       applySnapshot(result, Boolean(options.background));
-      if (mode === "indexed") markAfterNextPaint("ai-skillhub-index-visible");
+      if (mode === "startup" || mode === "indexed") markAfterNextPaint("ai-skillhub-index-visible");
       clearBanner("index");
-      if (mode !== "indexed" && !options.quiet) toastMessage(t("toast.refreshDone"), "ok");
+      if (mode !== "indexed" && mode !== "startup" && !options.quiet) toastMessage(t("toast.refreshDone"), "ok");
       return result;
     } catch (error) {
       showError(error, "index");
@@ -1787,7 +1790,7 @@ export function App() {
     initialDeliveryInFlightRef.current = true;
     try {
       if (loadIndexed) {
-        const indexed = await loadSnapshot();
+        const indexed = await loadSnapshot("startup");
         if (!indexed || isCancelled()) return;
         if (!indexed.skillDelivery) await refreshDelivery();
       }
@@ -1924,6 +1927,7 @@ export function App() {
   /* Ctrl/⌘+K focuses search from any page (bug #10); Ctrl+V outside a field means "+ 添加". */
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return;
       if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "k") {
         if (document.querySelector("[data-overlay]")) return;
         event.preventDefault();
@@ -2107,6 +2111,7 @@ export function App() {
               data-testid="global-search-input"
               onChange={event => setGlobalSearch(event.target.value)}
               onKeyDown={event => {
+                if (isImeComposing(event.nativeEvent)) return;
                 if (event.key === "Escape") {
                   setGlobalSearch("");
                   event.currentTarget.blur();

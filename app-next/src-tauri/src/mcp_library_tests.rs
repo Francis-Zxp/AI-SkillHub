@@ -366,6 +366,7 @@ fn codex_cell_disable_writes_enabled_false_and_undo_is_byte_identical() {
     let outcome = fixture.write_op(set_cell(
         &fixture.ctx,
         McpSetCellRequest {
+            placement: None,
             server_id: id.clone(),
             client_id: ClientId::Codex,
             enabled: false,
@@ -410,6 +411,7 @@ fn claude_cell_disable_removes_entry_keeps_spec_and_reenable_restores_entry_fiel
     let disable = fixture.write_op(set_cell(
         &fixture.ctx,
         McpSetCellRequest {
+            placement: None,
             server_id: id.clone(),
             client_id: ClientId::ClaudeCode,
             enabled: false,
@@ -425,6 +427,7 @@ fn claude_cell_disable_removes_entry_keeps_spec_and_reenable_restores_entry_fiel
     let enable = fixture.write_op(set_cell(
         &fixture.ctx,
         McpSetCellRequest {
+            placement: None,
             server_id: id,
             client_id: ClientId::ClaudeCode,
             enabled: true,
@@ -976,6 +979,7 @@ fn set_cell_names_a_missing_key_instead_of_a_silent_noop() {
     let outcome = fixture.write_op(set_cell(
         &fixture.ctx,
         McpSetCellRequest {
+            placement: None,
             server_id: id,
             client_id: ClientId::ClaudeDesktop,
             enabled: true,
@@ -1233,6 +1237,7 @@ fn sentinel_secret_never_leaks_outside_allowed_stores() {
     let needs = fixture.write_op(set_cell(
         &fixture.ctx,
         McpSetCellRequest {
+            placement: None,
             server_id: id.clone(),
             client_id: ClientId::ClaudeDesktop,
             enabled: true,
@@ -1245,6 +1250,7 @@ fn sentinel_secret_never_leaks_outside_allowed_stores() {
     let consent = fixture.write_op(set_cell(
         &fixture.ctx,
         McpSetCellRequest {
+            placement: None,
             server_id: id.clone(),
             client_id: ClientId::ClaudeDesktop,
             enabled: true,
@@ -1811,6 +1817,7 @@ fn jsonc_client_file_is_readonly_reported_and_never_written() {
     let outcome = fixture.write_op(set_cell(
         &fixture.ctx,
         McpSetCellRequest {
+            placement: None,
             server_id: id,
             client_id: ClientId::Cursor,
             enabled: false,
@@ -2149,6 +2156,7 @@ fn imported_url_with_query_key_is_masked_and_needs_consent_elsewhere() {
     let asked = fixture.write_op(set_cell(
         &fixture.ctx,
         McpSetCellRequest {
+            placement: None,
             server_id: id.clone(),
             client_id: ClientId::ClaudeCode,
             enabled: true,
@@ -2217,6 +2225,7 @@ fn inline_consent_and_changed_outside_are_confirmed_together() {
     )
     .unwrap();
     let request = |allow_inline: Option<bool>| McpSetCellRequest {
+        placement: None,
         server_id: id.clone(),
         client_id: ClientId::ClaudeDesktop,
         enabled: true,
@@ -2886,6 +2895,7 @@ fn codex_passthrough_vars_are_projected_as_references_not_empty_values() {
     let enable = fixture.write_op(set_cell(
         &fixture.ctx,
         McpSetCellRequest {
+            placement: None,
             server_id: proxied.id.clone(),
             client_id: ClientId::ClaudeCode,
             enabled: true,
@@ -3057,6 +3067,7 @@ fn codex_inline_table_entries_can_be_switched_and_edited() {
     let on = fixture.write_op(set_cell(
         &fixture.ctx,
         McpSetCellRequest {
+            placement: None,
             server_id: fixture.server_id("foo"),
             client_id: ClientId::Codex,
             enabled: true,
@@ -3078,6 +3089,7 @@ fn codex_inline_table_entries_can_be_switched_and_edited() {
     let disable = root.write_op(set_cell(
         &root.ctx,
         McpSetCellRequest {
+            placement: None,
             server_id: root.server_id("solo"),
             client_id: ClientId::Codex,
             enabled: false,
@@ -3256,6 +3268,7 @@ fn imported_url_with_key_in_path_is_masked_and_needs_consent_elsewhere() {
     let asked = fixture.write_op(set_cell(
         &fixture.ctx,
         McpSetCellRequest {
+            placement: None,
             server_id: id.clone(),
             client_id: ClientId::ClaudeCode,
             enabled: true,
@@ -3418,4 +3431,268 @@ fn undo_of_a_removal_is_refused_after_an_import_reuses_the_name() {
     assert_eq!(snapshot.servers.len(), 1);
     assert_eq!(snapshot.servers[0].id, new_id);
     assert_eq!(fs::read_to_string(fixture.cursor()).unwrap(), jsonc);
+}
+
+#[test]
+fn audit_d1_batch_variables_are_case_insensitive_and_checked_before_writing() {
+    for existing in [None, Some("alpha-value")] {
+        let fixture = Fixture::new("batch-vars");
+        fixture.import();
+        if let Some(value) = existing {
+            fixture.env.set("TEAM_TOKEN", value).unwrap();
+        }
+        let request = |second| McpAddRequest {
+            candidates: [
+                ("alpha", "TEAM_TOKEN", "alpha-value"),
+                ("beta", "team_token", second),
+            ]
+            .into_iter()
+            .map(|(name, var, value)| {
+                let mut input = stdio_input(name, "node", &[]);
+                input.secrets = Some(vec![env_secret(var, Some(value), None)]);
+                McpAddCandidate {
+                    input,
+                    on_conflict: None,
+                }
+            })
+            .collect(),
+            client_ids: vec![ClientId::ClaudeCode],
+            placement: None,
+            paste_handle: None,
+            confirm_token: None,
+        };
+        let before = sha(&fixture.claude());
+        let err = add_servers(&fixture.ctx, request("beta-value"))
+            .err()
+            .expect("reject conflict");
+        assert_eq!(err.code, "batch-env-conflict");
+        let output = serde_json::to_string(&err).unwrap();
+        for name in ["alpha", "beta", "team_token"] {
+            assert!(output.to_lowercase().contains(name));
+        }
+        assert!(!output.contains("alpha-value") && !output.contains("beta-value"));
+        assert_eq!(sha(&fixture.claude()), before);
+        assert!(fixture.snapshot().servers.is_empty());
+        assert_eq!(fixture.env.get("TEAM_TOKEN").unwrap().as_deref(), existing);
+        done(&add_servers(&fixture.ctx, request("alpha-value")).unwrap());
+        assert_eq!(fixture.snapshot().servers.len(), 2);
+    }
+}
+
+#[test]
+fn audit_d4_external_env_and_header_keep_shared_keys() {
+    for other in [
+        json!({"command":"node","env":{"KEY":"${team_token}"}}),
+        json!({"type":"http","url":"https://example.test/mcp","headers":{"Authorization":"Bearer ${team_token}"}}),
+    ] {
+        let fixture = Fixture::new("external-reference");
+        let mut input = stdio_input("owner", "node", &[]);
+        input.secrets = Some(vec![env_secret("TEAM_TOKEN", Some("shared"), None)]);
+        add(&fixture, input, &[]);
+        fs::write(
+            fixture.claude(),
+            json!({"mcpServers":{"other":other}}).to_string(),
+        )
+        .unwrap();
+        fixture.import();
+        let remove = |vars| {
+            remove_server(
+                &fixture.ctx,
+                McpRemoveRequest {
+                    server_id: fixture.server_id("owner"),
+                    from: McpRemoveFrom::Library,
+                    delete_env_vars: vars,
+                    confirm_token: None,
+                },
+            )
+        };
+        assert!(confirmation(&remove(None).unwrap())
+            .env_vars
+            .as_deref()
+            .unwrap_or_default()
+            .is_empty());
+        assert!(remove(Some(vec!["TEAM_TOKEN".into()])).is_err());
+        assert_eq!(
+            fixture.env.get("TEAM_TOKEN").unwrap().as_deref(),
+            Some("shared")
+        );
+    }
+}
+
+#[test]
+fn audit_d5_remove_builtin_leaves_codex_bytes_intact() {
+    let fixture = Fixture::new("remove-builtin");
+    fs::write(
+        fixture.codex(),
+        "[mcp_servers.node_repl]\ncommand='C:/OpenAI/Codex/runtimes/node.exe'\nargs=['repl']\n",
+    )
+    .unwrap();
+    let before = sha(&fixture.codex());
+    fixture.import();
+    let id = fixture.server_id("node_repl");
+    let remove = |confirm_token| {
+        remove_server(
+            &fixture.ctx,
+            McpRemoveRequest {
+                server_id: id.clone(),
+                from: McpRemoveFrom::Library,
+                delete_env_vars: None,
+                confirm_token,
+            },
+        )
+    };
+    let ask = remove(None).unwrap();
+    assert!(confirmation(&ask).items.is_empty());
+    assert!(confirmation(&ask)
+        .kinds
+        .contains(&"remove-library-only".into()));
+    done(&remove(Some(confirmation(&ask).confirm_token.clone())).unwrap());
+    assert_eq!(sha(&fixture.codex()), before);
+    assert!(fixture.snapshot().servers.is_empty());
+}
+
+#[test]
+fn audit_d6_rollback_add_lists_and_reverts_later_client() {
+    let fixture = Fixture::new("rollback-across-clients");
+    fixture.import();
+    let added = add(
+        &fixture,
+        stdio_input("demo", "node", &[]),
+        &[ClientId::ClaudeCode],
+    );
+    let later = set_cell(
+        &fixture.ctx,
+        serde_json::from_value(json!({
+            "serverId":fixture.server_id("demo"), "clientId":"cursor", "enabled":true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    done(&later);
+    let invert = |operation: &McpWriteOutcome| {
+        undo(
+            &fixture.ctx,
+            McpUndoRequest {
+                undo_token: done(operation).2.clone().unwrap(),
+            },
+        )
+        .unwrap()
+    };
+    let reverted = invert(&later);
+    let rolled_back = |token| {
+        rollback(
+            &fixture.ctx,
+            McpRollbackRequest {
+                operation_id: Some(done(&added).0.clone()),
+                legacy_snapshot_id: None,
+                confirm_token: token,
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(confirmation(&rolled_back(None)).items.len(), 1);
+    let redone = invert(&reverted);
+    done(&redone);
+    let preview = rolled_back(None);
+    let confirm = confirmation(&preview);
+    assert_eq!(
+        confirm
+            .items
+            .iter()
+            .map(|item| item.client_id)
+            .collect::<Vec<_>>(),
+        [ClientId::Cursor, ClientId::ClaudeCode]
+    );
+    assert_eq!(confirm.steps.len(), 2);
+    done(&rolled_back(Some(confirm.confirm_token.clone())));
+    for path in [fixture.cursor(), fixture.claude()] {
+        assert!(!fs::read_to_string(path)
+            .unwrap_or_default()
+            .contains("demo"));
+    }
+    assert!(fixture.snapshot().servers.is_empty());
+}
+
+#[test]
+fn audit_d7_first_write_compares_only_preflight_entries() {
+    let fixture = Fixture::new("first-write");
+    let original = json!({"mcpServers":{"demo":{"command":"old"}}});
+    let changes = vec![EntryChange {
+        host_id: ClientId::Cursor.host_id().into(),
+        scope: "user".into(),
+        workspace_id: None,
+        server_name: "demo".into(),
+        op: EntryOp::Remove,
+    }];
+    fs::write(fixture.cursor(), original.to_string()).unwrap();
+    let before = engine::dry_run_entry_changes(&fixture.ctx.mutation, &changes)
+        .unwrap()
+        .before;
+    let apply = || {
+        apply_target_with_retry(
+            &fixture.ctx,
+            changes.clone(),
+            "mcp-op-firstwrite",
+            0,
+            &before,
+        )
+    };
+    let altered = json!({"mcpServers":{"demo":{"command":"external"}}});
+    fs::write(fixture.cursor(), altered.to_string()).unwrap();
+    assert!(apply().is_err());
+    assert_eq!(json_file(&fixture.cursor()), altered);
+    let mut unrelated = original;
+    unrelated["outside"] = json!(42);
+    fs::write(fixture.cursor(), unrelated.to_string()).unwrap();
+    assert!(apply().unwrap().changed);
+    assert_eq!(
+        json_file(&fixture.cursor()),
+        json!({"mcpServers":{}, "outside":42})
+    );
+}
+
+#[test]
+fn audit_d9_project_failure_returns_replayable_cell_request() {
+    let fixture = Fixture::new("retry-project");
+    fixture.import();
+    let path = fixture.workspace().join(".mcp.json");
+    fs::write(&path, "{}").unwrap();
+    let user_before = sha(&fixture.claude());
+    engine::install_atomic_replace_test_hook(
+        path.clone(),
+        br#"{"mcpServers":{"demo":{"command":"external"}}}"#.to_vec(),
+    );
+    let added = add_servers(
+        &fixture.ctx,
+        McpAddRequest {
+            candidates: vec![McpAddCandidate {
+                input: stdio_input("demo", "npx", &["pkg"]),
+                on_conflict: None,
+            }],
+            client_ids: vec![ClientId::ClaudeCode],
+            placement: Some(McpPlacement {
+                scope: Scope::Project,
+                workspace_id: Some("ws-paper".into()),
+            }),
+            paste_handle: None,
+            confirm_token: None,
+        },
+    )
+    .unwrap();
+    let failed = &done(&added).1[0];
+    assert_eq!(failed.status, "failed");
+    let retry = serde_json::to_value(failed).unwrap()["retryCells"][0].clone();
+    assert_eq!(
+        retry["placement"],
+        json!({"scope":"project","workspaceId":"ws-paper"})
+    );
+    assert_eq!(retry["enabled"], true);
+    let outcome = confirmed(&fixture, |token| {
+        let mut request: McpSetCellRequest = serde_json::from_value(retry.clone()).unwrap();
+        request.confirm_token = token;
+        set_cell(&fixture.ctx, request)
+    });
+    assert_eq!(done(&outcome).1[0].status, "written");
+    assert_eq!(json_file(&path)["mcpServers"]["demo"]["command"], "npx");
+    assert_eq!(sha(&fixture.claude()), user_before);
 }

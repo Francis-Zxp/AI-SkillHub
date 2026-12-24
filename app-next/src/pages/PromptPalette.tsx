@@ -1,5 +1,6 @@
 // Ctrl+Shift+P: every single prompt in the library, a few keystrokes from the clipboard.
 // Copies only the chosen prompt, read again from its source at that moment.
+import { isImeComposing } from "../keyboard";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../icons";
 import { t } from "../i18n";
@@ -72,6 +73,7 @@ export function PromptPalette({ onClose, onOpenSource }: {
         data-testid="prompt-palette-input"
         onChange={event => setQuery(event.target.value)}
         onKeyDown={event => {
+          if (isImeComposing(event.nativeEvent)) return;
           if (event.key === "ArrowDown") {
             event.preventDefault();
             setCursor(value => Math.min(value + 1, rows.length - 1));

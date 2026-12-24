@@ -63,7 +63,7 @@ test("#14 a retry re-applies the library's desired state, never the opposite of 
   assert.match(library, /desired_enabled: enabled,/);
   // The issue strip's 重试 and the toast's "重试 {client}" use the same desired state.
   assert.match(page, /const intent = cellIntent\(cell\);\s*if \(intent\.kind === "toggle" \|\| intent\.kind === "retry"\) void setCell\(row\.id, issue\.clientId, intent\.enabled\);/);
-  assert.match(page, /const cell = row \? cellFor\(row, clientId\) : undefined;\s*void setCell\(serverId, clientId, cell \? cell\.desiredEnabled : desired\);/);
+  assert.ok(page.includes("retry.serverId, retry.clientId, retry.enabled, retry.allowInline, retry.placement"));
   // The browser preview mock follows the same rule.
   assert.match(preview, /desiredEnabled: value\.desiredEnabled \?\?/);
   assert.match(preview, /value\.desiredEnabled = enabled;/);

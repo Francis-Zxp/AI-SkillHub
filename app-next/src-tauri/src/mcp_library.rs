@@ -2163,6 +2163,7 @@ pub(crate) struct McpTestSummary {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct McpServerRow {
+    library_only_removal: bool,
     id: String,
     name: String,
     display_name: String,
@@ -2275,6 +2276,8 @@ pub(crate) struct McpServerDetail {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct McpClientResult {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    retry_cells: Vec<McpSetCellRequest>,
     client_id: ClientId,
     scope: Scope,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2291,6 +2294,8 @@ pub(crate) struct McpClientResult {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct McpOperationSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    whole_server_names: Option<Vec<String>>,
     kind: String,
     server_names: Vec<String>,
     client_ids: Vec<ClientId>,
@@ -2338,6 +2343,8 @@ pub(crate) struct McpEnvVarConfirmation {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct McpConfirmation {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    steps: Vec<McpOperationSummary>,
     kinds: Vec<String>,
     confirm_token: String,
     items: Vec<McpConfirmationItem>,
@@ -2473,9 +2480,11 @@ pub(crate) struct McpImportRequest {
     pub client_ids: Option<Vec<ClientId>>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct McpSetCellRequest {
+    #[serde(default)]
+    pub placement: Option<McpPlacement>,
     pub server_id: String,
     pub client_id: ClientId,
     pub enabled: bool,
@@ -2607,7 +2616,7 @@ pub(crate) struct McpAddCandidate {
     pub on_conflict: Option<String>,
 }
 
-#[derive(Deserialize, Serialize, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct McpPlacement {
     pub scope: Scope,
@@ -3390,6 +3399,7 @@ pub(crate) fn library_snapshot(ctx: &McpLibraryContext) -> Result<McpLibrarySnap
         }
         let summary = server_summary(&server.spec);
         server_rows.push(McpServerRow {
+            library_only_removal: library_only_removal(server, &states, &sources),
             id: server.id.clone(),
             name: server.name.clone(),
             display_name: if server.display_name.is_empty() {
@@ -3827,6 +3837,7 @@ pub(crate) fn import_from_clients(
         write_preference(&connection, PREF_INITIALIZED, "1")?;
         let operation_id = format!("mcp-op-{}", uuid::Uuid::new_v4().simple());
         let summary = McpOperationSummary {
+            whole_server_names: None,
             kind: "import".to_string(),
             server_names: touched_names.iter().cloned().collect(),
             client_ids: sources
@@ -4069,6 +4080,7 @@ struct OperationRow {
     kind: String,
     state: String,
     summary: McpOperationSummary,
+    undone_by: String,
     has_undo: bool,
     expires_at: u128,
 }
@@ -4076,7 +4088,7 @@ struct OperationRow {
 fn load_operations(connection: &Connection) -> Result<Vec<OperationRow>, McpError> {
     let mut statement = connection
         .prepare(
-            "SELECT id, created_at, kind, state, summary_json, undo_protected IS NOT NULL, expires_at
+            "SELECT id, created_at, kind, state, summary_json, undo_protected IS NOT NULL, expires_at, undone_by
              FROM mcp_operations ORDER BY CAST(created_at AS INTEGER) DESC",
         )
         .map_err(db_error)?;
@@ -4088,6 +4100,7 @@ fn load_operations(connection: &Connection) -> Result<Vec<OperationRow>, McpErro
                 kind: row.get(2)?,
                 state: row.get(3)?,
                 summary: serde_json::from_str(&row.get::<_, String>(4)?).unwrap_or_default(),
+                undone_by: row.get(7)?,
                 has_undo: row.get::<_, bool>(5)?,
                 expires_at: parse_ns(&row.get::<_, String>(6)?),
             })
@@ -4116,15 +4129,18 @@ fn load_undo_blob(
 }
 
 fn overlaps(left: &McpOperationSummary, right: &McpOperationSummary) -> bool {
-    let names = left
-        .server_names
-        .iter()
-        .map(|name| name.to_ascii_lowercase())
-        .collect::<HashSet<_>>();
-    let name_overlap = right
-        .server_names
-        .iter()
-        .any(|name| names.contains(&name.to_ascii_lowercase()));
+    let whole = |summary: &McpOperationSummary, name: &str| {
+        summary.whole_server_names.as_ref().map_or_else(
+            // Older history did not distinguish whole-record and per-client adds/removals.
+            || {
+                matches!(
+                    summary.kind.as_str(),
+                    "add" | "remove" | "undo" | "rollback"
+                )
+            },
+            |names| names.iter().any(|n| n.eq_ignore_ascii_case(name)),
+        )
+    };
     let client_overlap = left.client_ids.is_empty()
         || right.client_ids.is_empty()
         || right
@@ -4135,7 +4151,14 @@ fn overlaps(left: &McpOperationSummary, right: &McpOperationSummary) -> bool {
         .env_var_names
         .iter()
         .any(|name| left.env_var_names.contains(name));
-    (name_overlap && client_overlap) || env_overlap
+    env_overlap
+        || left.server_names.iter().any(|name| {
+            right
+                .server_names
+                .iter()
+                .any(|other| name.eq_ignore_ascii_case(other))
+                && (client_overlap || whole(left, name) || whole(right, name))
+        })
 }
 
 /// Later operations (newest first in `operations`) that touched the same
@@ -4144,16 +4167,34 @@ fn later_overlapping<'a>(
     operations: &'a [OperationRow],
     target: &OperationRow,
 ) -> Vec<&'a OperationRow> {
-    operations
+    let mut later: Vec<&OperationRow> = Vec::new();
+    let mut inverses = HashSet::new();
+    for other in operations
         .iter()
-        .filter(|other| {
-            other.created_at > target.created_at
-                && other.id != target.id
-                && matches!(other.state.as_str(), "applied" | "partial")
-                && !matches!(other.kind.as_str(), "import" | "undo" | "rollback")
-                && overlaps(&target.summary, &other.summary)
-        })
-        .collect()
+        .rev()
+        .filter(|other| other.created_at > target.created_at)
+    {
+        // An undo cancels its newer-than-target original. Undoing that undo is a live change again.
+        if inverses.remove(other.id.as_str()) {
+            continue;
+        }
+        if other.state == "undone" {
+            inverses.insert(other.undone_by.as_str());
+            continue;
+        }
+        if !matches!(other.state.as_str(), "applied" | "partial") || other.kind == "import" {
+            continue;
+        }
+        if overlaps(&target.summary, &other.summary)
+            || later
+                .iter()
+                .any(|step| overlaps(&step.summary, &other.summary))
+        {
+            later.push(other);
+        }
+    }
+    later.reverse();
+    later
 }
 
 fn undo_unavailable_reason(
@@ -4335,6 +4376,7 @@ impl WritePlan {
             return;
         }
         self.skipped.push(McpClientResult {
+            retry_cells: Vec::new(),
             client_id: client,
             scope,
             project_label: None,
@@ -4511,18 +4553,16 @@ fn apply_target_with_retry(
             changes.clone(),
             operation_id,
             index * 4 + attempt,
+            first_before,
         ) {
             Ok(outcome) => return Ok(outcome),
-            Err(error) if is_config_changed(&error) && attempt < 2 => {
+            Err(error)
+                if is_config_changed(&error)
+                    && attempt < 2
+                    && error != engine::PREFLIGHT_ENTRY_CHANGED =>
+            {
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(300));
-                let fresh = engine::dry_run_entry_changes(&ctx.mutation, &changes)?;
-                let unchanged = fresh.before.iter().all(|(name, node)| {
-                    engine::nodes_equivalent(node.as_ref(), lookup(first_before, name))
-                });
-                if !unchanged {
-                    return Err(error);
-                }
             }
             Err(error) => return Err(error),
         }
@@ -4611,6 +4651,7 @@ fn execute_plan(
         if confirm_token != Some(token.as_str()) {
             return Ok(McpWriteOutcome::NeedsConfirmation {
                 confirmation: McpConfirmation {
+                    steps: Vec::new(),
                     kinds: plan.kinds.iter().map(|kind| kind.to_string()).collect(),
                     confirm_token: token,
                     items: items_view,
@@ -4629,7 +4670,39 @@ fn execute_plan(
 
     // 3. Operation row first (state `applying`).
     let operation_id = format!("mcp-op-{}", uuid::Uuid::new_v4().simple());
+    let all_servers = load_servers(connection, true)?;
+    let mut whole = BTreeSet::new();
+    let active_name = |id: &str| {
+        all_servers
+            .iter()
+            .find(|s| s.id == id && s.deleted_at.is_none())
+            .map(|s| &s.name)
+    };
+    for server in &plan.servers_after {
+        if active_name(&server.id).is_none() {
+            whole.insert(server.name.clone());
+        }
+    }
+    for id in plan
+        .servers_soft_deleted
+        .iter()
+        .chain(&plan.servers_hard_deleted)
+    {
+        whole.extend(active_name(id).cloned());
+    }
+    if let Some(restore) = &plan.undo_restore {
+        for (id, before) in &restore.servers_before {
+            let restored = before
+                .as_ref()
+                .filter(|s| s.deleted_at.is_none())
+                .map(|s| &s.name);
+            if restored != active_name(id) {
+                whole.extend(restored.or(active_name(id)).cloned());
+            }
+        }
+    }
     let mut summary = McpOperationSummary {
+        whole_server_names: Some(whole.into_iter().collect()),
         kind: plan.kind.to_string(),
         server_names: plan.server_names.clone(),
         client_ids: plan
@@ -4653,7 +4726,6 @@ fn execute_plan(
     )?;
 
     // Capture the library and env state before anything changes.
-    let all_servers = load_servers(connection, true)?;
     let all_rows = load_rows(connection)?;
     let mut touched_servers = BTreeSet::new();
     touched_servers.extend(plan.servers_after.iter().map(|server| server.id.clone()));
@@ -4886,6 +4958,7 @@ fn execute_plan(
         if !target.conflicts.is_empty() {
             summary.failed_client_ids.push(target.client);
             results.push(McpClientResult {
+                retry_cells: Vec::new(),
                 client_id: target.client,
                 scope: target.scope,
                 project_label: target.project_label.clone(),
@@ -4942,6 +5015,7 @@ fn execute_plan(
                     applied_sha256: reread.map(|read| read.sha256).unwrap_or_default(),
                 });
                 results.push(McpClientResult {
+                    retry_cells: Vec::new(),
                     client_id: target.client,
                     scope: target.scope,
                     project_label: target.project_label.clone(),
@@ -4968,6 +5042,7 @@ fn execute_plan(
             .map(|item| item.server_id.clone())
             .collect::<Vec<_>>();
         let mut result = McpClientResult {
+            retry_cells: Vec::new(),
             client_id: target.client,
             scope: target.scope,
             project_label: target.project_label.clone(),
@@ -5064,6 +5139,18 @@ fn execute_plan(
                         .into_iter()
                         .find(|row| row.key == key_row)
                     {
+                        result.retry_cells.push(McpSetCellRequest {
+                            server_id: item.server_id.clone(),
+                            client_id: target.client,
+                            enabled: row.enabled,
+                            placement: Some(McpPlacement {
+                                scope: target.scope,
+                                workspace_id: (!target.workspace_id.is_empty())
+                                    .then(|| target.workspace_id.clone()),
+                            }),
+                            allow_inline: None,
+                            confirm_token: None,
+                        });
                         row.last_error_code = error.code.clone();
                         row.last_error_message = error.message.clone();
                         row.last_operation_id = operation_id.clone();
@@ -5201,6 +5288,7 @@ fn decide_cell(
     working: &mut ServerRecord,
     entry: Option<&Node>,
     client: ClientId,
+    scope: Scope,
     row: Option<&ClientRow>,
     enabled: bool,
     allow_inline: bool,
@@ -5227,13 +5315,13 @@ fn decide_cell(
         let mut confirm = None;
         let mut changed_outside = false;
         let mut consent = None;
-        let projected = match project(ctx, &working.name, &working.spec, client) {
+        let projected = match project_at(ctx, &working.name, &working.spec, client, scope) {
             Ok(projected) => projected,
             Err(ProjectError::Unsupported(reason)) => return CellDecision::Skip(reason),
             Err(ProjectError::Blocked("needs-inline-consent")) => {
                 let mut granted = working.spec.clone();
                 grant_inline(&mut granted, client);
-                match project(ctx, &working.name, &granted, client) {
+                match project_at(ctx, &working.name, &granted, client, scope) {
                     Ok(projected) => {
                         if !allow_inline {
                             confirm = Some("inline-secret");
@@ -5310,7 +5398,7 @@ fn decide_cell(
         let confirm = if file_hash == written {
             None
         } else {
-            match project(ctx, &working.name, &working.spec, client) {
+            match project_at(ctx, &working.name, &working.spec, client, scope) {
                 Ok(projected) => {
                     let wanted = projected_node(client, &projected, Some(file));
                     (file_hash != entry_hash(key, client, &wanted)
@@ -5372,13 +5460,14 @@ pub(crate) fn set_cell(
     let (connection, key, servers, rows) = load_state(ctx)?;
     let server = find_server(&servers, &request.server_id)?;
     let state = client_state(ctx, Some(&connection), request.client_id);
+    let place = placement_target(ctx, &[state], request.client_id, request.placement.as_ref());
     let mut plan = WritePlan::new(if request.enabled { "enable" } else { "disable" });
     plan.note_server(&server.name);
-    if !state.writable {
+    if !place.writable {
         return Ok(McpWriteOutcome::noop("nothing-selected"));
     }
     if request.client_id == ClientId::Codex
-        && state
+        && place
             .read
             .structured_env
             .iter()
@@ -5391,9 +5480,16 @@ pub(crate) fn set_cell(
         ctx,
         &key,
         &mut working,
-        state.entry(&server.name),
+        place.read.entry(&server.name),
         request.client_id,
-        find_row(&rows, &server.id, request.client_id),
+        place.scope,
+        find_row_scoped(
+            &rows,
+            &server.id,
+            request.client_id,
+            place.scope,
+            &place.workspace_id,
+        ),
         request.enabled,
         request.allow_inline == Some(true),
     );
@@ -5407,9 +5503,9 @@ pub(crate) fn set_cell(
             &mut plan,
             decision,
             request.client_id,
-            Scope::User,
-            "",
-            None,
+            place.scope,
+            &place.workspace_id,
+            place.label,
             &server.id,
         ),
     }
@@ -5472,6 +5568,7 @@ pub(crate) fn set_row(
             &mut working,
             state.entry(&server.name),
             state.client,
+            Scope::User,
             find_row(&rows, &server.id, state.client),
             request.enabled,
             false,
@@ -5549,6 +5646,7 @@ pub(crate) fn set_column(
             &mut working,
             state.entry(&server.name),
             state.client,
+            Scope::User,
             row,
             request.enabled,
             false,
@@ -5589,6 +5687,7 @@ pub(crate) fn set_column(
 // ---------------------------------------------------------------------------
 
 struct SpecBuild {
+    env_assignments: Vec<(String, String)>,
     spec: McpServerSpec,
     env_ops: Vec<EnvOp>,
     env_created: Vec<String>,
@@ -5669,6 +5768,7 @@ fn spec_from_input(
     let old_stdio = old.filter(|old| old.transport == Transport::Stdio);
     let old_remote = old.filter(|old| old.transport != Transport::Stdio);
     let mut build = SpecBuild {
+        env_assignments: Vec::new(),
         spec: McpServerSpec::empty(input.transport),
         env_ops: Vec::new(),
         env_created: Vec::new(),
@@ -5938,6 +6038,9 @@ fn spec_from_input(
                         Some(value) => {
                             mcp_secrets::validate_secret_name(&variable)
                                 .map_err(|code| secret_error(code, &variable))?;
+                            build
+                                .env_assignments
+                                .push((variable.clone(), value.clone()));
                             let current = ctx.env.get(&variable).ok().flatten();
                             let created = env_var_created_by_skillhub(connection, &variable);
                             if current.as_deref() != Some(value.as_str()) {
@@ -6259,6 +6362,7 @@ pub(crate) fn add_servers(
     let states = client_states(ctx, Some(&connection));
     let mut plan = WritePlan::new("add");
     let mut seen_names = HashSet::new();
+    let mut assignments = HashMap::new();
     for candidate in &request.candidates {
         let input = &candidate.input;
         if !mcp_paste::is_valid_library_name(&input.name) {
@@ -6307,6 +6411,16 @@ pub(crate) fn add_servers(
             request.paste_handle.as_deref(),
             &request.client_ids,
         )?;
+        for (name, value) in build.env_assignments.drain(..) {
+            let (first, previous) = assignments
+                .entry(name.to_ascii_uppercase())
+                .or_insert_with(|| (input.name.as_str(), value.clone()));
+            if *previous != value {
+                return Err(McpError::new("batch-env-conflict", format!(
+                    "{first} 和 {} 为 {name} 填了不同的值。请给其中一个换个变量名，或选择直接写入配置文件。", input.name))
+                    .param("first", *first).param("second", input.name.clone()).param("name", name));
+            }
+        }
         merge_build(&mut plan, &mut build);
         let now = ns_text(now_ns());
         let mut record = match existing {
@@ -6741,6 +6855,27 @@ pub(crate) fn update_server(
 // Remove (always confirmed)
 // ---------------------------------------------------------------------------
 
+fn library_only_removal(
+    server: &ServerRecord,
+    states: &[ClientState],
+    projects: &[ProjectSource],
+) -> bool {
+    is_codex_builtin(&server.spec)
+        || states
+            .iter()
+            .filter(|state| state.client == ClientId::Codex)
+            .filter_map(|state| state.entry(&server.name))
+            .chain(
+                projects
+                    .iter()
+                    .filter(|source| source.client == ClientId::Codex)
+                    .filter_map(|source| source.read.entry(&server.name)),
+            )
+            .any(|entry| {
+                spec_from_entry(ClientId::Codex, entry).is_ok_and(|spec| is_codex_builtin(&spec))
+            })
+}
+
 /// SkillHub-created variables this server references that no other server
 /// uses.
 fn unused_owned_variables(
@@ -6748,17 +6883,21 @@ fn unused_owned_variables(
     server: &ServerRecord,
     servers: &[ServerRecord],
 ) -> Vec<String> {
-    let variables = |spec: &McpServerSpec| {
+    let variables = |spec: &McpServerSpec, include_external: bool| {
+        let references = |storage| {
+            storage == SecretStorage::UserEnv
+                || (include_external && storage == SecretStorage::External)
+        };
         let mut names = spec
             .env
             .iter()
-            .filter(|item| item.storage == SecretStorage::UserEnv)
+            .filter(|item| references(item.storage))
             .map(|item| item.variable().to_string())
             .collect::<Vec<_>>();
         names.extend(
             spec.headers
                 .iter()
-                .filter(|header| header.storage == SecretStorage::UserEnv)
+                .filter(|header| references(header.storage))
                 .filter_map(|header| header.env_var.clone()),
         );
         names
@@ -6766,10 +6905,10 @@ fn unused_owned_variables(
     let others = servers
         .iter()
         .filter(|other| other.id != server.id && other.deleted_at.is_none())
-        .flat_map(|other| variables(&other.spec))
+        .flat_map(|other| variables(&other.spec, true))
         .map(|name| name.to_ascii_uppercase())
         .collect::<HashSet<_>>();
-    let mut result = variables(&server.spec)
+    let mut result = variables(&server.spec, false)
         .into_iter()
         .filter(|name| !others.contains(&name.to_ascii_uppercase()))
         .filter(|name| env_var_created_by_skillhub(connection, name) == Some(true))
@@ -6789,9 +6928,15 @@ pub(crate) fn remove_server(
     plan.note_server(&server.name);
     match &request.from {
         McpRemoveFrom::Library => {
-            plan.add_kind("remove-from-library");
             let states = client_states(ctx, Some(&connection));
-            for state in states.iter().filter(|state| state.writable) {
+            let sources = project_sources(ctx);
+            let builtin = library_only_removal(server, &states, &sources);
+            plan.add_kind(if builtin {
+                "remove-library-only"
+            } else {
+                "remove-from-library"
+            });
+            for state in states.iter().filter(|state| !builtin && state.writable) {
                 if state.entry(&server.name).is_none()
                     || (state.client == ClientId::Codex
                         && state.read.structured_env.contains(&server.name))
@@ -6812,7 +6957,7 @@ pub(crate) fn remove_server(
                         row_override: None,
                     });
             }
-            for source in project_sources(ctx) {
+            for source in sources.into_iter().filter(|_| !builtin) {
                 if source.read.entry(&server.name).is_none() {
                     continue;
                 }
@@ -6853,7 +6998,11 @@ pub(crate) fn remove_server(
                     row_override: None,
                 });
             }
-            let owned = unused_owned_variables(&connection, server, &servers);
+            let owned = if builtin {
+                Vec::new()
+            } else {
+                unused_owned_variables(&connection, server, &servers)
+            };
             for name in &owned {
                 plan.env_confirm.push(McpEnvVarConfirmation {
                     name: name.clone(),
@@ -7251,6 +7400,7 @@ pub(crate) fn resolve_changed_outside(
                 &mut working,
                 entry,
                 request.client_id,
+                Scope::User,
                 row.map(|row| ClientRow {
                     // Treat the file as not ours so the overwrite is explicit.
                     last_written_hash: String::new(),
@@ -7758,6 +7908,7 @@ pub(crate) fn rollback(
         if request.confirm_token.as_deref() != Some(token.as_str()) {
             return Ok(McpWriteOutcome::NeedsConfirmation {
                 confirmation: McpConfirmation {
+                    steps: Vec::new(),
                     kinds: vec!["rollback".to_string()],
                     confirm_token: token,
                     items,
@@ -7781,6 +7932,7 @@ pub(crate) fn rollback(
         let results = clients
             .iter()
             .map(|client| McpClientResult {
+                retry_cells: Vec::new(),
                 client_id: *client,
                 scope: Scope::User,
                 project_label: None,
@@ -7885,6 +8037,11 @@ pub(crate) fn rollback(
     if request.confirm_token.as_deref() != Some(token.as_str()) {
         return Ok(McpWriteOutcome::NeedsConfirmation {
             confirmation: McpConfirmation {
+                steps: chain
+                    .iter()
+                    .filter_map(|id| operations.iter().find(|op| &op.id == id))
+                    .map(|op| op.summary.clone())
+                    .collect(),
                 kinds: vec!["rollback".to_string()],
                 confirm_token: token,
                 items: descriptor_items,
@@ -7898,6 +8055,12 @@ pub(crate) fn rollback(
     for id in &chain {
         let (plan, _) = build_undo_plan(ctx, &connection, id, "rollback")?;
         let outcome = execute_plan(ctx, &connection, plan, None, &[])?;
+        if id != &operation_id
+            && matches!(&outcome, McpWriteOutcome::Done { results, .. } if results.iter().any(|r| r.status == "failed"))
+        {
+            // Keep the original record while a later client still needs it.
+            return Ok(outcome);
+        }
         finish_undo(&connection, id, &outcome)?;
         if let McpWriteOutcome::Done { results, .. } = &outcome {
             all_results.extend(results.clone());

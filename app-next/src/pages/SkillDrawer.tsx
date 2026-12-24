@@ -2,6 +2,7 @@
 // Opened from a row or a global search result; it takes focus, Escape closes it, focus
 // returns to whatever opened it (bug #7), and unsaved settings ask before closing (bug #31).
 // The SKILL.md preview lives only while the drawer is open.
+import { useImeFormGuard } from "../keyboard";
 import { useEffect, useMemo, useState } from "react";
 import { Icon } from "../icons";
 import { getLang, t } from "../i18n";
@@ -618,6 +619,7 @@ function SettingsTab({
   row: LibraryRow;
   save: (draft: SettingsDraft) => Promise<boolean>;
 }) {
+  const imeGuard = useImeFormGuard();
   const [base, setBase] = useState(() => initialDraft(row));
   const [draft, setDraft] = useState(base);
   const [saving, setSaving] = useState(false);
@@ -630,6 +632,7 @@ function SettingsTab({
   const disabled = busy || saving;
   return (
     <form
+      {...imeGuard}
       className="drawer-form"
       data-testid="drawer-settings"
       onSubmit={async event => {
