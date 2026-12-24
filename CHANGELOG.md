@@ -2,6 +2,38 @@
 
 All notable changes to AI SkillHub are documented here.
 
+## 3.3.2 — Updates that keep your packs working, and a lighter app (2026-12-25)
+
+- An update that needs a look no longer takes the pack away. The version in use stays in every AI tool, and the new one waits on the security page under 有新版本, until you press 更新到新版本.
+- A confirmation covers the flagged lines, not the whole file, so an unrelated edit upstream no longer asks again. On a library of 69 packs, 9 instead of 25 now need a look. Quoted warnings, commented-out commands, character lists in patterns and commands in plain documents no longer count as attacks; the same content in a SKILL.md, a prompt, a script or a hook still does. Prompt files and Skills inside `dist` are now checked too.
+- A pack whose author renamed every folder keeps its Skills. If the new layout cannot be fetched, the old version stays; a pack that was already emptied this way repairs itself on the next update.
+- Updates are faster: changed packs are fetched, checked and backed up side by side, and short commands no longer wait a quarter of a second each.
+- Lighter on the computer, same look and behaviour: each Origin MCP process takes about 80 MB instead of 565 MB; the star map no longer draws 240 frames a second on fast screens while it turns by itself; the island scene is released even if the window was minimised while it loaded; old import leftovers, exports and backups are cleaned once a day, only what SkillHub made.
+- Pack descriptions no longer show language bars, badges, sponsor lines or HTML.
+- MCP: two servers in one paste cannot end up sharing a key; removing one server keeps a key another still uses; Codex's own servers stay in its config; undo covers every tool a server reached; a change saved by the client meanwhile is kept; the add sheet submits what it shows; a retry keeps the project scope; a plain web address no longer passes the connection test.
+- A confirmation on the security page applies only to the report you saw. A rollback checks the old version before it lands. One pack that cannot be backed up no longer stops the rest.
+- Imports keep every file the author committed, a ZIP import stays on the branch you chose, and links you made under another name are never removed.
+- Enter while choosing a Chinese, Japanese or Korean input candidate no longer copies a prompt or submits a form.
+- Measured on a library of 70 packs: updating 13 changed packs takes about 44 seconds; 13 updates on 3.3.1 candidates took 80 to 176. A full rebuild takes about 7 seconds instead of 26. The update script now only fetches; SkillHub does the rest once.
+- Prompts: search and copy a single prompt from anywhere with Ctrl+Shift+P, or call it as `/prompt-<name>` in your AI tools. It works as soon as the source is added, with nothing to turn on. It only runs when you call it, you can switch it off per source, and a source with no recognisable prompts gets no entry.
+- Antigravity 2.x sees your skills: real folders plus a declaration in its `skills.json`. SkillHub adds and removes only its own entry there. Antigravity reads skills at startup, so restart it after a change; SkillHub now tells you when.
+- A source whose upstream rewrote its history updates again, when it is certain that nobody committed locally. The change still passes the security scan, and the old version is kept.
+- Fewer safety prompts: a pack is held only for what could do harm where it sits, such as a command in a script or an instruction override in text an AI reads. A command in a README no longer holds it, and you can look at those later. A confirmed pack stays confirmed unless something new needs a look. Zero-width characters can no longer hide a word from the rules, and invisible tag characters are now caught.
+- A new version rebuilds once on its first launch, so what it changes takes effect without another step.
+- What a skill is for now comes from its name and the first sentence of its description, matched as whole words. A frontend skill is no longer described as reviewing papers because its text mentions a "preview". When nothing fits, the skill keeps its author's own words instead of a wrong label, in the app and in the parent entries.
+- Fixed: a single pack's switch could rewrite its parent entry with worse names; content from a zip could be published before it was scanned; a removed zip's skills stayed published; one badly named skill folder could stop a whole sync; a GitHub rate limit showed as a failure; a refresh of GitHub stats held up your switches; old Prompt launchers ignored their source's security review.
+
+## 3.3.1 — Uninstalled tools stay quiet, honest call names, safer re-adds and updates (local candidate, 2026-10-22)
+
+- An AI tool uninstalled while taken over no longer turns every skill red; it drops out until reinstalled, and leftover entries can actually be removed (only SkillHub's own links). The shared Codex/Coze folder no longer strips one tool's skills when the other is uninstalled.
+- 复制调用名 copies exactly the names AI tools list; imports no longer save the automatic summary as the user's note; /blob/ file links import their skill.
+- Re-adding a pack never replaces its security record or skips 待确认安全; source updates are re-scanned and held for review when needed; version rollback keeps the real remote and branch (broken ones are repaired); same-name local imports, deletes and failed copies no longer damage other packs.
+- MCP: retry keeps the intended state, missing-key cells open the key editor, Codex env_vars and CODEX_HOME are honoured, inline Codex tables are editable, keys in URLs are masked, and failure reasons follow the UI language.
+- Toasts show above drawers and dialogs with distinct tones; 归纳 home and full screen behave; 发现 asks before taking over a tool.
+- Second round (10-23): source updates are fetched, scanned and only then fast-forwarded to exactly the scanned revision (a flagged pack is withdrawn from every tool first; a check that cannot run holds the update; ignored local files are never overwritten); ZIP snapshot refreshes follow the same order; config clones are scanned before first delivery; held updates say why.
+- Codex's bundled MCP servers (node_repl) are read-only "Built-in" cells and never ask for keys; Claude Code's project `.mcp.json` is written without the `cmd /c` wrapper; key-like URL path segments count as inline secrets; the shared Codex/Coze folder is cleaned when both tools are uninstalled; the add sheet explains duplicate/too-long errors and counts only tools that change.
+- 51 findings from a multi-agent sweep with 3-way verification, then a review round with Codex; see docs/reviews/v3.3.1-fixes.md.
+
 ## 3.3.0 — Per-tool sync, MCP matrix, island climates, lower memory (2026-10-15)
 
 - New shell: sidebar with text labels and per-tool sub-items, a top bar with working Ctrl/⌘+K search, "+ 添加" from anywhere (paste a GitHub address, owner/repo, /tree/ path, local folder or .zip — or an MCP config), "更新 (N)" and one sync status dot. Plain-language terms throughout (技能 / 技能包 / MCP / AI 工具); the fake "真实写入授权" pill and the Workspaces page are gone.

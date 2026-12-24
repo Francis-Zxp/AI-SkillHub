@@ -99,6 +99,35 @@ pub(crate) fn resolve_env_value(store: &dyn EnvStore, name: &str) -> Option<Stri
     store.machine_get(name).filter(|value| !value.is_empty())
 }
 
+/// A value that starts like a well-known API key or token (OpenAI, GitHub,
+/// GitLab, Slack, AWS, JWT). Shared by the inventory, the library and the
+/// write engine so all of them treat the same values as secrets.
+pub(crate) fn has_common_secret_prefix(value: &str) -> bool {
+    let candidate = value.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+    let prefixes = [
+        "sk-",
+        "sk_",
+        "rk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xapp-",
+    ];
+    let credential = candidate
+        .split_once('=')
+        .map(|(_, value)| value)
+        .unwrap_or(candidate.as_str());
+    prefixes.iter().any(|prefix| credential.starts_with(prefix))
+        || ((credential.starts_with("akia") || credential.starts_with("asia"))
+            && credential.len() >= 16)
+        || (credential.starts_with("eyj") && credential.matches('.').count() == 2)
+}
+
 pub(crate) fn validate_env_name(value: &str) -> Result<(), &'static str> {
     let mut chars = value.chars();
     let valid = value.len() <= 128

@@ -95,11 +95,13 @@ try {
   Assert-True ((Recipient $report 'claude').outcome -eq 'ok') '(a) Claude outcome ok'
   Assert-True ([IO.File]::ReadAllText((Join-Path $claude 'alpha\SKILL.md')).Contains('Targets fixture alpha')) '(a) delivered manifest reads back'
 
+  New-Item -ItemType Junction -Path (Join-Path $workbuddy 'my-writing') -Target (Join-Path $shared 'alpha') | Out-Null
+  New-Item -ItemType Junction -Path (Join-Path $workbuddy 'former-parent') -Target (Join-Path $shared 'alpha') | Out-Null
   # Turning a pack off for one tool removes only that link.
   $report = Invoke-Targets @('alpha', 'beta', 'gamma') @(
-    [PSCustomObject]@{ id = 'workbuddy'; action = 'deliver'; path = $workbuddy; names = @('beta') }
+    [PSCustomObject]@{ id = 'workbuddy'; action = 'deliver'; path = $workbuddy; names = @('beta'); recordedLinks = @{ 'former-parent' = (Join-Path $shared 'alpha'); 'my-writing' = (Join-Path $shared 'gamma') } }
   ) $presence
-  Assert-True ((Linked $workbuddy) -join ',' -eq 'beta') '(a) WorkBuddy drops alpha when its target goes off'
+  Assert-True ((Linked $workbuddy) -join ',' -eq 'beta,my-writing') '(a) sync removes the recorded alias and preserves the personal alias'
   Assert-True (@((Recipient $report 'workbuddy').entries | Where-Object { $_.name -eq 'alpha' -and $_.state -eq 'removed' }).Count -eq 1) '(a) removal is reported'
 
   # (b) Release removes only SkillHub reparse points.
@@ -115,13 +117,33 @@ try {
     [PSCustomObject]@{ id = 'workbuddy'; action = 'release'; path = $workbuddy; names = @() }
   ) $presence
   Assert-True ((Recipient $report 'workbuddy').outcome -eq 'released') '(b) release outcome'
-  Assert-True ((Linked $workbuddy) -join ',' -eq 'external-link') '(b) only SkillHub links are removed'
+  Assert-True ((Linked $workbuddy) -join ',' -eq 'external-link,my-writing') '(b) only SkillHub links are removed'
+  [IO.Directory]::Delete((Join-Path $workbuddy 'my-writing'))
   Assert-True ([IO.File]::ReadAllText((Join-Path $personal 'SKILL.md')) -eq 'User-owned fixture') '(b) personal folder untouched'
   Assert-True ((Get-TreeHash $claude) -eq $claudeBefore) '(b) Claude is byte-identical'
   $missingRelease = Invoke-Targets @('alpha') @(
     [PSCustomObject]@{ id = 'cursor'; action = 'release'; path = $cursor; names = @() }
   )
   Assert-True (-not (Test-Path -LiteralPath $cursor)) '(b) releasing an absent folder never creates it'
+
+  # (b2) Prune: WorkBuddy uninstalled but still taken over. Only the named SkillHub
+  # links go; other SkillHub links, personal folders and foreign links stay.
+  $report = Invoke-Targets @('alpha', 'beta', 'gamma') @(
+    [PSCustomObject]@{ id = 'workbuddy'; action = 'deliver'; path = $workbuddy; names = @('alpha', 'beta') }
+  ) $presence
+  Assert-True ((Linked $workbuddy) -join ',' -eq 'alpha,beta,external-link') '(b2) fixture holds alpha, beta and a foreign link'
+  $report = Invoke-Targets @('alpha', 'beta', 'gamma') @(
+    [PSCustomObject]@{ id = 'workbuddy'; action = 'prune'; path = $workbuddy; names = @('alpha', 'external-link', 'my-own', '..\escape', 'not-in-union') }
+  )
+  Assert-True ($LastExit -eq 0) '(b2) prune exits 0 without install evidence'
+  Assert-True ((Linked $workbuddy) -join ',' -eq 'beta,external-link') '(b2) prune removes only the named SkillHub link'
+  Assert-True ([IO.File]::ReadAllText((Join-Path $personal 'SKILL.md')) -eq 'User-owned fixture') '(b2) a named personal folder is untouched'
+  Assert-True ((Recipient $report 'workbuddy').outcome -eq 'skipped') '(b2) prune reports skipped (nothing delivered)'
+  Assert-True (@((Recipient $report 'workbuddy').entries | Where-Object { $_.state -eq 'removed' }).Count -eq 1) '(b2) exactly one removal reported'
+  $report = Invoke-Targets @('alpha') @(
+    [PSCustomObject]@{ id = 'cursor'; action = 'prune'; path = $cursor; names = @('alpha') }
+  )
+  Assert-True (-not (Test-Path -LiteralPath $cursor)) '(b2) pruning an absent folder never creates it'
 
   # (c) A same-name personal folder is a conflict: neither moved nor deleted.
   $clash = Join-Path $claude 'beta'
@@ -234,6 +256,53 @@ try {
   & $hostBinary -NoProfile -ExecutionPolicy Bypass -File $delivery -Quiet -HomePath $legacyHome | Out-Null
   Assert-True ($LASTEXITCODE -eq 0) '(g) legacy mode exits 0'
   Assert-True ((Linked (Join-Path $legacyHome '.claude\skills')) -join ',' -eq 'alpha,beta,gamma') '(g) legacy mode delivers every active Skill'
+
+  # (h) A recipient whose real entries Rust writes is verify-only: no link ever appears.
+  if (Test-Path -LiteralPath $antigravity) { [IO.Directory]::Delete($antigravity, $false) }
+  New-Item -ItemType Directory -Force -Path $antigravity | Out-Null
+  $report = Invoke-Targets @('alpha', 'beta') @(
+    [PSCustomObject]@{ id = 'antigravity'; action = 'deliver'; path = $antigravity; names = @('alpha', 'beta'); shared = $true }
+  ) $presence
+  Assert-True ($LastExit -eq 0) '(h) shared recipient exits 0'
+  Assert-True (@(Get-ChildItem -LiteralPath $antigravity -Force).Count -eq 0) '(h) the script writes nothing into the folder'
+  Assert-True ((Recipient $report 'antigravity').outcome -eq 'partial') '(h) entries Rust did not write are reported, not created'
+
+  # (i) A generated prompt entry passes the check after linking, on the same rules as a
+  # parent: its files must exist under the sources folder.
+  $promptEntry = Join-Path $sources 'AI-SkillHub-local-routers\prompt-demo'
+  New-Item -ItemType Directory -Force -Path (Join-Path $promptEntry 'prompts') | Out-Null
+  [IO.File]::WriteAllText((Join-Path $promptEntry 'prompts\one.md'), 'do this', [Text.UTF8Encoding]::new($false))
+  $promptFile = (Join-Path $promptEntry 'prompts\one.md') -replace '\\', '/'
+  # Written by code point: this test file is not read as UTF-8 by every PowerShell.
+  $fileLabel = -join ([char]0x6587, [char]0x4EF6, [char]0xFF1A)
+  $promptHeading = '# ' + (-join ([char]0x25C8, ' ', [char]0x63D0, [char]0x793A, [char]0x8BCD, [char]0x5165, [char]0x53E3, ' ', [char]0x00B7))
+  $promptBody = "---`nname: prompt-demo`ndescription: `"prompts`"`ndisable-model-invocation: true`n---`n`n<!-- [ROUTER-HUB] -->`n`n$promptHeading demo`n`n- [PROMPT] ``one`` - one $fileLabel``$promptFile```n"
+  $linkedEntry = Join-Path $shared 'prompt-demo'
+  New-Item -ItemType Junction -Path $linkedEntry -Target $promptEntry | Out-Null
+  [IO.File]::WriteAllText((Join-Path $promptEntry 'SKILL.md'), $promptBody, [Text.UTF8Encoding]::new($false))
+  $report = Invoke-Targets @('prompt-demo') @(
+    [PSCustomObject]@{ id = 'claude'; action = 'deliver'; path = $claude; names = @('prompt-demo') }
+  ) $presence
+  $row = @((Recipient $report 'claude').entries | Where-Object name -eq 'prompt-demo')[0]
+  Assert-True ($row.state -eq 'linked') "(i) the entry is linked, not refused: $($row.state) $($row.detail)"
+  [IO.Directory]::Delete((Join-Path $claude 'prompt-demo'), $false)
+  [IO.File]::WriteAllText((Join-Path $promptEntry 'SKILL.md'), ($promptBody -replace [regex]::Escape($promptFile), 'C:/outside/one.md'), [Text.UTF8Encoding]::new($false))
+  $report = Invoke-Targets @('prompt-demo') @(
+    [PSCustomObject]@{ id = 'claude'; action = 'deliver'; path = $claude; names = @('prompt-demo') }
+  ) $presence
+  $row = @((Recipient $report 'claude').entries | Where-Object name -eq 'prompt-demo')[0]
+  Assert-True ($row.state -eq 'invalid-manifest') "(i) a file outside the sources is refused: $($row.state)"
+
+  # (j) A line can quote its author, who may mention the heading or show a file line. Only a
+  # heading on its own line ends the generated part, and a line's own file comes last.
+  if (Test-Path -LiteralPath (Join-Path $claude 'prompt-demo')) { [IO.Directory]::Delete((Join-Path $claude 'prompt-demo'), $false) }
+  $quoted = "Explains Original parent Skill content preserved from source: and $fileLabel``C:/outside/one.md``"
+  [IO.File]::WriteAllText((Join-Path $promptEntry 'SKILL.md'), ($promptBody -replace ' - one ', " - $quoted "), [Text.UTF8Encoding]::new($false))
+  $report = Invoke-Targets @('prompt-demo') @(
+    [PSCustomObject]@{ id = 'claude'; action = 'deliver'; path = $claude; names = @('prompt-demo') }
+  ) $presence
+  $row = @((Recipient $report 'claude').entries | Where-Object name -eq 'prompt-demo')[0]
+  Assert-True ($row.state -eq 'linked') "(j) a quoted heading and file line change nothing: $($row.state) $($row.detail)"
 
   Write-Output 'PASS: (a) per-recipient names, (b) release only managed links, (c) conflicts preserved without backup, (d) fail-closed policy, (e) Cursor/Gemini presence + read-back, (f) per-recipient failure with exit 0, (g) legacy mode unchanged.'
 } finally {

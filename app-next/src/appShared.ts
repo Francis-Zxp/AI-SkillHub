@@ -201,6 +201,33 @@ export function themeLabel(theme: ThemeName): string {
   return option ? t(option.labelKey) : t("theme.skyAuto");
 }
 
+/** AI tools the home "发现 {tool}" tile no longer offers: hidden with 不再提示, or turned off on purpose. */
+const DISMISSED_AGENT_CARDS_KEY = "ai-skillhub-dismissed-agent-cards";
+const DISMISSED_AGENT_CARDS_MAX = 40;
+
+export function readDismissedAgentCards(): string[] {
+  try {
+    const raw = window.localStorage.getItem(DISMISSED_AGENT_CARDS_KEY);
+    const value = raw ? (JSON.parse(raw) as unknown) : [];
+    return Array.isArray(value)
+      ? value.filter((item): item is string => typeof item === "string").slice(-DISMISSED_AGENT_CARDS_MAX)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Adds ids to the stored list (deduplicated, newest kept) and returns the new list. */
+export function dismissAgentCards(current: readonly string[], ids: readonly string[]): string[] {
+  const next = [...new Set([...current, ...ids.filter(Boolean)])].slice(-DISMISSED_AGENT_CARDS_MAX);
+  try {
+    window.localStorage.setItem(DISMISSED_AGENT_CARDS_KEY, JSON.stringify(next));
+  } catch {
+    // Without storage the tile stays hidden for this session only.
+  }
+  return next;
+}
+
 export function showUiToast(message: string, tone: ToastTone = "info") {
   if (typeof window === "undefined") return;
   window.dispatchEvent(new CustomEvent(TOAST_EVENT, { detail: { message, tone } }));
@@ -250,6 +277,8 @@ function textMatchesSearch(query: string, values: Array<string | string[] | unde
 export function skillMatchesSearch(skill: SkillCard, query: string) {
   return textMatchesSearch(query, [
     skill.name,
+    // The name the AI tools list (e.g. a hashed parent entry) finds the skill too.
+    skill.invocationName,
     skill.folderName,
     skill.category,
     displayCategoryName(skill.category),

@@ -174,6 +174,8 @@ export type ConfirmRequest = {
   confirmLabel: string;
   danger?: boolean;
   testId?: string;
+  /** Optional third choice at the start of the footer (e.g. 不再提示): runs, then closes like 取消. */
+  aside?: { label: string; onSelect: () => void; testId?: string };
 };
 
 /** One pending confirmation at a time; resolves true on confirm. */
@@ -191,6 +193,19 @@ export function useConfirm(): [ReactNode, (request: ConfirmRequest) => Promise<b
       testId={request.testId ?? "confirm-dialog"}
       footer={
         <>
+          {request.aside && (
+            <button
+              className="ghost-action dialog-foot-aside"
+              data-testid={request.aside.testId}
+              onClick={() => {
+                request.aside?.onSelect();
+                finish(false);
+              }}
+              type="button"
+            >
+              {request.aside.label}
+            </button>
+          )}
           <button className="secondary-action" onClick={() => finish(false)} type="button">{t("common.cancel")}</button>
           <button className={request.danger ? "danger-action" : "primary-action"} data-autofocus="" data-testid="confirm-accept" onClick={() => finish(true)} type="button">
             {request.confirmLabel}

@@ -100,7 +100,7 @@ AI SkillHub 会检测 Claude Code、Codex、Antigravity 等工具。选择目标
 ## Skills、Prompts 与 MCP
 
 - **Skills（技能）** 包含 `SKILL.md`，描述智能体可以加载的能力。同一来源的子技能由一个父入口组织。
-- **Prompts（提示词）** 是可复用的指令或参考资料。只有 Markdown 文件的提示词仓库不会自动安装成技能。
+- **Prompts（提示词）** 是可复用的指令或参考资料。只有 Markdown 文件的提示词仓库不会自动安装成技能。 按 Ctrl+Shift+P 可以搜索并复制单条提示词，也可以在 AI 工具里用 `/prompt-名字` 调用；来源加入后就能用。
 - **MCP** 把 AI 客户端连接到外部服务器或应用。
 
 > [!IMPORTANT]

@@ -2,13 +2,14 @@
 // Opened from a row or a global search result; it takes focus, Escape closes it, focus
 // returns to whatever opened it (bug #7), and unsaved settings ask before closing (bug #31).
 // The SKILL.md preview lives only while the drawer is open.
+import { useImeFormGuard } from "../keyboard";
 import { useEffect, useMemo, useState } from "react";
 import { Icon } from "../icons";
 import { getLang, t } from "../i18n";
 import { localizedSkillDescription } from "../localizedDescriptions";
-import { rowFilterState, type LibraryRow } from "../skillCounts";
-import { orderTargetsForRow, targetIconView } from "../deliveryView";
-import { readLibrarySkillDocument } from "../skillApi";
+import { rowCallName, rowFilterState, type LibraryRow } from "../skillCounts";
+import { drawerTargetControl, orderTargetsForRow, targetIconView } from "../deliveryView";
+import { readLibrarySkillDocument, rescanSourceSecurity } from "../skillApi";
 import { normalizeSkillHubError, skillHubErrorText } from "../skillErrors";
 import type {
   AgentId,
@@ -31,11 +32,11 @@ import {
   formatCompactNumber,
   isRouterHubSkill,
   showUiToast,
-  skillInvocationName,
   stableSkillClientId,
   copyTextToClipboard
 } from "../appShared";
 import { Dialog, Drawer, StarRating, ToggleSwitch, useConfirm } from "../components/ui";
+import { SecurityFindingList, useSecurityReview } from "./SecurityReview";
 import { AgentGlyph } from "../components/shell";
 import { PromptPanel } from "./PromptPanel";
 import "./library.css";
@@ -48,6 +49,7 @@ function stripRouterMarker(text: string) {
   return text.replace(/\[ROUTER-HUB\]/gi, "").replace(/<!--[\s\S]*?-->/g, "").trim();
 }
 
+/** The skill whose SKILL.md the overview shows: the only skill, else the parent entry. */
 function entrySkillOf(row: LibraryRow): SkillCard | null {
   if (row.skill) return row.skill;
   if (row.skills.length === 1) return row.skills[0];
@@ -124,6 +126,8 @@ export function SkillDrawer({
   const [confirmNode, askConfirm] = useConfirm();
   const name = row.source?.name ?? row.skill?.name ?? row.key;
   const entry = entrySkillOf(row);
+  // The same text the library row copies: the entry the AI tools list.
+  const callName = rowCallName(row);
 
   async function requestClose() {
     if (dirty) {
@@ -148,11 +152,11 @@ export function SkillDrawer({
   return (
     <Drawer
       eyebrow={row.kind === "prompt" ? t("v33.promptKind") : row.kind === "standalone" ? t("v33.standaloneSkill") : t("v33.skillPack")}
-      headerExtra={entry ? (
+      headerExtra={callName ? (
         <button
           className="ghost-action small"
-          onClick={() => void copyTextToClipboard(skillInvocationName(entry), t("v33.invocationCopied"))}
-          title={t("v33.copyInvocation")}
+          onClick={() => void copyTextToClipboard(callName, t("v33.invocationCopied"))}
+          title={`${t("v33.copyInvocation")} · ${callName}`}
           type="button"
         >
           <Icon name="copy" /> {t("v33.copyInvocation")}
@@ -235,7 +239,7 @@ export function SkillDrawer({
               if (draft.rating !== (source.rating ?? 0) && !(await onSetSourceRating(source, draft.rating))) failed.push(t("v33.rating"));
               if (draft.folderId !== (source.userFolderId ?? "") && !(await onMoveSourceToFolder(source.id, draft.folderId))) failed.push(t("v33.partFolder"));
               const enabled = !draft.disabled;
-              if (enabled !== (row.unit ? row.unit.libraryEnabled || row.unit.libraryOnlyReason === "no-enabled-skills" : source.enabled)) {
+              if (enabled !== packSwitchOn(row, source)) {
                 const ok = await onSetLibraryEnabled(source, enabled, false);
                 if (!ok) failed.push(t("v33.partEnabled"));
               }
@@ -330,7 +334,7 @@ function OverviewTab({
 
   return (
     <div className="drawer-section-stack" data-testid="drawer-overview">
-      {row.kind === "prompt" && row.source && <PromptPanel onCreated={onReloadLibrary} sourceId={row.source.id} />}
+      {row.kind === "prompt" && row.source && <PromptPanel sourceId={row.source.id} />}
       {reason === "security-review" && row.source && (
         <section className="drawer-notice warn">
           <Icon name="shield" />
@@ -348,6 +352,12 @@ function OverviewTab({
           {reason === "disabled-by-user" && row.source && (
             <button className="primary-action small" data-testid="drawer-enable" onClick={() => onEnablePack(row.source!)} type="button">{t("v33.enablePack")}</button>
           )}
+        </section>
+      )}
+      {reason === "invalid-manifest" && (
+        <section className="drawer-notice warn" data-testid="drawer-invalid-manifest">
+          <Icon name="alert" />
+          <span>{t("v33.invalidManifestBody")}</span>
         </section>
       )}
       {conflicts.map(target => {
@@ -370,7 +380,7 @@ function OverviewTab({
           <strong>{t("v33.syncTargets")}</strong>
           {paused && <span className="chip"><Icon name="pause" /> {t("sync.paused")}</span>}
         </header>
-        {row.kind === "prompt" ? (
+        {row.kind === "prompt" && reason === "prompt-only" ? (
           <p className="muted">{t("v33.promptNotSynced")}</p>
         ) : managed.length === 0 ? (
           <p className="muted">{t("v33.noManagedTools")}</p>
@@ -380,13 +390,15 @@ function OverviewTab({
               const agent = agents.find(item => item.id === target.agentId);
               const view = targetIconView(target, reason);
               const busy = target.status === "pending" || target.status === "removing";
-              const statusLabel = t(`v33.status.${target.status}`);
+              // An incomplete SKILL.md is not "turned off", and the notice above already explains it.
+              const invalidManifest = target.status === "blocked" && reason === "invalid-manifest";
+              const statusLabel = invalidManifest ? t("v33.adoptState.invalid-manifest") : t(`v33.status.${target.status}`);
               return (
                 <li key={target.agentId} data-testid={`drawer-target-${target.agentId}`} data-status={target.status}>
                   <AgentGlyph agentId={target.agentId} name={agent?.name} size="sm" />
                   <span className="drawer-target-name">{agent?.name ?? target.agentId}</span>
                   <span className={`drawer-target-status look-${view.look}`}>{statusLabel}</span>
-                  {target.status === "error" || target.status === "conflict" || target.status === "orphan" || target.status === "blocked" || target.status === "paused" ? (
+                  {invalidManifest ? null : drawerTargetControl(target.status) === "action" ? (
                     <button className="ghost-action small" onClick={() => onTargetClick(target)} type="button">{t(`v33.targetAction.${view.action}`)}</button>
                   ) : (
                     <ToggleSwitch
@@ -555,10 +567,17 @@ type SettingsDraft = {
   disabled: boolean;
 };
 
+/** The pack's own on/off switch. A pack with no enabled skill or an incomplete SKILL.md is still on. */
+function packSwitchOn(row: LibraryRow, source: SourceCard): boolean {
+  if (!row.unit) return source.enabled;
+  const reason = row.unit.libraryOnlyReason;
+  return row.unit.libraryEnabled || reason === "no-enabled-skills" || reason === "invalid-manifest";
+}
+
 function initialDraft(row: LibraryRow): SettingsDraft {
   if (row.source) {
     const source = row.source;
-    const enabled = row.unit ? row.unit.libraryEnabled || row.unit.libraryOnlyReason === "no-enabled-skills" : source.enabled;
+    const enabled = packSwitchOn(row, source);
     return {
       name: source.name,
       category: source.categoryId,
@@ -600,6 +619,7 @@ function SettingsTab({
   row: LibraryRow;
   save: (draft: SettingsDraft) => Promise<boolean>;
 }) {
+  const imeGuard = useImeFormGuard();
   const [base, setBase] = useState(() => initialDraft(row));
   const [draft, setDraft] = useState(base);
   const [saving, setSaving] = useState(false);
@@ -612,6 +632,7 @@ function SettingsTab({
   const disabled = busy || saving;
   return (
     <form
+      {...imeGuard}
       className="drawer-form"
       data-testid="drawer-settings"
       onSubmit={async event => {
@@ -701,37 +722,64 @@ export function ReviewSecurityDialog({
   source: SourceCard;
 }) {
   const [busy, setBusy] = useState(false);
+  const { item, reload } = useSecurityReview(source.id);
   const security = signals?.factors.find(factor => factor.key === "security");
+  const refused = item !== null && !["review", "noted", "passed"].includes(item.status);
   return (
     <Dialog
-      className="review-dialog"
+      className="review-dialog sec-center"
       footer={
         <>
           <button className="secondary-action" onClick={onClose} type="button">{t("common.cancel")}</button>
-          <button
-            className="primary-action"
-            data-testid="review-confirm"
-            disabled={busy}
-            onClick={async () => {
-              setBusy(true);
-              try {
-                await onConfirm();
-              } finally {
-                setBusy(false);
-              }
-            }}
-            type="button"
-          >
-            {busy ? t("v33.saving") : t("v33.reviewConfirm")}
-          </button>
+          {refused ? (
+            <button
+              className="primary-action"
+              data-testid="review-rescan"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  await rescanSourceSecurity(source.id);
+                  reload();
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              type="button"
+            >
+              {t("sec.rescan")}
+            </button>
+          ) : (
+            <button
+              className="primary-action"
+              data-testid="review-confirm"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  await onConfirm();
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              type="button"
+            >
+              {busy ? t("v33.saving") : t("v33.reviewConfirm")}
+            </button>
+          )}
         </>
       }
       onClose={onClose}
       testId="review-dialog"
       title={t("v33.reviewTitle", { name: source.name })}
     >
-      <p className="dialog-text">{security?.detail || signals?.summary || t("v33.reviewFallback")}</p>
-      <p className="dialog-text strong">{t("v33.reviewBody")}</p>
+      {refused ? (
+        <p className="dialog-text">{item.status === "scan-failed" ? t("sec.summaryFailed") : t("sec.summaryBlocked")}</p>
+      ) : (
+        <p className="dialog-text">{security?.detail || signals?.summary || t("v33.reviewFallback")}</p>
+      )}
+      {item && <SecurityFindingList findings={item.findings} total={item.totalFindings} />}
+      {!refused && <p className="dialog-text strong">{t("v33.reviewBody")}</p>}
     </Dialog>
   );
 }

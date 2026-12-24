@@ -82,6 +82,7 @@ export function buildSkyIslands(
   }
   for (const skill of snapshot.skills) {
     const owner = ownerOf(skill);
+    if (owner?.sourceType === "prompt") continue;
     if (!isCallableSkill(skill, owner ? packSizes.get(owner.id) ?? 0 : 0)) continue;
     const island = destination(skill.userFolderId || owner?.userFolderId);
     island.skillCount++;

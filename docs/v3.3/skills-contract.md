@@ -235,6 +235,8 @@ Add `"agent_skill_targets"` to `SOURCE_KEYED_TABLES` (identity_migration.rs:323-
   - `set_agent_takeover("codex" | "coze", …)` writes both rows in one transaction.
   - `set_skill_target(unit, "codex" | "coze", …)` writes both rows.
   - Both report `linkedAgentIds`.
+  - Codex's rows decide for the group, as the shared plan reads them: Coze's takeover, desired state and status are read from Codex's rows (`group_row_agent`), so a Coze row written before shared mode began never disagrees with the shared folder. Taking over Coze while Codex is already taken over copies Codex's target rows instead of the default fill.
+  - The folder belongs to the group. While one member is installed, an uninstalled member's pairs drop out of the state (they are the partner's live entries, not orphans), and a target change through the uninstalled member is rejected with `AGENT_NOT_INSTALLED` so it can never strip a pack from the installed partner. Only when both are uninstalled are SkillHub's entries reported as orphans.
   - When `real_shared` is false they are independent. `coze` is then deliverable only if Coze is installed, which would make `real_shared` true anyway.
 
 ### 3.3 Targets file (Rust → PowerShell), the new input to `Manage-AgentSkillLinks.ps1`
@@ -1199,7 +1201,7 @@ The global `setLoading(true)` is no longer used by any delivery or target action
 | orphan | amber ring | {tool} 已不在这台电脑上，但入口还在 · 点击移除 | `setSkillTarget(u,a,false)` |
 | conflict | red dot | {tool} 里已有同名的个人技能，没有覆盖 (sameContent: 内容相同，正在使用你的版本) | opens drawer → 概览 → 冲突说明 with [打开文件夹] |
 | error | red dot | 同步到 {tool} 失败：{message} · 点击重试 | `requestSkillDelivery("retry","links")` |
-| blocked | ⊘ | 这个技能包仅在技能库（已停用） / 没有启用的技能 | `security-review` → "查看风险并启用" dialog |
+| blocked | ⊘ | 这个技能包仅在技能库（已停用） / 没有启用的技能 / SKILL.md 不完整（缺少 name 或 description），暂时不能同步到 {tool} · 点击查看 | `security-review` → "查看风险并启用" dialog; `invalid-manifest` → opens drawer → 概览, whose notice explains the incomplete SKILL.md |
 
   A failed child switch reverts the switch and toasts "没能保存 · 重试". A failed delivery leaves the switch on and shows the row error with **重试** (S0-5 acceptance).
 
@@ -1269,7 +1271,7 @@ The sheet is a modal at app level (`import-sheet`), opened from the topbar, the 
 
 ### 6.5 AI 工具 (Agents) — S0-3, S0-10
 
-The page header is `AI 工具` · `[检测 AI 工具]` (`refresh_agent_detection`) · `[立即同步]`.
+The page header is `AI 工具` · `[检测 AI 工具]` (`refresh_agent_detection`) · `[立即同步]`. 检测 AI 工具 re-probes the install evidence (it refreshes the cached evidence that cards, switches and icons use) before it returns the snapshot.
 
 **List of cards** (`agent-card-<id>`). In a 900 px tall window the first card's top is under 200 px (S0-10):
 

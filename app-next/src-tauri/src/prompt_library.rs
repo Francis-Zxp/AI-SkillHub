@@ -100,9 +100,8 @@ pub(crate) fn build_prompt_invocation(
     let mut assets = Vec::new();
     let mut included_sections = Vec::new();
     let mut combined_chars = 0usize;
-    let mut warnings = vec![
-        "Prompt 资料不会安装到 Skills 目录，也不会通过 /名称 或 @名称注册为 Skill。".to_string(),
-    ];
+    let mut warnings = vec!["整份资料只用于复制，不会安装到 Skills 目录。".to_string()];
+    let mut skipped_instructions = Vec::new();
 
     for path in candidates {
         let metadata = fs::symlink_metadata(&path)
@@ -123,14 +122,32 @@ pub(crate) fn build_prompt_invocation(
                 name
             ));
         } else if matches!(role.as_str(), "instructions" | "context") {
-            let raw = fs::read_to_string(&path)
-                .map_err(|_| format!("{} 不是可安全读取的 UTF-8 Markdown。", name))?;
-            let remaining = MAX_COMBINED_PROMPT_CHARS.saturating_sub(combined_chars);
-            if remaining > 0 {
-                let section = raw.chars().take(remaining).collect::<String>();
-                combined_chars += section.chars().count();
-                included_sections.push((name.clone(), role.clone(), section));
-                included = true;
+            // One unreadable file (a GBK or UTF-16 README is common in older
+            // repositories) is skipped like a symlink or an oversized file; it
+            // never takes the readable instructions down with it. It is not
+            // decoded lossily: the security scan never read it as text.
+            match fs::read_to_string(&path) {
+                Ok(raw) => {
+                    let remaining = MAX_COMBINED_PROMPT_CHARS.saturating_sub(combined_chars);
+                    if remaining > 0 {
+                        let section = raw.chars().take(remaining).collect::<String>();
+                        combined_chars += section.chars().count();
+                        included_sections.push((name.clone(), role.clone(), section));
+                        included = true;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                    warnings.push(format!(
+                        "{} 不是 UTF-8 编码（可能是 GBK 或 UTF-16），未加入复制内容；转存为 UTF-8 后即可加入。",
+                        name
+                    ));
+                }
+                Err(error) => {
+                    warnings.push(format!("无法读取 {}，未加入复制内容：{}", name, error));
+                }
+            }
+            if !included && role == "instructions" {
+                skipped_instructions.push(name.clone());
             }
         }
 
@@ -145,6 +162,12 @@ pub(crate) fn build_prompt_invocation(
 
     if included_sections.is_empty() {
         return Err("该来源没有可加入调用内容的 program.md 或 README.md。".to_string());
+    }
+    if !skipped_instructions.is_empty() {
+        warnings.push(format!(
+            "指令文件 {} 没有加入复制内容；下面只有说明文档，不是完整任务。",
+            skipped_instructions.join("、")
+        ));
     }
     if combined_chars >= MAX_COMBINED_PROMPT_CHARS {
         warnings.push("复制内容已按 96 KB 上限截断；原始文件仍保留在来源库中。".to_string());
@@ -425,6 +448,51 @@ mod tests {
             .err()
             .expect("outside path should be rejected");
         assert!(error.contains("不在 AI SkillHub 受管理来源目录内"));
+
+        fs::remove_dir_all(root).expect("fixture should clean");
+    }
+
+    #[test]
+    fn a_non_utf8_readme_is_skipped_and_the_program_still_copies() {
+        let root = fixture_root("encoding");
+        let sources = root.join("sources");
+        let source = sources.join("karpathy--autoresearch");
+        fs::create_dir_all(&source).expect("fixture should create");
+        fs::write(source.join("program.md"), "PROGRAM INSTRUCTIONS").expect("program should write");
+        // "你好" in GBK: not valid UTF-8.
+        fs::write(source.join("README.md"), [0xC4, 0xE3, 0xBA, 0xC3]).expect("readme should write");
+        // UTF-16LE with a BOM, as Windows PowerShell 5.1 writes it.
+        fs::write(source.join("README.zh-CN.md"), [0xFF, 0xFE, 0x60, 0x4F])
+            .expect("readme should write");
+
+        let card = build_prompt_invocation(&sources, prompt_record(&source), Vec::new())
+            .expect("a readable program must still build the card");
+        assert!(card.copy_ready);
+        assert!(card.copy_text.contains("PROGRAM INSTRUCTIONS"));
+        for name in ["README.md", "README.zh-CN.md"] {
+            let asset = card.assets.iter().find(|asset| asset.name == name).unwrap();
+            assert!(!asset.included, "{name} must not be copied");
+            assert!(card
+                .warnings
+                .iter()
+                .any(|warning| warning.starts_with(name) && warning.contains("UTF-8")));
+        }
+
+        // Only an unreadable program left: the README context is copied, and
+        // the card says the task itself is missing.
+        fs::write(source.join("program.md"), [0xC4, 0xE3]).expect("program should write");
+        fs::write(source.join("README.md"), "README CONTEXT").expect("readme should write");
+        let card = build_prompt_invocation(&sources, prompt_record(&source), Vec::new())
+            .expect("readable context still builds the card");
+        assert!(card.copy_text.contains("README CONTEXT"));
+        assert!(card
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("program.md") && warning.contains("不是完整任务")));
+
+        // Nothing readable at all still fails closed.
+        fs::write(source.join("README.md"), [0xC4, 0xE3]).expect("readme should write");
+        assert!(build_prompt_invocation(&sources, prompt_record(&source), Vec::new()).is_err());
 
         fs::remove_dir_all(root).expect("fixture should clean");
     }

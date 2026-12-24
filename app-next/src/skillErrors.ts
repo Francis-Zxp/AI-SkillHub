@@ -28,7 +28,7 @@ export const LEGACY_ERROR_PATTERNS: readonly Pattern[] = [
 const KNOWN_CODES = new Set<string>([
   "WRITE_BUSY", "DELIVERY_PAUSED", "ONBOARDING_REQUIRED",
   "AGENT_UNKNOWN", "AGENT_UNSUPPORTED", "AGENT_NOT_INSTALLED", "AGENT_NOT_TAKEN_OVER",
-  "AGENT_DIR_EXTERNAL_LINK", "AGENT_DIR_NOT_WRITABLE",
+  "AGENT_DIR_EXTERNAL_LINK", "AGENT_DIR_NOT_WRITABLE", "AGENT_CONFIG_NOT_UPDATED",
   "TARGET_CONFLICT", "MANIFEST_INVALID", "DELIVERY_VERIFY_FAILED", "DELIVERY_POLICY_INVALID",
   "SCRIPT_FAILED", "SCRIPT_TIMEOUT", "SCRIPT_MISSING",
   "UNIT_NOT_FOUND", "SOURCE_LIBRARY_ONLY", "SECURITY_REVIEW_REQUIRED", "SECURITY_BLOCKED",
@@ -119,6 +119,25 @@ export function normalizeSkillHubError(error: unknown): SkillHubError {
     sourceId: null,
     path: null
   };
+}
+
+/** Codes whose backend detail says what went wrong in this case (which folder, which field). */
+const EXPLAINED_CODES = new Set<string>(["DUPLICATE_SOURCE", "INPUT_TOO_LONG"]);
+const MAX_SHOWN_DETAIL = 200;
+
+/**
+ * The backend's own explanation, shown under the generic err.<CODE> line of the + 添加 sheet:
+ * a same-named folder, a /tree/ folder the installed pack does not contain, a name that is too
+ * long. It is screen text, so it is cleaned again here: no token, no user:password@ in an
+ * address, one line, at most 200 characters. "" for every other code.
+ */
+export function explainedErrorDetail(error: Pick<SkillHubError, "code" | "detail">): string {
+  if (!EXPLAINED_CODES.has(error.code) || typeof error.detail !== "string") return "";
+  const text = redactSecrets(error.detail)
+    .replace(/\/\/[^/\s@]+@/g, "//")
+    .replace(/\s+/g, " ")
+    .trim();
+  return clip(text, MAX_SHOWN_DETAIL);
 }
 
 /** Message the UI should show: the localized t(`err.${code}`) when it exists, else the backend text. */

@@ -17,7 +17,6 @@ export type LegacySnapshot = {
   skills: SkillCard[];
   sources: SourceCard[];
   agents: AgentCard[];
-  agentSkillStatuses: AgentSkillStatusCard[];
   agentAdapters: AgentAdapterCard[];
   agentDoctors: AgentDoctorCard[];
   adapterSafetyChecks: AdapterSafetyCheckCard[];
@@ -54,7 +53,6 @@ export type LegacySnapshot = {
 
 export type RuntimeSnapshotHydration = Pick<
   LegacySnapshot,
-  | "agentSkillStatuses"
   | "agentDoctors"
   | "sourceGovernance"
   | "operationRunners"
@@ -130,6 +128,7 @@ export type SyncSummaryCard = {
 };
 
 export type SourceUpdateOutcome =
+  | "pending-review"
   | "updated"
   | "unchanged"
   | "pinned"
@@ -267,7 +266,10 @@ export type SourceCard = {
   skillCount: number;
   mode: string;
   categoryId: string;
+  /** The user's note, or the automatic summary when they wrote none (see manualNote). */
   note: string;
+  /** `note` is the user's own text. Older snapshots omit it (then metadataOrigin decides). */
+  manualNote?: boolean;
   localPath: string;
   enabled: boolean;
   /** Personal 0–5 score for the whole parent/source collection. */
@@ -394,18 +396,6 @@ export type AgentCard = {
   managed: boolean;
   enabled: boolean;
   skillCount: number;
-};
-
-export type AgentSkillStatusCard = {
-  id: string;
-  agentId: string;
-  agentName: string;
-  skillName: string;
-  skillFolderName: string;
-  status: "installed" | "missing" | "agent-missing" | "agent-disabled" | "skill-disabled" | "invalid-manifest" | string;
-  expectedPath: string;
-  targetPath: string;
-  summary: string;
 };
 
 export type AgentAdapterCard = {
@@ -841,7 +831,7 @@ export type AgentId =
 export type SkillHubErrorCode =
   | "WRITE_BUSY" | "DELIVERY_PAUSED" | "ONBOARDING_REQUIRED"
   | "AGENT_UNKNOWN" | "AGENT_UNSUPPORTED" | "AGENT_NOT_INSTALLED" | "AGENT_NOT_TAKEN_OVER"
-  | "AGENT_DIR_EXTERNAL_LINK" | "AGENT_DIR_NOT_WRITABLE"
+  | "AGENT_DIR_EXTERNAL_LINK" | "AGENT_DIR_NOT_WRITABLE" | "AGENT_CONFIG_NOT_UPDATED"
   | "TARGET_CONFLICT" | "MANIFEST_INVALID" | "DELIVERY_VERIFY_FAILED" | "DELIVERY_POLICY_INVALID"
   | "SCRIPT_FAILED" | "SCRIPT_TIMEOUT" | "SCRIPT_MISSING"
   | "UNIT_NOT_FOUND" | "SOURCE_LIBRARY_ONLY" | "SECURITY_REVIEW_REQUIRED" | "SECURITY_BLOCKED"
@@ -1038,6 +1028,25 @@ export type TargetMutationResult = {
   rejected: TargetRejection[];
   jobId: number | null;
 };
+/** One prompt inside a Prompt source. */
+export type PromptItem = {
+  id: string;
+  title: string;
+  kind: "section" | "file" | "reference";
+  relativePath: string;
+  line: number;
+  preview: string;
+};
+export type PromptSourceItems = {
+  sourceId: string;
+  sourceName: string;
+  /** The name to type in an AI tool: what it is, or would be once turned on. */
+  entryName: string;
+  entryEnabled: boolean;
+  needsReview: boolean;
+  items: PromptItem[];
+};
+
 export type TakeoverResult = {
   agents: SkillAgent[];
   linkedAgentIds: AgentId[];
@@ -1124,7 +1133,7 @@ export type ProbeSkillGroup = {
   children: ProbeSkillNode[];
 };
 export type ProbeSecurity = {
-  status: "passed" | "review" | "blocked";
+  status: "passed" | "noted" | "review" | "blocked";
   scannedFiles: number;
   findingCount: number;
   /** At most 8, most severe first. */
@@ -1133,7 +1142,7 @@ export type ProbeSecurity = {
   plainSummary: string;
   /** false for structural blocks. */
   canAddToLibrary: boolean;
-  /** false whenever status !== "passed" (I-5). */
+  /** false unless status is "passed" or "noted" (I-5). */
   canSyncToAgents: boolean;
 };
 export type ProbeAgentChip = {
@@ -1174,7 +1183,7 @@ export type InstallSkillSourceRequest = {
   probeId: string;
   /** Empty = all valid skills. Unselected valid children are imported but child-disabled. */
   selectedSkillPaths: string[];
-  /** May be empty (= library only). Ignored and forced empty when security.status !== "passed". */
+  /** May be empty (= library only). Ignored and forced empty unless security.status is "passed" or "noted". */
   agentIds: AgentId[];
   /** Must be true when security.status === "review"; the result is then library-only (I-5). */
   securityReviewConfirmed: boolean;
@@ -1264,3 +1273,38 @@ export type AgentSkillInventory = {
 };
 export type LibrarySkillDocument = { skillId: string; path: string; content: string; truncated: boolean; files: string[] };
 export type TroubleshootingReport = { reportPath: string; folderPath: string; generatedAt: string };
+
+/** What the safety check found in one file (`severity` "note": an executable it could not read). */
+export type SecurityFinding = {
+  ruleId: string;
+  severity: "high" | "medium" | "note" | string;
+  category: string;
+  relativePath: string;
+  line: number;
+  summary: string;
+  evidence: string;
+  contentDigest: string;
+};
+
+/** A pack whose scan result nobody has confirmed. `inGrace`: already in use before scans were recorded. */
+export type SecurityReviewItem = {
+  sourceId: string;
+  name: string;
+  status: "noted" | "review" | "blocked" | "scan-failed" | string;
+  inGrace: boolean;
+  pendingUpdate: boolean;
+  pendingKind: string;
+  reviewToken: string;
+  enabled: boolean;
+  scannedFiles: number;
+  highFindings: number;
+  mediumFindings: number;
+  checkedAt: string;
+  findings: SecurityFinding[];
+  totalFindings: number;
+};
+
+export type SecurityConfirmResult = {
+  reviews: SecurityReviewItem[];
+  jobId: number | null;
+};

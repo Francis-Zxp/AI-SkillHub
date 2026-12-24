@@ -100,7 +100,7 @@ AI SkillHub는 Claude Code, Codex, Antigravity 등 지원하는 도구를 감지
 ## Skills, Prompts와 MCP
 
 - **Skills**에는 에이전트가 불러올 수 있는 기능을 설명하는 `SKILL.md`가 있습니다. 같은 소스의 자식 스킬은 하나의 부모 진입점 아래에 모입니다.
-- **Prompts**는 재사용할 수 있는 지시문이나 참고 자료입니다. Markdown 파일만 있는 프롬프트 저장소는 자동으로 스킬로 설치되지 않습니다.
+- **Prompts**는 재사용할 수 있는 지시문이나 참고 자료입니다. Markdown 파일만 있는 프롬프트 저장소는 자동으로 스킬로 설치되지 않습니다. Ctrl+Shift+P로 프롬프트를 검색해 하나씩 복사하거나, AI 도구에서 `/prompt-이름`으로 호출할 수 있습니다. 소스를 추가하면 바로 쓸 수 있습니다.
 - **MCP**는 AI 클라이언트를 외부 서버나 앱에 연결합니다.
 
 > [!IMPORTANT]

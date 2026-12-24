@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { isImeComposing } from "./keyboard";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { type CSSProperties, Suspense, lazy, startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -25,6 +26,7 @@ import type {
   SkillDeliveryState,
   SkillFolderCard,
   SkillHubError,
+  SecurityReviewItem,
   SkillTarget,
   SourceCard,
   SourcePopularityCard,
@@ -61,8 +63,11 @@ import {
   stableSkillClientId,
   displayCategoryName,
   copySkillPrompt,
-  copyTextToClipboard
+  copyTextToClipboard,
+  readDismissedAgentCards,
+  dismissAgentCards
 } from "./appShared";
+import { agentAfterSyncHint, displayPath } from "./agentText";
 import { DeferredSurface, useConfirm } from "./components/ui";
 import { LanguageSwitcher, ThemeSwitcher } from "./components/topbarSwitchers";
 import {
@@ -89,10 +94,12 @@ const Dashboard = lazy(() => import("./pages/Dashboard").then(module => ({ defau
 const Library = lazy(() => import("./pages/Library").then(module => ({ default: module.Library })));
 const Agents = lazy(() => import("./pages/Agents").then(module => ({ default: module.Agents })));
 const Settings = lazy(() => import("./pages/Settings").then(module => ({ default: module.Settings })));
+const PromptPalette = lazy(() => import("./pages/PromptPalette").then(module => ({ default: module.PromptPalette })));
 const ImportSheet = lazy(() => import("./pages/ImportSheet").then(module => ({ default: module.ImportSheet })));
 const Onboarding = lazy(() => import("./pages/Onboarding").then(module => ({ default: module.Onboarding })));
 const SkillDrawer = lazy(() => import("./pages/SkillDrawer").then(module => ({ default: module.SkillDrawer })));
 const ReviewSecurityDialog = lazy(() => import("./pages/SkillDrawer").then(module => ({ default: module.ReviewSecurityDialog })));
+const SecurityReviewCenter = lazy(() => import("./pages/SecurityReview").then(module => ({ default: module.SecurityReviewCenter })));
 const McpCenter = lazy(() => import("./McpCenter").then(module => ({ default: module.McpCenter })));
 
 type SourceMutationResult = {
@@ -199,6 +206,7 @@ const UI_TEXT_SCALES: Record<UiScalePreset, number> = {
   large: 1.16
 };
 const TERMINAL_PHASES = new Set(["done", "failed", "paused"]);
+const PERSON_MADE_CHANGES = new Set(["install", "target", "takeover", "library", "child-skill", "security-review", "prompt-entry"]);
 const SEARCH_PACK_LIMIT = 8;
 const SEARCH_SKILL_LIMIT = 12;
 
@@ -232,6 +240,9 @@ export function App() {
   // The snapshot is kept without its skillDelivery block; delivery state lives in one place only.
   const [snapshot, setSnapshot] = useState<LegacySnapshot | null>(null);
   const [delivery, setDelivery] = useState<SkillDeliveryState | null>(null);
+  /* The delivery-status listener outlives any one render. */
+  const deliveryRef = useRef(delivery);
+  deliveryRef.current = delivery;
   const [banner, setBanner] = useState<{ error: SkillHubError; scope: BannerScope } | null>(null);
   const [loading, setLoading] = useState(true);
   const [metadataAnalyzing, setMetadataAnalyzing] = useState(false);
@@ -247,21 +258,30 @@ export function App() {
   const [toast, setToast] = useState<{ message: string; tone: ToastTone } | null>(null);
   const [globalSearch, setGlobalSearch] = useState("");
   const [libraryFolderId, setLibraryFolderId] = useState("all");
+  const [promptPaletteOpen, setPromptPaletteOpen] = useState(false);
   const [importSheet, setImportSheet] = useState<{ text: string; autoProbe: boolean; nonce: number } | null>(null);
   const [detail, setDetail] = useState<{ key: string; tab: DrawerTab; nonce: number } | null>(null);
   const [reviewSourceId, setReviewSourceId] = useState("");
+  const [securityReviews, setSecurityReviews] = useState<SecurityReviewItem[]>([]);
+  const [reviewCenterOpen, setReviewCenterOpen] = useState(false);
   const [problemsOpen, setProblemsOpen] = useState(false);
   const [settingsFocus, setSettingsFocus] = useState("");
   const [onboardingDeferred, setOnboardingDeferred] = useState(false);
   const [mcpCount, setMcpCount] = useState<number | null>(null);
   const [appUpdate, setAppUpdate] = useState<AppUpdateState>(() => initialAppUpdateState());
   const [dashboardImmersive, setDashboardImmersive] = useState(false);
+  const [dismissedAgentCards, setDismissedAgentCards] = useState<string[]>(() => readDismissedAgentCards());
   const [confirmNode, askConfirm] = useConfirm();
   const backgrounded = useBackgrounded();
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const updateRef = useRef<Update | null>(null);
   const updateCheckInFlightRef = useRef<Promise<void> | null>(null);
   const updateInstallInFlightRef = useRef<Promise<void> | null>(null);
+  // True only while downloadAndInstall runs. Background re-checks (reconnect, window restore,
+  // retry timer) and a check that was already running when 安装 was clicked must not replace the
+  // Update the download uses or flip the panel back to "available" / a check error meanwhile.
+  // (updateInstallInFlightRef is not enough: the install's own fallback check runs under it.)
+  const updateDownloadActiveRef = useRef(false);
   const updateCheckStartedAtRef = useRef(0);
   const updateRetryTimerRef = useRef<number | null>(null);
   const initialUpdateTimerRef = useRef<number | null>(null);
@@ -348,6 +368,9 @@ export function App() {
 
   function changeHomeVisual(next: HomeVisual) {
     setHomeVisualState(next);
+    // 归纳 has no full-screen mode (and no 全屏 button to leave it), so switching to it from a
+    // full-screen 群岛/星图 brings the rail and the top bar back.
+    if (next === "summary") setDashboardImmersive(false);
     try { window.localStorage.setItem(HOME_VISUAL_STORAGE_KEY, next); } catch { /* session preference */ }
   }
 
@@ -377,6 +400,9 @@ export function App() {
   }
 
   function navigate(key: NavKey) {
+    // A Settings deep link (openSettings(section)) is used once: leaving Settings drops it, so a
+    // later plain visit opens at the top instead of scrolling to and flashing the old section.
+    if (key !== "settings") setSettingsFocus("");
     setActive(key);
     setProblemsOpen(false);
   }
@@ -469,6 +495,7 @@ export function App() {
   }
 
   async function checkForAppUpdate(silent = false) {
+    if (updateDownloadActiveRef.current) return;
     if (updateCheckInFlightRef.current) {
       if (!silent) toastMessage(t("update.checkInProgress"), "info");
       await updateCheckInFlightRef.current;
@@ -526,6 +553,11 @@ export function App() {
 
       try {
         const nextUpdate = await check({ headers: UPDATE_CHECK_HEADERS, timeout: 8_000 });
+        if (updateDownloadActiveRef.current) {
+          // 安装 was clicked while this check ran: the download owns updateRef and the panel.
+          if (nextUpdate) await nextUpdate.close().catch(() => undefined);
+          return;
+        }
         backgroundUpdateRetriesRef.current = 0;
         clearStoredUpdateDiagnostic();
         if (!nextUpdate) {
@@ -565,6 +597,8 @@ export function App() {
       }
     }
 
+    // A failed re-check says nothing about the download that is running meanwhile.
+    if (updateDownloadActiveRef.current) return;
     const checkedAt = new Date().toISOString();
     persistUpdateDiagnostic({ kind: lastFailure, stage: "check", checkedAt, appVersion: APP_VERSION });
     setAppUpdate({
@@ -616,6 +650,11 @@ export function App() {
     let downloaded = 0;
     let total = 0;
     const installStage: { current: UpdateFailureStage } = { current: "download" };
+    if (updateRetryTimerRef.current !== null) {
+      window.clearTimeout(updateRetryTimerRef.current);
+      updateRetryTimerRef.current = null;
+    }
+    updateDownloadActiveRef.current = true;
     setAppUpdate(current => ({ ...current, phase: "downloading", progress: 1 }));
     try {
       await nextUpdate.downloadAndInstall(event => {
@@ -647,6 +686,8 @@ export function App() {
         checkedAt
       }));
       toastMessage(t(stage === "install" ? "update.failure.install" : "update.errorToast"), "error");
+    } finally {
+      updateDownloadActiveRef.current = false;
     }
   }
 
@@ -670,7 +711,7 @@ export function App() {
   /* ---- backend bridges ---- */
 
   async function loadSnapshot(
-    mode: "indexed" | "refresh" | "scan" = "indexed",
+    mode: "startup" | "indexed" | "refresh" | "scan" = "indexed",
     options: { background?: boolean; quiet?: boolean; continueRun?: boolean } = {}
   ): Promise<LegacySnapshot | null> {
     if (!options.background) setLoading(true);
@@ -689,11 +730,13 @@ export function App() {
           : "load_indexed_snapshot";
       const result = mode === "refresh" && options.continueRun
         ? await invoke<LegacySnapshot>(command, { continueRun: true })
-        : await invoke<LegacySnapshot>(command);
+        : mode === "indexed" || mode === "startup"
+          ? await invoke<LegacySnapshot>(command, { startup: mode === "startup" })
+          : await invoke<LegacySnapshot>(command);
       applySnapshot(result, Boolean(options.background));
-      if (mode === "indexed") markAfterNextPaint("ai-skillhub-index-visible");
+      if (mode === "startup" || mode === "indexed") markAfterNextPaint("ai-skillhub-index-visible");
       clearBanner("index");
-      if (mode !== "indexed" && !options.quiet) toastMessage(t("toast.refreshDone"), "ok");
+      if (mode !== "indexed" && mode !== "startup" && !options.quiet) toastMessage(t("toast.refreshDone"), "ok");
       return result;
     } catch (error) {
       showError(error, "index");
@@ -712,6 +755,22 @@ export function App() {
     } catch (error) {
       // The last known state stays visible; the next job event retries.
       console.warn("Delivery state is unavailable; keeping the last known state.", messageFromError(error));
+    }
+    void refreshSecurityReviews();
+  }
+
+  async function refreshSecurityReviews() {
+    try {
+      const items = await skillApi.listSecurityReviews();
+      setSecurityReviews(items);
+      // The first scan of packs already in use is listed once, without asking anyone to
+      // go looking for it (the owner's decision of 2026-11-03); the entry stays on the page.
+      if (items.some(item => item.inGrace && item.status === "review") && !firstScanListShown()) {
+        rememberFirstScanListShown();
+        setReviewCenterOpen(true);
+      }
+    } catch (error) {
+      console.warn("Security reviews are unavailable.", messageFromError(error));
     }
   }
 
@@ -762,6 +821,21 @@ export function App() {
     if (status.phase === "failed" && status.error) showError(status.error, "delivery");
     else clearBanner("delivery");
     if (status.snapshotStale) void reloadLibraryQuietly();
+    announceHowChangesApply(status);
+  }
+
+  /* The tools only look at their skills at certain moments (Antigravity at startup). After
+     a change a person just made, say what it takes to see it instead of letting it look
+     like nothing happened. Jobs nobody asked for stay silent. */
+  function announceHowChangesApply(status: DeliveryJobStatus) {
+    if (status.phase !== "done" || !status.reasons.some(reason => PERSON_MADE_CHANGES.has(reason))) return;
+    const hints = status.agents
+      .filter(result => result.linked + result.removed > 0)
+      .map(result => deliveryRef.current?.agents.find(agent => agent.id === result.agentId))
+      .filter((agent): agent is SkillAgent => Boolean(agent))
+      .map(agentAfterSyncHint)
+      .filter(Boolean);
+    if (hints.length > 0) toastMessage(t("prompt.applied", { hints: hints.join(" · ") }), "ok");
   }
 
   async function reloadLibraryQuietly() {
@@ -851,6 +925,9 @@ export function App() {
       mergeAgents(result.agents);
       clearBanner("delivery");
       scheduleDeliveryRefresh(60);
+      // A tool turned off on purpose (with any tool sharing its folder) is not offered again
+      // by the home "发现 {tool}" tile.
+      if (!enabled) setDismissedAgentCards(current => dismissAgentCards(current, [agent.id, ...(agent.linkedAgentIds ?? [])]));
     } catch (error) {
       // Before the first-run choice, taking over a tool happens on the onboarding screen.
       if (normalizeSkillHubError(error).code === "ONBOARDING_REQUIRED") {
@@ -860,6 +937,27 @@ export function App() {
       }
       showError(error, "delivery");
     }
+  }
+
+  /** The home "发现 {tool}" tile reads like a notice, so it asks before writing into the tool's
+   *  folder (with the experimental warning where it applies) and offers 不再提示. */
+  async function confirmDiscoveredTakeover(agent: SkillAgent) {
+    const path = agent.skillsPath ? displayPath(agent.skillsPath) : "";
+    const ok = await askConfirm({
+      title: t("v33.takeoverOnTitle", { tool: agent.name }),
+      body: [
+        path ? t("v33.takeoverOnBody", { tool: agent.name, path }) : t("v33.takeoverOnBodyNoPath", { tool: agent.name }),
+        agent.experimental ? t("v33.experimentalShort") : ""
+      ].filter(Boolean).join(lang === "zh" ? "" : " "),
+      confirmLabel: t("v33.takeover"),
+      testId: "takeover-on-dialog",
+      aside: {
+        label: t("v33.discoverHide"),
+        testId: "home-discover-dismiss",
+        onSelect: () => setDismissedAgentCards(current => dismissAgentCards(current, [agent.id]))
+      }
+    });
+    if (ok) await setTakeover(agent, true);
   }
 
   async function setPaused(paused: boolean) {
@@ -907,7 +1005,8 @@ export function App() {
       return true;
     } catch (error) {
       const normalized = normalizeSkillHubError(error);
-      if (normalized.code === "SECURITY_REVIEW_REQUIRED") {
+      // A refused pack cannot be confirmed, but what was found is still worth reading.
+      if (normalized.code === "SECURITY_REVIEW_REQUIRED" || normalized.code === "SECURITY_BLOCKED") {
         setReviewSourceId(source.id);
         return false;
       }
@@ -1099,6 +1198,7 @@ export function App() {
       toastMessage(t("governance.toastRolledBack"), "ok");
       return true;
     } catch (error) {
+      await refreshSecurityReviews();
       showError(error, "other");
       toastMessage(t("governance.toastFailed"), "error");
       return false;
@@ -1402,6 +1502,7 @@ export function App() {
       }
       setOperation({ title: t("op.syncTitle"), detail: t("op.step3"), step: 1, total: 1, percent: 100 });
       scheduleDeliveryRefresh(200);
+      await refreshSecurityReviews();
       const runToast = sourceUpdateToast(refreshed.lastSyncSummary?.updateRun);
       if (runToast) {
         const stoppedEarly = updateRunStopRef.current && summarizeSourceUpdateRun(refreshed.lastSyncSummary?.updateRun).pending > 0;
@@ -1609,7 +1710,8 @@ export function App() {
         else navigate("library");
         break;
       case "open-settings":
-        openSettings();
+        // Only DELIVERY_PAUSED asks for this: open where the pause switch is, like the target icon does.
+        openSettings("sync");
         break;
       case "install-git":
         openSettings("updates");
@@ -1688,7 +1790,7 @@ export function App() {
     initialDeliveryInFlightRef.current = true;
     try {
       if (loadIndexed) {
-        const indexed = await loadSnapshot();
+        const indexed = await loadSnapshot("startup");
         if (!indexed || isCancelled()) return;
         if (!indexed.skillDelivery) await refreshDelivery();
       }
@@ -1825,11 +1927,16 @@ export function App() {
   /* Ctrl/⌘+K focuses search from any page (bug #10); Ctrl+V outside a field means "+ 添加". */
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return;
       if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "k") {
         if (document.querySelector("[data-overlay]")) return;
         event.preventDefault();
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
+      }
+      if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === "p") {
+        event.preventDefault();
+        if (!document.querySelector("[data-overlay]")) setPromptPaletteOpen(true);
       }
     };
     const onPaste = (event: ClipboardEvent) => {
@@ -2004,6 +2111,7 @@ export function App() {
               data-testid="global-search-input"
               onChange={event => setGlobalSearch(event.target.value)}
               onKeyDown={event => {
+                if (isImeComposing(event.nativeEvent)) return;
                 if (event.key === "Escape") {
                   setGlobalSearch("");
                   event.currentTarget.blur();
@@ -2021,6 +2129,16 @@ export function App() {
           <div className="topbar-actions">
             <LanguageSwitcher current={lang} onChange={changeLang} />
             <ThemeSwitcher current={theme} onChange={changeTheme} />
+            <button
+              aria-label={t("prompt.palette.button")}
+              className="icon-button"
+              data-testid="topbar-prompts"
+              onClick={() => setPromptPaletteOpen(true)}
+              title={t("prompt.palette.button")}
+              type="button"
+            >
+              <Icon name="copy" />
+            </button>
             <button
               aria-label={t("project.openGithub")}
               className="icon-button project-home-link"
@@ -2143,6 +2261,7 @@ export function App() {
               <Dashboard
                 counts={counts}
                 delivery={delivery}
+                dismissedAgentIds={dismissedAgentCards}
                 homeVisual={homeVisual}
                 immersive={dashboardImmersive}
                 loading={loading}
@@ -2165,7 +2284,11 @@ export function App() {
                 onOpenLibrary={() => openLibrary()}
                 onOpenMcp={() => navigate("connections")}
                 onOpenOnboarding={() => setOnboardingDeferred(false)}
-                onOpenProblems={() => setProblemsOpen(true)}
+                onOpenProblems={() => {
+                  // The 问题 list hangs under the top bar, which full screen hides: leave full screen first.
+                  setDashboardImmersive(false);
+                  setProblemsOpen(true);
+                }}
                 onOpenSkill={skill => {
                   const row = rows.find(item => item.skills.includes(skill) || item.ownedSkills.includes(skill));
                   if (row) openDetail(row.key);
@@ -2173,7 +2296,7 @@ export function App() {
                 onOpenSource={source => openDetail(source.id)}
                 onRefreshPopularity={() => void refreshSourcePopularity()}
                 onCopySkill={skill => void copySkillPrompt(skill, recordUsage)}
-                onTakeover={agent => void setTakeover(agent, true)}
+                onTakeover={agent => void confirmDiscoveredTakeover(agent)}
                 onToggleImmersive={() => setDashboardImmersive(value => !value)}
                 popularityRefreshing={popularityRefreshing}
                 sceneSuspended={backgrounded}
@@ -2222,7 +2345,10 @@ export function App() {
                 onUpdateFolder={(folderId, name, note, color) => runSkillFolderCommand(
                   "update_skill_folder", { folderId, name, note, color }, t("folders.updated")
                 )}
+                onOpenReviews={() => setReviewCenterOpen(true)}
                 paused={delivery?.paused ?? false}
+                reviewCount={securityReviews.length}
+                pendingUpdates={Object.fromEntries(securityReviews.filter(item => item.pendingUpdate).map(item => [item.sourceId, item.pendingKind]))}
                 rows={rows}
               />
             )}
@@ -2303,16 +2429,12 @@ export function App() {
           <span>{t("v33.tapePacks")} <strong data-testid="tape-pack-count">{counts.packs.toLocaleString()}</strong></span>
           <span className="atlas-event-mode">{runtimeAvailable ? t("atlas.desktopMode") : t("atlas.previewMode")}</span>
         </footer>
-
-        {toast && (
-          <div className={`toast tone-${toast.tone} is-visible`} role="status">
-            <Icon name={toast.tone === "error" ? "alert" : toast.tone === "ok" ? "sparkle" : "info"} />
-            <span>{toast.message}</span>
-          </div>
-        )}
       </section>
 
       <Suspense fallback={null}>
+        {promptPaletteOpen && (
+          <PromptPalette onClose={() => setPromptPaletteOpen(false)} onOpenSource={sourceId => openDetail(sourceId)} />
+        )}
         {importSheet && (
           <ImportSheet
             agents={delivery?.agents ?? []}
@@ -2382,15 +2504,34 @@ export function App() {
               if (ok) {
                 setReviewSourceId("");
                 toastMessage(t("v33.reviewEnabled", { name: reviewSource.name }), "ok");
+                void refreshSecurityReviews();
               }
             }}
             signals={snapshot?.sourceQualitySignals.find(item => item.sourceId === reviewSource.id) ?? null}
             source={reviewSource}
           />
         )}
+        {reviewCenterOpen && (
+          <SecurityReviewCenter
+            initial={securityReviews}
+            onChanged={items => {
+              setSecurityReviews(items);
+              scheduleDeliveryRefresh(400);
+            }}
+            onClose={() => setReviewCenterOpen(false)}
+          />
+        )}
       </Suspense>
       {confirmNode}
       <div id="app-overlay-root" />
+      {/* Outside the workspace (a stacking context in the atlas themes) and above drawers, sheets
+          and dialogs (styles.css .toast), so feedback for actions taken inside them stays visible. */}
+      {toast && (
+        <div className={`toast tone-${toast.tone} is-visible`} role="status">
+          <Icon name={toast.tone === "error" ? "alert" : toast.tone === "ok" ? "sparkle" : "info"} />
+          <span>{toast.message}</span>
+        </div>
+      )}
     </main>
   );
 }
@@ -2425,6 +2566,20 @@ function readFlag(key: string) {
     return window.localStorage.getItem(key) === "1";
   } catch {
     return false;
+  }
+}
+
+const FIRST_SCAN_LIST_SHOWN_KEY = "ai-skillhub-first-scan-list-shown";
+
+function firstScanListShown() {
+  return readFlag(FIRST_SCAN_LIST_SHOWN_KEY);
+}
+
+function rememberFirstScanListShown() {
+  try {
+    window.localStorage.setItem(FIRST_SCAN_LIST_SHOWN_KEY, "1");
+  } catch {
+    /* It may show once more; the list itself is safe to see again. */
   }
 }
 

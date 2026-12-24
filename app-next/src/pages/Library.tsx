@@ -6,7 +6,7 @@ import { type CSSProperties, type PointerEvent as ReactPointerEvent, useEffect, 
 import { Icon } from "../icons";
 import { getLang, t } from "../i18n";
 import { localizedSkillDescription } from "../localizedDescriptions";
-import { countSkills, rowFilterState, rowInFolder, type LibraryRow, type SkillCounts } from "../skillCounts";
+import { countSkills, rowCallName, rowFilterState, rowInFolder, sourceManualNote, type LibraryRow, type SkillCounts } from "../skillCounts";
 import { orderTargetsForRow, targetIconView } from "../deliveryView";
 import type { AgentId, LegacySnapshot, SkillAgent, SkillCard, SkillFolderCard, SkillTarget, TargetChange, TargetMutationResult } from "../types";
 import { copyTextToClipboard, displayCategoryName, isRouterHubSkill, skillInvocationName, stableSkillClientId } from "../appShared";
@@ -54,6 +54,7 @@ export function Library({
   onMoveSourceToFolder,
   onOpenDetail,
   onOpenLibraryFolder,
+  onOpenReviews,
   onReanalyze,
   onRepair,
   onSelectFolder,
@@ -64,6 +65,8 @@ export function Library({
   onTargetClick,
   onUpdateFolder,
   paused,
+  reviewCount,
+  pendingUpdates,
   rows
 }: {
   agents: SkillAgent[];
@@ -85,6 +88,7 @@ export function Library({
   onMoveSourceToFolder: (sourceId: string, folderId: string) => Promise<LegacySnapshot | null>;
   onOpenDetail: (key: string, tab?: "overview" | "versions" | "settings") => void;
   onOpenLibraryFolder: () => void;
+  onOpenReviews: () => void;
   onReanalyze: () => void;
   onRepair: () => void;
   onSelectFolder: (folderId: string) => void;
@@ -96,6 +100,8 @@ export function Library({
   onTargetClick: (row: LibraryRow, target: SkillTarget) => void;
   onUpdateFolder: (folderId: string, name: string, note: string, color: string) => Promise<LegacySnapshot | null>;
   paused: boolean;
+  reviewCount: number;
+  pendingUpdates: Record<string,string>;
   rows: LibraryRow[];
 }) {
   const [filter, setFilter] = useState<LibraryFilter>("all");
@@ -260,6 +266,11 @@ export function Library({
           </span>
         </div>
         <div className="lib-head-actions">
+          {reviewCount > 0 && (
+            <button className="secondary-action small" data-testid="library-reviews" onClick={onOpenReviews} type="button">
+              <Icon name="shield" /> {t("sec.entry", { count: reviewCount })}
+            </button>
+          )}
           <button className="primary-action small" onClick={onAdd} type="button"><Icon name="add" /> {t("v33.add")}</button>
           <MoreMenu
             items={[
@@ -412,10 +423,15 @@ export function Library({
                 <LibraryRowView
                   agents={agents}
                   expanded={expanded.has(item.row.key)}
+                  pendingUpdate={pendingUpdates[item.row.source?.id ?? ""] ?? ""}
+                  onReview={onOpenReviews}
                   key={item.key}
                   onCopy={onCopySkill}
                   onDragStart={startDrag}
-                  onEnable={() => item.row.source ? void onSetLibraryEnabled(item.row.source, true, false) : undefined}
+                  // A standalone skill has no pack: its own switch turns it back on.
+                  onEnable={() => item.row.source
+                    ? void onSetLibraryEnabled(item.row.source, true, false)
+                    : item.row.skill ? void onSetChildEnabled(item.row.skill, true) : undefined}
                   onMove={() => setFolderDialog({ mode: "move", row: item.row })}
                   onOpen={tab => onOpenDetail(item.row.key, tab)}
                   onRate={rating => item.row.source
@@ -592,18 +608,9 @@ export function rowName(row: LibraryRow) {
   return row.source?.name ?? row.skill?.name ?? row.key;
 }
 
-/** The skill whose invocation name the "复制调用名" action copies: the parent entry or the only skill. */
-export function rowEntrySkill(row: LibraryRow): SkillCard | null {
-  if (row.skill) return row.skill;
-  return row.ownedSkills.find(skill => isRouterHubSkill(skill)) ?? row.skills[0] ?? null;
-}
-
 /** The user's own note (not the auto summary): shown first so similar packs stay tell-apart-able. */
 export function rowNote(row: LibraryRow) {
-  if (row.source) {
-    const manual = (row.source.metadataOrigin ?? "").startsWith("manual");
-    return manual ? row.source.note.trim() : "";
-  }
+  if (row.source) return sourceManualNote(row.source);
   return row.skill?.note.trim() ?? "";
 }
 
@@ -615,6 +622,8 @@ function avatarHue(name: string) {
 
 function LibraryRowView({
   agents,
+  onReview,
+  pendingUpdate,
   expanded,
   onCopy,
   onDragStart,
@@ -629,6 +638,8 @@ function LibraryRowView({
   selected
 }: {
   agents: SkillAgent[];
+  onReview: () => void;
+  pendingUpdate: string;
   expanded: boolean;
   onCopy: (skill: SkillCard) => void;
   onDragStart: (event: ReactPointerEvent, kind: DragState["kind"], id: string, label: string) => void;
@@ -644,9 +655,8 @@ function LibraryRowView({
 }) {
   const name = rowName(row);
   const state = rowFilterState(row);
-  const entry = rowEntrySkill(row);
   const note = rowNote(row);
-  const callName = entry ? skillInvocationName(entry) : "";
+  const callName = rowCallName(row);
   const targets = orderTargetsForRow(row.targets, agents);
   const shown = targets.slice(0, MAX_ICONS);
   const hidden = targets.length - shown.length;
@@ -728,6 +738,7 @@ function LibraryRowView({
         </span>
       </div>
       <span className="lib-badges">
+        {pendingUpdate && <button className="chip chip-action" type="button" onClick={onReview}>{t(pendingUpdate === "rollback" ? "sec.pendingRollback" : "sec.pendingUpdate")}</button>}
         {row.kind === "prompt" ? (
           <button className="chip chip-prompt chip-action-prompt" data-testid={`library-row-prompt-${row.key}`} onClick={() => onOpen("overview")} title={t("lib.promptNotSkill")} type="button">{t("v33.promptChip")}</button>
         ) : row.kind === "empty" ? (
@@ -746,7 +757,7 @@ function LibraryRowView({
             // 待确认安全 opens the risks first; 已停用 turns the pack back on here (the backend
             // scans a pack that has no recorded scan and asks for a review if it needs one).
             onClick={() => (row.unit?.libraryOnlyReason === "security-review" ? onOpen("overview") : onEnable())}
-            title={row.unit.libraryOnlyReason === "security-review" ? t("v33.reviewAndEnable") : t("v33.packOffHint")}
+            title={row.unit.libraryOnlyReason === "security-review" ? t("v33.reviewAndEnable") : t(row.source ? "v33.packOffHint" : "v33.skillOffHint")}
             type="button"
           >
             {row.unit.libraryOnlyReason === "security-review" ? t("v33.packNeedsReview") : t("v33.packOff")}

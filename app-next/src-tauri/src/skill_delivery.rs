@@ -86,7 +86,7 @@ pub(crate) const AGENT_SPECS: &[AgentSpec] = &[
         vendor: "Google",
         deliverable: true,
         experimental: false,
-        after_sync_hint: "重新打开 Antigravity 后生效",
+        after_sync_hint: "完全退出并重新打开 Antigravity 后生效，新开对话不会刷新",
         unsupported_reason: "",
     },
     AgentSpec {
@@ -207,6 +207,20 @@ pub(crate) fn experimental_reason(spec: &AgentSpec) -> String {
     }
 }
 
+/// A tool whose scanner skips directory links and that has a folder of its own: it
+/// gets real entries like the shared Coze/Codex folder (tested against Antigravity
+/// 2.28.2, where a link in the folder was not listed and a real folder was).
+pub(crate) const REAL_ENTRY_AGENT: &str = "antigravity";
+
+/// The entries are in place but the tool's own config could not be updated, so it
+/// cannot see them. Not a failed delivery, but the user has to hear about it.
+pub(crate) const CONFIG_NOT_UPDATED: &str = "AGENT_CONFIG_NOT_UPDATED";
+
+/// Whether this tool's entries are real folders rather than links.
+fn holds_real_entries(evidence: &Evidence, agent: &str) -> bool {
+    agent == REAL_ENTRY_AGENT || (evidence.real_shared && matches!(agent, "codex" | "coze"))
+}
+
 /// Codex and Coze share `~/.agents/skills` while Coze's shared mode is active
 /// (I-9): their takeover switches and per-pack targets are one group.
 pub(crate) fn agent_group(agent_id: &str, real_shared: bool) -> Vec<&'static str> {
@@ -224,6 +238,28 @@ pub(crate) fn linked_agent_ids(agent_id: &str, real_shared: bool) -> Vec<String>
         .filter(|id| *id != agent_id)
         .map(str::to_string)
         .collect()
+}
+
+/// The agent whose takeover and target rows decide for `agent_id`. In shared
+/// mode the shared plan reads Codex's rows for the whole group (I-9), so Coze
+/// reads them too: a Coze row written before shared mode began (Coze installed
+/// after Codex was taken over) can never disagree with the shared folder.
+pub(crate) fn group_row_agent(agent_id: &'static str, real_shared: bool) -> &'static str {
+    if real_shared && agent_id == "coze" {
+        "codex"
+    } else {
+        agent_id
+    }
+}
+
+/// Shared mode with another group member installed: that member owns the
+/// shared folder, so what `agent_id` finds there are its live entries, not
+/// leftovers of `agent_id`.
+pub(crate) fn shared_partner_installed(evidence: &Evidence, agent_id: &str) -> bool {
+    evidence.real_shared
+        && agent_group(agent_id, true)
+            .iter()
+            .any(|member| *member != agent_id && evidence.installed(member))
 }
 
 // ---------------------------------------------------------------------------
@@ -285,7 +321,7 @@ pub(crate) fn ensure_schema(connection: &Connection) -> Result<(), String> {
             )
             .map_err(|error| format!("Cannot add security review column: {error}"))?;
     }
-    Ok(())
+    crate::source_governance::ensure_security_evidence_schema(connection)
 }
 
 pub(crate) fn read_pref(connection: &Connection, key: &str) -> Result<Option<String>, String> {
@@ -438,18 +474,32 @@ pub(crate) fn read_targets(
     Ok(map)
 }
 
+/// Whether the scan row `ss` lets its pack reach the AI tools (I-5). A positive
+/// list, so a missing row or an unknown status holds the pack: it passed, or it
+/// was reviewed, or it is on the one-time first-scan list. `blocked` and
+/// `scan-failed` can never be confirmed.
+macro_rules! security_allows_delivery_sql {
+    () => {
+        "(ss.scan_status IN ('passed', 'clean', 'noted')
+          OR (ss.scan_status = 'review' AND COALESCE(ss.review_confirmed_at, '') <> '')
+          OR (ss.scan_status IN ('review', 'not-scanned') AND COALESCE(ss.first_scan_grace, 0) = 1))"
+    };
+}
+
 /// SQL definition of a library-enabled unit (§3.1) that needs no filesystem
 /// access: an enabled pack that is not waiting for a security review and has
 /// at least one enabled skill, or an enabled standalone skill.
-const LIBRARY_ENABLED_UNITS_SQL: &str = "
+const LIBRARY_ENABLED_UNITS_SQL: &str = concat!(
+    "
     SELECT s.id AS unit_id
     FROM sources s
     LEFT JOIN source_overrides so ON so.source_id = s.id
     LEFT JOIN source_security_state ss ON ss.source_id = s.id
     WHERE COALESCE(so.enabled, s.enabled, 1) = 1
       AND s.name <> 'AI-SkillHub-local-routers'
-      AND (ss.scan_status IS NULL OR ss.scan_status NOT IN ('review', 'blocked')
-           OR COALESCE(ss.review_confirmed_at, '') <> '')
+      AND ",
+    security_allows_delivery_sql!(),
+    "
       AND EXISTS (
         SELECT 1 FROM skills k LEFT JOIN skill_overrides ko ON ko.skill_id = k.id
         WHERE k.source_id = s.id AND COALESCE(ko.enabled, k.enabled, 1) = 1)
@@ -459,7 +509,15 @@ const LIBRARY_ENABLED_UNITS_SQL: &str = "
     LEFT JOIN skill_overrides ko ON ko.skill_id = k.id
     WHERE (k.source_id IS NULL OR k.source_id = '')
       AND COALESCE(k.is_router_hub, 0) = 0
-      AND COALESCE(ko.enabled, k.enabled, 1) = 1";
+      AND COALESCE(ko.enabled, k.enabled, 1) = 1"
+);
+
+/// Packs the delivery gate holds back: they have a scan row that does not allow
+/// delivery. (A pack with no row at all has not been scanned yet.)
+pub(crate) const SECURITY_HELD_SOURCES_SQL: &str = concat!(
+    "SELECT ss.source_id FROM source_security_state ss WHERE NOT ",
+    security_allows_delivery_sql!()
+);
 
 /// §2.4 default materialization: a library-enabled unit with zero rows gets a
 /// desired row for every taken-over tool that auto-adds new packs. Existing
@@ -491,6 +549,25 @@ pub(crate) fn materialize_defaults(connection: &Connection) -> Result<usize, Str
     connection
         .execute(&sql, params![now])
         .map_err(|error| format!("Cannot materialize default targets: {error}"))
+}
+
+/// Shared mode (I-9): Coze's target rows become a copy of Codex's, so a Coze
+/// that joins an already taken-over Codex keeps the packs chosen for Codex.
+fn mirror_codex_targets_to_coze(connection: &Connection) -> Result<usize, String> {
+    connection
+        .execute(
+            "INSERT INTO agent_skill_targets
+                (source_id, agent_id, enabled, origin, status, updated_at)
+             SELECT source_id, 'coze', enabled, origin, 'pending', ?1
+             FROM agent_skill_targets WHERE agent_id = 'codex'
+             ON CONFLICT(source_id, agent_id) DO UPDATE SET
+                enabled = excluded.enabled,
+                origin = excluded.origin,
+                updated_at = excluded.updated_at
+             WHERE agent_skill_targets.enabled <> excluded.enabled",
+            params![unix_timestamp_string()],
+        )
+        .map_err(|error| format!("Cannot copy Codex targets to Coze: {error}"))
 }
 
 /// Fill rows for a tool whose takeover just went from 0 to 1 (§2.4).
@@ -637,7 +714,9 @@ fn folder_has_skillhub_entry(folder: &Path, active_root: &Path) -> bool {
     entries.flatten().take(4096).any(|entry| {
         let path = entry.path();
         if external_skills::is_link(&path) {
-            delivery_link_target(&path).is_some_and(|target| path_is_under(&target, active_root))
+            delivery_link_target(&path).is_some_and(|target| {
+                super::delivery_paths_equal(&target, &active_root.join(entry.file_name()))
+            })
         } else {
             shared_skill_catalog::is_managed_entry(&path)
         }
@@ -856,17 +935,18 @@ struct SkillRow {
 
 fn read_unit_sources(connection: &Connection) -> Result<Vec<SourceRow>, String> {
     let mut statement = connection
-        .prepare(
+        .prepare(concat!(
             "SELECT s.id, s.name, COALESCE(s.local_path, ''),
                     COALESCE(NULLIF(so.source_type, ''), s.source_type),
                     COALESCE(so.enabled, s.enabled, 1),
-                    CASE WHEN ss.scan_status IN ('review', 'blocked')
-                          AND COALESCE(ss.review_confirmed_at, '') = '' THEN 1 ELSE 0 END
+                    CASE WHEN ",
+            security_allows_delivery_sql!(),
+            " THEN 0 ELSE 1 END
              FROM sources s
              LEFT JOIN source_overrides so ON so.source_id = s.id
              LEFT JOIN source_security_state ss ON ss.source_id = s.id
-             ORDER BY lower(s.name), s.id",
-        )
+             ORDER BY lower(s.name), s.id"
+        ))
         .map_err(|error| format!("Cannot prepare unit sources: {error}"))?;
     let rows = statement
         .query_map([], |row| {
@@ -882,6 +962,39 @@ fn read_unit_sources(connection: &Connection) -> Result<Vec<SourceRow>, String> 
         .map_err(|error| format!("Cannot read unit sources: {error}"))?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("Cannot decode unit sources: {error}"))
+}
+
+/// A launcher from before 3.3.2: a pack of its own that opens a Prompt source. It carries
+/// no content to scan, so it answers to that source's review.
+const PROMPT_LAUNCHER_MARKER: &str = ".skillhub-prompt-launcher.json";
+
+fn launcher_original(local_path: &str) -> Option<String> {
+    let path = Path::new(local_path);
+    if !path
+        .file_name()?
+        .to_string_lossy()
+        .starts_with(crate::prompt_items::ENTRY_PREFIX)
+    {
+        return None;
+    }
+    let marker = crate::read_json(&path.join(PROMPT_LAUNCHER_MARKER))?;
+    marker.get("sourceId")?.as_str().map(str::to_string)
+}
+
+fn hold_launchers_with_their_source(sources: &mut [SourceRow]) {
+    let held = sources
+        .iter()
+        .filter(|source| source.flagged)
+        .map(|source| source.id.clone())
+        .collect::<BTreeSet<_>>();
+    if held.is_empty() {
+        return;
+    }
+    for source in sources.iter_mut() {
+        if launcher_original(&source.local_path).is_some_and(|original| held.contains(&original)) {
+            source.flagged = true;
+        }
+    }
 }
 
 fn read_unit_skills(connection: &Connection) -> Result<Vec<SkillRow>, String> {
@@ -1025,7 +1138,8 @@ pub(crate) fn read_delivery_units_at(
         .iter()
         .map(|name| name.to_lowercase())
         .collect::<BTreeSet<_>>();
-    let sources = read_unit_sources(connection)?;
+    let mut sources = read_unit_sources(connection)?;
+    hold_launchers_with_their_source(&mut sources);
     let skills = read_unit_skills(connection)?;
     let mut skills_by_source: HashMap<&str, Vec<&SkillRow>> = HashMap::new();
     for skill in &skills {
@@ -1215,16 +1329,19 @@ pub(crate) fn unit_library_reason(
     }
     let row = connection
         .query_row(
-            "SELECT COALESCE(so.enabled, s.enabled, 1),
-                    CASE WHEN ss.scan_status IN ('review', 'blocked')
-                          AND COALESCE(ss.review_confirmed_at, '') = '' THEN 1 ELSE 0 END,
+            concat!(
+                "SELECT COALESCE(so.enabled, s.enabled, 1),
+                    CASE WHEN ",
+                security_allows_delivery_sql!(),
+                " THEN 0 ELSE 1 END,
                     (SELECT COUNT(*) FROM skills k WHERE k.source_id = s.id),
                     (SELECT COUNT(*) FROM skills k LEFT JOIN skill_overrides ko ON ko.skill_id = k.id
                       WHERE k.source_id = s.id AND COALESCE(ko.enabled, k.enabled, 1) = 1)
              FROM sources s
              LEFT JOIN source_overrides so ON so.source_id = s.id
              LEFT JOIN source_security_state ss ON ss.source_id = s.id
-             WHERE s.id = ?1",
+             WHERE s.id = ?1"
+            ),
             params![unit_id],
             |row| {
                 Ok((
@@ -1257,6 +1374,9 @@ pub(crate) enum RecipientAction {
     Deliver,
     Release,
     Skip,
+    /// An uninstalled tool that is still taken over: remove only the named
+    /// SkillHub entries the user asked to remove; never create or deliver.
+    Prune,
 }
 
 impl RecipientAction {
@@ -1265,6 +1385,7 @@ impl RecipientAction {
             Self::Deliver => "deliver",
             Self::Release => "release",
             Self::Skip => "skip",
+            Self::Prune => "prune",
         }
     }
 }
@@ -1289,6 +1410,10 @@ pub(crate) struct SharedPlan {
     pub path: PathBuf,
     pub action: Option<RecipientAction>,
     pub names: Vec<String>,
+    /// Codex and Coze both uninstalled but still taken over: the SkillHub
+    /// entries the user removed, which Rust deletes (`prune_shared`). Kept out
+    /// of `names`, which PowerShell reads as the entries the folder holds.
+    pub prune: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1297,6 +1422,7 @@ pub(crate) struct TargetsPlan {
     pub recipients: Vec<RecipientPlan>,
     pub shared: Option<SharedPlan>,
     pub real_shared: bool,
+    pub recorded_links: BTreeMap<String, BTreeMap<String, PathBuf>>,
 }
 
 /// Deliverable-tool evidence derived from the recipient states.
@@ -1391,6 +1517,27 @@ pub(crate) fn names_for_agent(
     names
 }
 
+/// Entries of the units whose pair with `agent_id` the user turned off.
+fn names_removed_for_agent(
+    agent_id: &str,
+    units: &[UnitInfo],
+    targets: &BTreeMap<(String, String), TargetRow>,
+) -> Vec<String> {
+    let mut names = units
+        .iter()
+        .filter(|unit| {
+            targets
+                .get(&(unit.unit_id.clone(), agent_id.to_string()))
+                .is_some_and(|row| !row.enabled)
+        })
+        .flat_map(|unit| unit.entries.iter().cloned())
+        .filter(|entry| !entry.trim().is_empty())
+        .collect::<Vec<_>>();
+    names.sort_by_key(|name| name.to_lowercase());
+    names.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+    names
+}
+
 pub(crate) fn compute_targets_plan(
     union: &[String],
     units: &[UnitInfo],
@@ -1412,18 +1559,31 @@ pub(crate) fn compute_targets_plan(
         let Some(path) = evidence.path(agent) else {
             continue;
         };
-        let action = action_for(agent);
+        let mut action = action_for(agent);
+        // Uninstalled but still taken over: leftover entries the user removed are
+        // pruned (only those); everything else in the folder is left alone.
+        let prune = if action == RecipientAction::Skip
+            && takeover_enabled(takeover, agent)
+            && path.is_dir()
+        {
+            names_removed_for_agent(agent, units, targets)
+        } else {
+            Vec::new()
+        };
+        if !prune.is_empty() {
+            action = RecipientAction::Prune;
+        }
         recipients.push(RecipientPlan {
             id: agent,
             agent_id: agent,
             action,
             path: path.clone(),
-            names: if action == RecipientAction::Deliver {
-                names_for_agent(agent, units, targets, union)
-            } else {
-                Vec::new()
+            names: match action {
+                RecipientAction::Deliver => names_for_agent(agent, units, targets, union),
+                RecipientAction::Prune => prune,
+                _ => Vec::new(),
             },
-            shared: false,
+            shared: agent == REAL_ENTRY_AGENT,
             link_root: None,
         });
     }
@@ -1468,8 +1628,8 @@ pub(crate) fn compute_targets_plan(
         });
     }
     if let Some(legacy) = &evidence.codex_legacy {
-        let action = if evidence.real_shared && !evidence.installed("codex") {
-            RecipientAction::Skip
+        let action = if !evidence.installed("codex") {
+            RecipientAction::Release
         } else {
             codex_action
         };
@@ -1491,12 +1651,45 @@ pub(crate) fn compute_targets_plan(
             },
         });
     }
-    let shared = evidence.real_shared.then(|| SharedPlan {
-        path: shared_path.unwrap_or_default(),
-        action: Some(codex_action),
-        names: codex_names,
+    let shared = evidence.real_shared.then(|| {
+        let path = shared_path.unwrap_or_default();
+        let prune = if codex_action == RecipientAction::Skip
+            && takeover_enabled(takeover, "codex")
+            && path.is_dir()
+        {
+            names_removed_for_agent("codex", units, targets)
+        } else {
+            Vec::new()
+        };
+        SharedPlan {
+            path,
+            action: Some(codex_action),
+            names: codex_names,
+            prune,
+        }
     });
+    let mut recorded_links: BTreeMap<String, BTreeMap<String, PathBuf>> = BTreeMap::new();
+    for row in targets
+        .values()
+        .filter(|row| row.mode == "link" && row.status == "synced" && !row.verified_at.is_empty())
+    {
+        if !row.entry_name.eq_ignore_ascii_case(
+            Path::new(&row.target_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default(),
+        ) {
+            recorded_links
+                .entry(row.agent_id.clone())
+                .or_default()
+                .insert(
+                    row.entry_name.to_lowercase(),
+                    PathBuf::from(super::strip_extended_length_prefix(&row.target_path)),
+                );
+        }
+    }
     TargetsPlan {
+        recorded_links,
         union: union.to_vec(),
         recipients,
         shared,
@@ -1525,6 +1718,10 @@ pub(crate) fn validate_targets_plan(plan: &TargetsPlan) -> Result<(), SkillHubEr
         if !KNOWN_RECIPIENT_IDS.contains(&recipient.id) {
             return Err(SkillHubError::code("DELIVERY_POLICY_INVALID")
                 .with_detail(format!("unknown recipient {}", recipient.id)));
+        }
+        // Prune names only ever remove SkillHub's own links; they need not be delivered.
+        if recipient.action == RecipientAction::Prune {
+            continue;
         }
         if let Some(name) = recipient
             .names
@@ -1575,6 +1772,8 @@ struct TargetsFileShared<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TargetsFileRecipient {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recorded_links: Option<BTreeMap<String, PathBuf>>,
     id: String,
     action: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1597,6 +1796,7 @@ pub(crate) fn targets_file_json(
         .map(|recipient| {
             if recipient.action == RecipientAction::Skip {
                 return TargetsFileRecipient {
+                    recorded_links: None,
                     id: recipient.id.to_string(),
                     action: "skip",
                     path: None,
@@ -1606,6 +1806,7 @@ pub(crate) fn targets_file_json(
                 };
             }
             TargetsFileRecipient {
+                recorded_links: plan.recorded_links.get(recipient.id).cloned(),
                 id: recipient.id.to_string(),
                 action: recipient.action.as_str(),
                 path: Some(recipient.path.display().to_string()),
@@ -1687,6 +1888,9 @@ pub(crate) fn fingerprint_lines(
             shared.action.map(RecipientAction::as_str).unwrap_or("none"),
             shared.names.join("|")
         ));
+        if !shared.prune.is_empty() {
+            lines.push(format!("shared-prune:{}", shared.prune.join("|")));
+        }
     }
     lines
 }
@@ -1827,7 +2031,7 @@ pub(crate) fn result_from_shared(
             result.errors = report.skipped.len();
             result.outcome = match action {
                 RecipientAction::Release => "released",
-                RecipientAction::Skip => "skipped",
+                RecipientAction::Skip | RecipientAction::Prune => "skipped",
                 RecipientAction::Deliver if result.conflicts + result.errors > 0 => "partial",
                 RecipientAction::Deliver => "ok",
             }
@@ -1937,7 +2141,7 @@ fn manifest_hash(dir: &Path) -> String {
 }
 
 /// Inspects `<recipient>/<entry>` without following anything that is not ours.
-/// `link_roots`: a reparse point whose target is under one of these is ours.
+/// A managed link points to its same-name entry in one of the link roots.
 /// `managed_dirs`: real wrapper directories (`is_managed_entry`) are ours.
 pub(crate) fn inspect_entry(
     recipient_root: &Path,
@@ -1953,7 +2157,10 @@ pub(crate) fn inspect_entry(
     let original_hash = || manifest_hash(original_dir);
     if external_skills::is_link(&path) {
         let target = delivery_link_target(&path).unwrap_or_default();
-        if link_roots.iter().any(|root| path_is_under(&target, root)) {
+        if link_roots
+            .iter()
+            .any(|root| super::delivery_paths_equal(&target, &root.join(entry)))
+        {
             return DiskState::Ours {
                 manifest_ok: manifest_name_and_description(
                     &fs::read_to_string(path.join("SKILL.md")).unwrap_or_default(),
@@ -2106,7 +2313,7 @@ pub(crate) fn read_back_at(
         let Some(path) = evidence.path(agent) else {
             continue;
         };
-        let shared_mode = evidence.real_shared && matches!(*agent, "codex" | "coze");
+        let shared_mode = holds_real_entries(evidence, agent);
         let link_roots = vec![active_root.clone()];
         let mode = if shared_mode { "shared-real" } else { "link" };
         for unit in units {
@@ -2450,15 +2657,23 @@ pub(crate) fn build_state(
         if !evidence.can_deliver(agent) {
             continue;
         }
-        let agent_takeover = takeover.get(*agent);
+        let installed = evidence.installed(agent);
+        // Shared mode, this member uninstalled but its partner still installed: the
+        // entries in the shared folder are the partner's, not this member's leftovers.
+        // Its pairs drop out like those of any uninstalled tool; as orphans, removing
+        // them would strip the packs from the installed partner.
+        if !installed && shared_partner_installed(evidence, agent) {
+            continue;
+        }
+        let row_agent = group_row_agent(agent, evidence.real_shared);
+        let agent_takeover = takeover.get(row_agent);
         let takeover_on = agent_takeover.is_some_and(|row| row.enabled);
         let takeover_changed = agent_takeover
             .map(|row| row.updated_at.as_str())
             .unwrap_or("");
-        let installed = evidence.installed(agent);
         // A prompt-only pack has no entry and therefore no icon row.
         for unit in inputs.units.iter().filter(|unit| !unit.entries.is_empty()) {
-            let key = (unit.unit_id.clone(), agent.to_string());
+            let key = (unit.unit_id.clone(), row_agent.to_string());
             let row = targets_db.get(&key);
             let cached = cached_pair(&unit.unit_id, agent);
             let disk = match (&cached, row) {
@@ -2467,6 +2682,13 @@ pub(crate) fn build_state(
                 (None, None) => DiskState::Absent,
             };
             if !takeover_on && !disk.is_ours() {
+                continue;
+            }
+            // An AI tool that was uninstalled is simply not there any more: its pairs drop
+            // out of the state (no red icon on every skill, no wall of problems). Takeover
+            // stays on, so a reinstall resumes delivery by itself. Entries SkillHub left in
+            // its folder still show, as orphans to clean up.
+            if !installed && !disk.is_ours() {
                 continue;
             }
             let desired = match row {
@@ -2511,7 +2733,7 @@ pub(crate) fn build_state(
                 DiskState::Absent => (String::new(), String::new(), None),
             };
             let mode = if disk.is_ours() {
-                if evidence.real_shared && matches!(*agent, "codex" | "coze") {
+                if holds_real_entries(evidence, agent) {
                     "shared-real"
                 } else {
                     "link"
@@ -2574,7 +2796,9 @@ pub(crate) fn build_state(
         });
     }
     for (agent, row) in &takeover {
-        if row.last_outcome == "failed" && row.enabled {
+        if (row.last_outcome == "failed" || row.last_error_code == CONFIG_NOT_UPDATED)
+            && row.enabled
+        {
             problems.push(DeliveryProblem {
                 id: format!("agent:{agent}"),
                 code: if row.last_error_code.is_empty() {
@@ -2648,8 +2872,11 @@ pub(crate) fn build_agents(
             } else {
                 inputs.detected_unsupported.contains(spec.id)
             };
-            let takeover_on = can_deliver && takeover_enabled(takeover, spec.id);
-            let status_word = if takeover_on {
+            let takeover_on = can_deliver
+                && takeover_enabled(takeover, group_row_agent(spec.id, evidence.real_shared));
+            // An uninstalled tool reads as not installed even with takeover on; the
+            // takeover flag stays so the page can say delivery resumes on reinstall.
+            let status_word = if takeover_on && installed {
                 "taken-over"
             } else if can_deliver && installed {
                 "available"
@@ -2695,7 +2922,9 @@ pub(crate) fn build_agents(
             let failed = last_result
                 .as_ref()
                 .is_some_and(|result| result.outcome == "failed");
-            let health = if !takeover_on {
+            let health = if !takeover_on || (!installed && problems == 0) {
+                // Uninstalled while taken over: dormant, not a problem (see build_state),
+                // unless SkillHub entries were left behind in its folder (orphans).
                 "off"
             } else if busy {
                 "busy"
@@ -2860,6 +3089,16 @@ pub(crate) fn apply_target_change(
         );
         return Ok(());
     }
+    // The group write below would also change the installed partner's row, and a
+    // removal through an uninstalled member (a stale orphan icon, 移除残留入口)
+    // would strip the pack from the tool that is still installed.
+    if !evidence.installed(spec.id) && shared_partner_installed(evidence, spec.id) {
+        reject(
+            mutation,
+            SkillHubError::code("AGENT_NOT_INSTALLED").with_agent(spec.id),
+        );
+        return Ok(());
+    }
     if !unit_exists(connection, &change.unit_id)? {
         reject(
             mutation,
@@ -2868,7 +3107,7 @@ pub(crate) fn apply_target_change(
         return Ok(());
     }
     if change.enabled {
-        if !takeover_enabled(takeover, spec.id) {
+        if !takeover_enabled(takeover, group_row_agent(spec.id, evidence.real_shared)) {
             reject(
                 mutation,
                 SkillHubError::code("AGENT_NOT_TAKEN_OVER")
@@ -2941,7 +3180,21 @@ pub(crate) fn apply_takeover(
         }
     }
     let created = if enabled && fill_targets && !switched_on.is_empty() {
-        fill_targets_for_agents(&transaction, &switched_on).map_err(SkillHubError::from)?
+        // Shared mode: Coze takes Codex's rows instead of a default fill, which would
+        // turn on packs the user turned off for Codex and that the shared plan
+        // (Codex's rows) never delivers.
+        let mirror = evidence.real_shared && switched_on.contains(&"coze");
+        let fill = switched_on
+            .iter()
+            .copied()
+            .filter(|agent| !(mirror && *agent == "coze"))
+            .collect::<Vec<_>>();
+        let mut created =
+            fill_targets_for_agents(&transaction, &fill).map_err(SkillHubError::from)?;
+        if mirror {
+            created += mirror_codex_targets_to_coze(&transaction).map_err(SkillHubError::from)?;
+        }
+        created
     } else {
         0
     };
@@ -2980,12 +3233,7 @@ pub(crate) fn set_source_library_enabled_rows(
         )
         .map_err(|error| format!("Cannot save pack state: {error}"))?;
     if enabled && review_confirmed {
-        connection
-            .execute(
-                "UPDATE source_security_state SET review_confirmed_at = ?2 WHERE source_id = ?1",
-                params![source_id, now],
-            )
-            .map_err(|error| format!("Cannot record security review: {error}"))?;
+        crate::source_governance::confirm_security_reviews(connection, &[source_id.to_string()])?;
     }
     Ok(())
 }
@@ -2997,10 +3245,12 @@ pub(crate) fn pending_security_review(
 ) -> Result<Option<(String, String)>, String> {
     connection
         .query_row(
-            "SELECT scan_status, high_findings, medium_findings, scanned_files
-             FROM source_security_state
-             WHERE source_id = ?1 AND scan_status IN ('review', 'blocked')
-               AND COALESCE(review_confirmed_at, '') = ''",
+            concat!(
+                "SELECT ss.scan_status, ss.high_findings, ss.medium_findings, ss.scanned_files
+             FROM source_security_state ss
+             WHERE ss.source_id = ?1 AND NOT ",
+                security_allows_delivery_sql!()
+            ),
             params![source_id],
             |row| {
                 Ok((
@@ -3146,6 +3396,15 @@ mod tests {
                 params![id, i64::from(enabled)],
             )
             .unwrap();
+        // Scanned and clean unless a test says otherwise: without a row a pack
+        // is not delivered at all.
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO source_security_state (source_id, scan_status)
+                 VALUES (?1, 'passed')",
+                params![id],
+            )
+            .unwrap();
     }
 
     fn add_skill(connection: &Connection, id: &str, source: &str) {
@@ -3248,7 +3507,7 @@ mod tests {
             .execute_batch(
                 "INSERT INTO source_overrides (source_id, enabled, updated_at)
                     VALUES ('pack-library-only', 0, '1');
-                 INSERT INTO source_security_state (source_id, scan_status)
+                 INSERT OR REPLACE INTO source_security_state (source_id, scan_status)
                     VALUES ('pack-enabled-flagged', 'review'), ('pack-library-only', 'review');",
             )
             .unwrap();
@@ -3271,6 +3530,40 @@ mod tests {
         let mut connection = memory_db();
         let report = migrate_v33_delivery_state(&mut connection, &BTreeSet::new(), "abc").unwrap();
         assert_eq!(report.onboarding, "completed");
+    }
+
+    #[test]
+    fn an_old_launcher_answers_to_the_review_of_its_prompt_source() {
+        let folder = std::env::temp_dir().join(format!("prompt-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join(PROMPT_LAUNCHER_MARKER),
+            serde_json::json!({ "sourceId": "the-prompts" }).to_string(),
+        )
+        .unwrap();
+        let row = |id: &str, local_path: &str, flagged| SourceRow {
+            id: id.to_string(),
+            name: id.to_string(),
+            local_path: local_path.to_string(),
+            source_type: String::new(),
+            enabled: true,
+            flagged,
+        };
+        let launcher = folder.display().to_string();
+        let mut sources = vec![
+            row("launcher", &launcher, false),
+            row("the-prompts", "", true),
+        ];
+        hold_launchers_with_their_source(&mut sources);
+        assert!(sources[0].flagged, "held with its source");
+
+        let mut sources = vec![
+            row("launcher", &launcher, false),
+            row("the-prompts", "", false),
+        ];
+        hold_launchers_with_their_source(&mut sources);
+        assert!(!sources[0].flagged, "free with its source");
+        let _ = fs::remove_dir_all(&folder);
     }
 
     #[test]
@@ -3325,7 +3618,7 @@ mod tests {
         add_skill(&connection, "f1", "pack-flagged");
         connection
             .execute(
-                "INSERT INTO source_security_state (source_id, scan_status) VALUES ('pack-flagged', 'review')",
+                "INSERT OR REPLACE INTO source_security_state (source_id, scan_status) VALUES ('pack-flagged', 'review')",
                 [],
             )
             .unwrap();
@@ -3521,6 +3814,168 @@ mod tests {
     }
 
     #[test]
+    fn only_verified_link_records_authorize_old_names_for_their_recipient() {
+        let (key, mut old) = row("pack", "claude", true);
+        old.entry_name = "former".into();
+        old.target_path = "C:/active/current".into();
+        old.mode = "link".into();
+        old.status = "synced".into();
+        old.verified_at = "1".into();
+        let mut personal = old.clone();
+        personal.agent_id = "workbuddy".into();
+        personal.status = "conflict".into();
+        let targets = BTreeMap::from([(key, old), (("pack".into(), "workbuddy".into()), personal)]);
+        let plan = compute_targets_plan(&[], &[], &targets, &BTreeMap::new(), &evidence(false));
+        let json = targets_file_json(&plan, "test").unwrap();
+        let file: serde_json::Value = serde_json::from_str(&json).unwrap();
+        for recipient in file["recipients"].as_array().unwrap() {
+            if recipient["id"] == "claude" {
+                assert_eq!(recipient["recordedLinks"]["former"], "C:/active/current");
+            } else {
+                assert!(recipient.get("recordedLinks").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn uninstalled_codex_releases_existing_legacy_folder_even_in_shared_mode() {
+        let folder =
+            std::env::temp_dir().join(format!("skillhub-codex-legacy-{}", uuid::Uuid::new_v4()));
+        for exists in [false, true] {
+            if exists {
+                fs::create_dir(&folder).unwrap();
+            }
+            for shared in [false, true] {
+                let recipients = [
+                    AgentDeliveryRecipientState {
+                        id: "coze-shared",
+                        detected: shared,
+                        path: folder.with_extension("shared"),
+                    },
+                    AgentDeliveryRecipientState {
+                        id: "coze",
+                        detected: shared,
+                        path: folder.with_extension("shared"),
+                    },
+                    AgentDeliveryRecipientState {
+                        id: "codex",
+                        detected: false,
+                        path: folder.with_extension("shared"),
+                    },
+                    AgentDeliveryRecipientState {
+                        id: "codex-legacy",
+                        detected: folder.is_dir(),
+                        path: folder.clone(),
+                    },
+                ];
+                let plan = compute_targets_plan(
+                    &[],
+                    &[],
+                    &BTreeMap::new(),
+                    &takeover_of(DELIVERABLE_AGENTS),
+                    &Evidence::from_recipients(&recipients),
+                );
+                let legacy = plan.recipients.iter().find(|r| r.id == "codex-legacy");
+                assert_eq!(
+                    legacy.map(|r| r.action),
+                    exists.then_some(RecipientAction::Release)
+                );
+                assert_eq!(folder.exists(), exists);
+            }
+        }
+        fs::remove_dir(folder).unwrap();
+    }
+
+    #[test]
+    fn an_uninstalled_taken_over_tool_prunes_only_the_entries_the_user_removed() {
+        let folder = std::env::temp_dir().join(format!("skillhub-prune-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&folder).unwrap();
+        let units = vec![unit("u1", "alpha", true), unit("u2", "beta", true)];
+        let union = vec!["alpha".to_string(), "beta".to_string()];
+        // The user removed alpha's leftover entry; beta was left alone.
+        let targets = BTreeMap::from([row("u1", "workbuddy", false), row("u2", "workbuddy", true)]);
+        let takeover = takeover_of(DELIVERABLE_AGENTS);
+        let mut gone = evidence(false);
+        gone.installed.insert("workbuddy", false);
+        gone.paths.insert("workbuddy", folder.clone());
+        let plan = compute_targets_plan(&union, &units, &targets, &takeover, &gone);
+        let workbuddy = plan
+            .recipients
+            .iter()
+            .find(|r| r.id == "workbuddy")
+            .unwrap();
+        assert_eq!(workbuddy.action, RecipientAction::Prune);
+        assert_eq!(workbuddy.names, vec!["alpha".to_string()]);
+        assert!(validate_targets_plan(&plan).is_ok());
+        let json: serde_json::Value =
+            serde_json::from_str(&targets_file_json(&plan, "v").unwrap()).unwrap();
+        let entry = json["recipients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "workbuddy")
+            .unwrap();
+        assert_eq!(entry["action"], "prune");
+        assert_eq!(entry["names"][0], "alpha");
+        // Nothing removed by the user, or no folder left: plain skip.
+        let kept = BTreeMap::from([row("u1", "workbuddy", true)]);
+        let plan = compute_targets_plan(&union, &units, &kept, &takeover, &gone);
+        let workbuddy = plan
+            .recipients
+            .iter()
+            .find(|r| r.id == "workbuddy")
+            .unwrap();
+        assert_eq!(workbuddy.action, RecipientAction::Skip);
+        fs::remove_dir_all(&folder).unwrap();
+        let plan = compute_targets_plan(&union, &units, &targets, &takeover, &gone);
+        let workbuddy = plan
+            .recipients
+            .iter()
+            .find(|r| r.id == "workbuddy")
+            .unwrap();
+        assert_eq!(workbuddy.action, RecipientAction::Skip);
+    }
+
+    #[test]
+    fn the_shared_folder_prunes_removed_entries_when_codex_and_coze_are_both_gone() {
+        let folder =
+            std::env::temp_dir().join(format!("skillhub-shared-prune-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&folder).unwrap();
+        let units = vec![unit("u1", "alpha", true), unit("u2", "beta", true)];
+        let union = vec!["alpha".to_string(), "beta".to_string()];
+        let targets = BTreeMap::from([row("u1", "codex", false), row("u2", "codex", true)]);
+        let takeover = takeover_of(DELIVERABLE_AGENTS);
+        let mut gone = evidence(true);
+        gone.installed.insert("codex", false);
+        gone.installed.insert("coze", false);
+        gone.paths.insert("coze", folder.clone());
+        gone.paths.insert("codex", folder.clone());
+        let plan = compute_targets_plan(&union, &units, &targets, &takeover, &gone);
+        let shared = plan.shared.as_ref().unwrap();
+        assert_eq!(shared.action, Some(RecipientAction::Skip));
+        assert_eq!(shared.prune, vec!["alpha".to_string()]);
+        // PowerShell reads `names` as what the folder holds: it stays empty.
+        assert!(shared.names.is_empty());
+        assert!(validate_targets_plan(&plan).is_ok());
+        assert!(fingerprint_lines(false, "done", &takeover, &plan)
+            .contains(&"shared-prune:alpha".to_string()));
+        // Either tool still installed: the group delivers, nothing is pruned.
+        gone.installed.insert("coze", true);
+        let plan = compute_targets_plan(&union, &units, &targets, &takeover, &gone);
+        let shared = plan.shared.as_ref().unwrap();
+        assert_eq!(shared.action, Some(RecipientAction::Deliver));
+        assert!(shared.prune.is_empty());
+        // Takeover off releases instead; no folder left means nothing to prune.
+        gone.installed.insert("coze", false);
+        let released = takeover_of(&["claude"]);
+        let plan = compute_targets_plan(&union, &units, &targets, &released, &gone);
+        assert!(plan.shared.as_ref().unwrap().prune.is_empty());
+        fs::remove_dir_all(&folder).unwrap();
+        let plan = compute_targets_plan(&union, &units, &targets, &takeover, &gone);
+        assert!(plan.shared.as_ref().unwrap().prune.is_empty());
+    }
+
+    #[test]
     fn targets_file_validation_rejects_names_outside_the_union() {
         let mut plan = TargetsPlan {
             union: vec!["alpha".to_string()],
@@ -3636,7 +4091,7 @@ mod tests {
         add_skill(&connection, "f1", "pack-flagged");
         connection
             .execute(
-                "INSERT INTO source_security_state (source_id, scan_status) VALUES ('pack-flagged', 'review')",
+                "INSERT OR REPLACE INTO source_security_state (source_id, scan_status) VALUES ('pack-flagged', 'review')",
                 [],
             )
             .unwrap();
@@ -3707,6 +4162,274 @@ mod tests {
             .code,
             "AGENT_NOT_INSTALLED"
         );
+    }
+
+    #[test]
+    fn an_uninstalled_tool_drops_out_of_the_skill_state_and_resumes_on_reinstall() {
+        let mut connection = memory_db();
+        add_source(&connection, "pack", true);
+        add_skill(&connection, "s1", "pack");
+        let installed = evidence(false);
+        apply_takeover(&mut connection, "workbuddy", true, true, "user", &installed).unwrap();
+        let units = vec![unit("pack", "pack-entry", true)];
+        let none = BTreeSet::new();
+        let verdicts = BTreeMap::new();
+        let counts = BTreeMap::new();
+        let state_with = |evidence: &Evidence| {
+            build_state(
+                &connection,
+                &StateInputs {
+                    units: &units,
+                    evidence,
+                    detected_unsupported: &none,
+                    doctor_verdicts: &verdicts,
+                    personal_counts: &counts,
+                    job_active: false,
+                    job_agents: &none,
+                },
+                None,
+            )
+            .unwrap()
+        };
+        // Uninstalled (WorkBuddy removed): no icon on any skill, no problem, a dormant card.
+        let mut gone = installed.clone();
+        gone.installed.insert("workbuddy", false);
+        let state = state_with(&gone);
+        assert!(!state
+            .targets
+            .iter()
+            .any(|target| target.agent_id == "workbuddy"));
+        assert!(!state
+            .problems
+            .iter()
+            .any(|problem| problem.agent_id.as_deref() == Some("workbuddy")));
+        let card = state
+            .agents
+            .iter()
+            .find(|agent| agent.id == "workbuddy")
+            .unwrap();
+        assert_eq!(card.status_word, "not-installed");
+        assert!(card.takeover, "takeover is kept for a reinstall");
+        assert_eq!(card.health, "off");
+        // Installed again: the pairs come back by themselves.
+        let state = state_with(&installed);
+        assert!(state
+            .targets
+            .iter()
+            .any(|target| target.agent_id == "workbuddy"));
+        let card = state
+            .agents
+            .iter()
+            .find(|agent| agent.id == "workbuddy")
+            .unwrap();
+        assert_eq!(card.status_word, "taken-over");
+    }
+
+    #[test]
+    fn an_uninstalled_shared_member_leaves_the_installed_partner_alone() {
+        let mut connection = memory_db();
+        add_source(&connection, "shared-gone-pack", true);
+        add_skill(&connection, "sg1", "shared-gone-pack");
+        let shared = evidence(true);
+        apply_takeover(&mut connection, "codex", true, true, "user", &shared).unwrap();
+        // The pack sits in the shared folder (read back as SkillHub's entry).
+        connection
+            .execute(
+                "UPDATE agent_skill_targets SET status = 'synced', mode = 'shared-real'
+                 WHERE source_id = 'shared-gone-pack'",
+                [],
+            )
+            .unwrap();
+        let units = vec![unit("shared-gone-pack", "shared-gone-entry", true)];
+        let none = BTreeSet::new();
+        let verdicts = BTreeMap::new();
+        let counts = BTreeMap::new();
+        let state_with = |evidence: &Evidence| {
+            build_state(
+                &connection,
+                &StateInputs {
+                    units: &units,
+                    evidence,
+                    detected_unsupported: &none,
+                    doctor_verdicts: &verdicts,
+                    personal_counts: &counts,
+                    job_active: false,
+                    job_agents: &none,
+                },
+                None,
+            )
+            .unwrap()
+        };
+        for (gone, kept) in [("coze", "codex"), ("codex", "coze")] {
+            let mut partial = shared.clone();
+            partial.installed.insert(gone, false);
+            let state = state_with(&partial);
+            // The entries are the installed partner's: no orphan, no problem, a dormant card.
+            assert!(
+                !state.targets.iter().any(|target| target.agent_id == gone),
+                "{gone}"
+            );
+            assert!(!state
+                .problems
+                .iter()
+                .any(|problem| problem.agent_id.as_deref() == Some(gone)));
+            let card = state.agents.iter().find(|agent| agent.id == gone).unwrap();
+            assert_eq!(card.health, "off", "{gone}");
+            let kept_target = state
+                .targets
+                .iter()
+                .find(|target| target.agent_id == kept)
+                .unwrap();
+            assert_eq!(kept_target.status, "synced", "{kept}");
+            // A stale removal through the uninstalled member never reaches the partner.
+            let takeover = read_takeover(&connection).unwrap();
+            let mut mutation = TargetMutation::default();
+            apply_target_change(
+                &connection,
+                &TargetChangeInput {
+                    unit_id: "shared-gone-pack".to_string(),
+                    agent_id: gone.to_string(),
+                    enabled: false,
+                },
+                &partial,
+                &takeover,
+                &mut mutation,
+            )
+            .unwrap();
+            assert_eq!(mutation.rejected[0].error.code, "AGENT_NOT_INSTALLED");
+            assert_eq!(mutation.changed, 0);
+            let targets = read_targets(&connection).unwrap();
+            for agent in ["codex", "coze"] {
+                assert!(targets[&("shared-gone-pack".to_string(), agent.to_string())].enabled);
+            }
+        }
+        // Both members gone: the entries really are leftovers of both.
+        let mut both = shared.clone();
+        both.installed.insert("codex", false);
+        both.installed.insert("coze", false);
+        let state = state_with(&both);
+        for agent in ["codex", "coze"] {
+            let target = state
+                .targets
+                .iter()
+                .find(|target| target.agent_id == agent)
+                .unwrap();
+            assert_eq!(target.status, "orphan", "{agent}");
+        }
+    }
+
+    #[test]
+    fn coze_installed_after_codex_follows_the_codex_rows() {
+        let mut connection = memory_db();
+        for (pack, skill) in [
+            ("late-coze-kept", "lk1"),
+            ("late-coze-dropped", "ld1"),
+            ("late-coze-third", "lt1"),
+        ] {
+            add_source(&connection, pack, true);
+            add_skill(&connection, skill, pack);
+        }
+        // Codex taken over before Coze was installed: only Codex's rows are on.
+        apply_takeover(
+            &mut connection,
+            "codex",
+            true,
+            true,
+            "user",
+            &evidence(false),
+        )
+        .unwrap();
+        upsert_target(&connection, "late-coze-dropped", "codex", false, "user").unwrap();
+        let takeover = read_takeover(&connection).unwrap();
+        assert!(!takeover_enabled(&takeover, "coze"));
+        // Coze is installed now: the read-back finds Codex's entry for both members.
+        let verified_at = unix_timestamp_string();
+        for agent in ["codex", "coze"] {
+            readback_cache().lock().unwrap().insert(
+                ("late-coze-kept".to_string(), agent.to_string()),
+                PairDisk {
+                    disk: DiskState::Ours {
+                        manifest_ok: true,
+                        hash: "h".into(),
+                        target: PathBuf::from("t"),
+                    },
+                    entry_name: "late-coze-kept-entry".to_string(),
+                    mode: "shared-real",
+                    verified_at: verified_at.clone(),
+                },
+            );
+        }
+        let shared = evidence(true);
+        let units = vec![
+            unit("late-coze-kept", "late-coze-kept-entry", true),
+            unit("late-coze-dropped", "late-coze-dropped-entry", true),
+            unit("late-coze-third", "late-coze-third-entry", true),
+        ];
+        let none = BTreeSet::new();
+        let verdicts = BTreeMap::new();
+        let counts = BTreeMap::new();
+        let state = build_state(
+            &connection,
+            &StateInputs {
+                units: &units,
+                evidence: &shared,
+                detected_unsupported: &none,
+                doctor_verdicts: &verdicts,
+                personal_counts: &counts,
+                job_active: false,
+                job_agents: &none,
+            },
+            None,
+        )
+        .unwrap();
+        let coze = |unit: &str| {
+            state
+                .targets
+                .iter()
+                .find(|target| target.agent_id == "coze" && target.unit_id == unit)
+                .map(|target| (target.status.clone(), target.desired))
+        };
+        // Coze shows exactly what the shared plan (Codex's rows) delivers.
+        assert_eq!(coze("late-coze-kept"), Some(("synced".to_string(), true)));
+        assert_eq!(coze("late-coze-dropped"), Some(("off".to_string(), false)));
+        assert!(!state
+            .problems
+            .iter()
+            .any(|problem| problem.agent_id.as_deref() == Some("coze")));
+        let card = state
+            .agents
+            .iter()
+            .find(|agent| agent.id == "coze")
+            .unwrap();
+        assert!(card.takeover);
+        assert_eq!(card.status_word, "taken-over");
+
+        // Turning a pack on through Coze is not refused as "not taken over".
+        upsert_target(&connection, "late-coze-third", "codex", false, "user").unwrap();
+        let mut mutation = TargetMutation::default();
+        apply_target_change(
+            &connection,
+            &TargetChangeInput {
+                unit_id: "late-coze-third".to_string(),
+                agent_id: "coze".to_string(),
+                enabled: true,
+            },
+            &shared,
+            &takeover,
+            &mut mutation,
+        )
+        .unwrap();
+        assert!(mutation.rejected.is_empty());
+        assert_eq!(mutation.changed, 1);
+
+        // Taking over Coze copies Codex's choices instead of a default fill.
+        apply_takeover(&mut connection, "coze", true, true, "user", &shared).unwrap();
+        let targets = read_targets(&connection).unwrap();
+        for unit in ["late-coze-kept", "late-coze-dropped", "late-coze-third"] {
+            let pair = |agent: &str| targets[&(unit.to_string(), agent.to_string())].enabled;
+            assert_eq!(pair("coze"), pair("codex"), "{unit}");
+        }
+        assert!(!targets[&("late-coze-dropped".to_string(), "coze".to_string())].enabled);
     }
 
     #[test]
@@ -3868,6 +4591,19 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_entries_are_real_folders_in_the_plan_and_the_labels() {
+        for real_shared in [false, true] {
+            let evidence = Evidence {
+                real_shared,
+                ..Evidence::default()
+            };
+            assert!(holds_real_entries(&evidence, "antigravity"));
+            assert!(!holds_real_entries(&evidence, "claude"));
+            assert_eq!(holds_real_entries(&evidence, "codex"), real_shared);
+        }
+    }
+
+    #[test]
     fn inspect_entry_classifies_conflicts_without_touching_them() {
         let root = std::env::temp_dir().join(format!("skillhub-inspect-{}", uuid::Uuid::new_v4()));
         let active = root.join("active");
@@ -3935,6 +4671,7 @@ mod tests {
             }],
             shared: None,
             real_shared: false,
+            recorded_links: BTreeMap::new(),
         };
         let takeover = takeover_of(&["claude"]);
         let base = fingerprint_lines(false, "completed", &takeover, &plan);

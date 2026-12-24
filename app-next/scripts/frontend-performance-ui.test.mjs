@@ -15,12 +15,15 @@ test("pack rows and child Skills expose exact-name copy actions", () => {
   // v3.3: the row is the parent entry; "复制调用名" sits on every row (not only in ⋯) and copies
   // what an AI tool accepts: the parent entry, or "parent child" for a skill inside a pack.
   // The internal `pack__child` index key is never copied.
-  assert.ok(app.includes("export function rowEntrySkill(row: LibraryRow): SkillCard | null"));
-  assert.ok(app.includes('return row.ownedSkills.find(skill => isRouterHubSkill(skill)) ?? row.skills[0] ?? null;'));
+  // The row and the drawer copy the same text: the delivered parent entry (rowCallName).
+  assert.ok(app.includes("const callName = rowCallName(row);"));
   assert.ok(app.includes('copyTextToClipboard(callName, t("v33.copiedName", { name: callName }))'));
+  assert.ok(app.includes('copyTextToClipboard(callName, t("v33.invocationCopied"))'));
   assert.ok(app.includes('copyTextToClipboard(skillInvocationName(skill), t("v33.copiedName", { name: skillInvocationName(skill) }))'));
   assert.ok(app.includes("return skill.invocationName?.trim() || skill.folderName.trim() || skill.name.trim()"));
-  assert.ok(backend.includes("skill_call_name(&skill.folder_name, &pack_entry, skill.is_router_hub)"));
+  // The backend builds "parent child" from the generated parent and the child's manifest name.
+  assert.ok(backend.includes("pack_entry_name(&pack.path, &pack.name)"));
+  assert.ok(backend.includes("&pack.manifest_name,"));
   assert.ok(backend.includes('format!("{pack_entry} {child}")'));
   assert.match(preview, /name: "Nature-Paper-Skills",\s*invocationName: "nature-paper-skills"/);
   const rowMenu = app.slice(app.indexOf("function LibraryRowView"), app.indexOf("function ChildRow"));
@@ -68,7 +71,14 @@ test("decorative canvases stop when hidden, unfocused, or outside the viewport",
 
 test("the Skill universe rotates slowly only while the homepage is active", () => {
   assert.match(universe, /hasInteractiveMotion/);
-  assert.match(universe, /const ambientInterval = runtime\.drawMs > 18 \? 1000 \/ 30 : 0/);
+  assert.match(universe, /const ambientInterval = runtime\.drawMs > 18 \? 1000 \/ 30 : AMBIENT_FRAME_MS/);
+  // Slow rotation never drops below 60 frames a second, and a fast panel no longer draws them all.
+  const floor = Number(universe.match(/const AMBIENT_FRAME_MS = ([\d.]+);/)?.[1]) - 1;
+  const drawn = refresh => refresh / Math.max(1, Math.ceil((floor * refresh) / 1000));
+  for (const refresh of [60, 75, 90, 100]) assert.equal(drawn(refresh), refresh);
+  for (const refresh of [120, 144, 165, 240]) {
+    assert.ok(drawn(refresh) >= 60 && drawn(refresh) <= 90, `${refresh}Hz draws ${drawn(refresh)}`);
+  }
   assert.match(universe, /!hasInteractiveMotion\(\) && time - lastDrawAt < ambientInterval - 1/);
   assert.match(universe, /frame = window\.requestAnimationFrame\(draw\)/);
   assert.match(universe, /if \(reducedMotion && !urgent\) return/);
@@ -101,7 +111,6 @@ test("desktop startup paints the SQLite index before expensive live Agent status
   const startup = backend.slice(startupStart, startupEnd);
   assert.match(startup, /read_startup_snapshot_from_database/);
   assert.match(backend, /read_snapshot_from_database_with_runtime\(root, connection, false\)/);
-  assert.match(backend, /if hydrate_runtime_statuses \{[\s\S]*derive_agent_skill_statuses/);
   assert.match(backend, /if hydrate_runtime_statuses \{\s*hydrate_source_urls_from_git/);
   assert.match(backend, /let source_governance = if hydrate_runtime_statuses/);
   assert.match(backend, /let release_reports = if hydrate_runtime_statuses/);

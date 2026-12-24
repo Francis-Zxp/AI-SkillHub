@@ -38,6 +38,7 @@
 .import-progress .link-action { margin-left: auto; }
 .import-notice { display: flex; align-items: center; gap: 10px; margin: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-soft); font-size: 13px; }
 .import-notice > span { flex: 1 1 auto; }
+.import-notice-detail { display: block; margin-top: 2px; color: var(--text-soft); font-size: 12px; overflow-wrap: anywhere; }
 .import-notice.error { border-color: color-mix(in srgb, var(--danger) 50%, transparent); background: var(--danger-soft); }
 .import-notice.subtle { padding: 6px 10px; }
 .import-preview { display: grid; gap: 12px; }
@@ -68,6 +69,8 @@
 .import-security span { color: var(--text-soft); }
 .import-security.tone-passed { border-color: color-mix(in srgb, var(--success) 45%, transparent); background: var(--success-soft); }
 .import-security.tone-passed > .ui-icon { color: var(--success); }
+.import-security.tone-noted { border-color: color-mix(in srgb, var(--success) 45%, transparent); }
+.import-security.tone-noted > .ui-icon { color: var(--success); }
 .import-security.tone-review { border-color: color-mix(in srgb, var(--warning) 50%, transparent); background: var(--warning-soft); }
 .import-security.tone-review > .ui-icon { color: var(--warning); }
 .import-security.tone-blocked { border-color: color-mix(in srgb, var(--danger) 50%, transparent); background: var(--danger-soft); }

@@ -198,6 +198,106 @@ function Stop-ProcessTreeQuietly([System.Diagnostics.Process]$Process) {
   try { $Process.WaitForExit(250) | Out-Null } catch {}
 }
 
+# Gated updates (SkillHub sets AI_SKILLHUB_GATED_UPDATES=1 for a full sync): fetch only and
+# leave the working tree alone. AI tools read a pack's files straight from its source
+# folder, so a pull would expose new upstream content before the security scan. SkillHub
+# scans what changed and fast-forwards afterwards (I-5); the list goes to
+# AI_SKILLHUB_PENDING_FAST_FORWARDS.
+$GatedUpdates = ([string]$env:AI_SKILLHUB_GATED_UPDATES) -eq '1'
+$PendingFastForwards = New-Object System.Collections.Generic.List[object]
+# AI_SKILLHUB_UPDATE_ONLY=1: stop after the repository updates. SkillHub rebuilds the
+# catalog once afterwards, from the final tree, and only if something moved.
+$UpdateOnly = ([string]$env:AI_SKILLHUB_UPDATE_ONLY) -eq '1'
+# AI_SKILLHUB_UNCHANGED_REPOS: a JSON list of source folders SkillHub just found exactly at
+# their remote ref. Nothing can arrive for those, so they need no safety check and no fetch.
+$UnchangedRepos = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+if (-not [string]::IsNullOrWhiteSpace([string]$env:AI_SKILLHUB_UNCHANGED_REPOS)) {
+  try {
+    # PowerShell 5.1 hands a JSON array down the pipeline as one object: keep it in
+    # a variable so foreach walks its items.
+    $unchangedNames = [IO.File]::ReadAllText([string]$env:AI_SKILLHUB_UNCHANGED_REPOS) | ConvertFrom-Json
+    foreach ($unchangedName in $unchangedNames) {
+      $UnchangedRepos.Add([string]$unchangedName) | Out-Null
+    }
+  } catch {
+    # Without the list every source is simply checked the slower way.
+    $UnchangedRepos.Clear()
+  }
+}
+$PrefetchedRepos = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+try {
+  foreach ($name in (ConvertFrom-Json -InputObject ([string]$env:AI_SKILLHUB_PREFETCHED_REPOS))) {
+    [void]$PrefetchedRepos.Add([string]$name)
+  }
+} catch { $PrefetchedRepos.Clear() }
+function New-GitResult([int]$ExitCode, [string]$Stdout, [string]$Stderr) {
+  return [PSCustomObject]@{ Label = ''; ExitCode = $ExitCode; TimedOut = $false; Stdout = $Stdout; Stderr = $Stderr }
+}
+# One gated step, within the update window every other Git command shares, leaving what
+# the sources still to come were promised.
+function Invoke-GatedGitStep([string[]]$Arguments, [string]$Label, [double]$ReservedAfterSeconds) {
+  $timeout = Get-BoundedGitCommandTimeoutMilliseconds 15 $ReservedAfterSeconds
+  if ($timeout -lt 1) {
+    $result = New-GitResult 1 '' 'Git update budget exhausted.'
+    $result.TimedOut = $true
+    return $result
+  }
+  return Invoke-GitCommandWithTimeout $Arguments $Label $timeout
+}
+
+# A branch off its upstream's history: the upstream rewrote it, or somebody committed here.
+# A HEAD the remote-tracking branch itself once pointed at came from upstream, whatever else
+# happened; its log records each value it held, and the fetch just now recorded the last.
+# Anything less than that proof counts as somebody having committed: moving the branch
+# would take those commits out of it.
+function Test-HeadCameFromUpstream([string]$RepoPath, [string]$Label, [string]$Head, [double]$ReservedAfterSeconds) {
+  $tracking = Invoke-GatedGitStep @('-C', $RepoPath, 'rev-parse', '--symbolic-full-name', '@{upstream}') $Label $ReservedAfterSeconds
+  if ($tracking.ExitCode -ne 0) { return $false }
+  $logPath = Join-Path (Join-Path $RepoPath '.git\logs') ($tracking.Stdout.Trim() -replace '/', '\')
+  if (-not (Test-Path -LiteralPath $logPath -PathType Leaf)) { return $false }
+  try {
+    foreach ($line in [IO.File]::ReadLines($logPath)) {
+      $values = $line.Split(' ', 3)
+      if ($values.Count -ge 2 -and ($values[0] -eq $Head -or $values[1] -eq $Head)) { return $true }
+    }
+  } catch {
+    return $false
+  }
+  return $false
+}
+
+function Invoke-SourceUpdate([string]$RepoPath, [string]$Label, [int]$TimeoutMilliseconds, [double]$ReservedAfterSeconds = 0) {
+  if (-not $GatedUpdates) {
+    return Invoke-GitCommandWithTimeout @('-C', $RepoPath, 'pull', '--ff-only') $Label $TimeoutMilliseconds
+  }
+  if (-not $PrefetchedRepos.Contains((Split-Path -Leaf $RepoPath))) {
+    $fetch = Invoke-GitCommandWithTimeout @('-C', $RepoPath, 'fetch', '--quiet') $Label $TimeoutMilliseconds
+    if ($fetch.ExitCode -ne 0) { return $fetch }
+  }
+  $head = Invoke-GatedGitStep @('-C', $RepoPath, 'rev-parse', '--verify', 'HEAD') $Label $ReservedAfterSeconds
+  if ($head.TimedOut) { return $head }
+  $upstream = Invoke-GatedGitStep @('-C', $RepoPath, 'rev-parse', '--verify', '@{upstream}') $Label $ReservedAfterSeconds
+  if ($upstream.TimedOut) { return $upstream }
+  if ($head.ExitCode -ne 0 -or $upstream.ExitCode -ne 0) {
+    return New-GitResult 1 '' 'No upstream branch to update from.'
+  }
+  $from = $head.Stdout.Trim()
+  $to = $upstream.Stdout.Trim()
+  if ($from -eq $to) { return New-GitResult 0 'Already up to date.' '' }
+  $range = $from.Substring(0, [Math]::Min(8, $from.Length)) + '..' + $to.Substring(0, [Math]::Min(8, $to.Length))
+  $ancestor = Invoke-GatedGitStep @('-C', $RepoPath, 'merge-base', '--is-ancestor', $from, $to) $Label $ReservedAfterSeconds
+  if ($ancestor.TimedOut) { return $ancestor }
+  if ($ancestor.ExitCode -ne 0) {
+    if ($ancestor.ExitCode -ne 1 -or -not (Test-HeadCameFromUpstream $RepoPath $Label $from $ReservedAfterSeconds)) {
+      return New-GitResult 1 '' 'Not possible to fast-forward: this copy has commits that did not come from upstream.'
+    }
+    $PendingFastForwards.Add([PSCustomObject]@{ name = $Label; path = $RepoPath; from = $from; to = $to; rewritten = $true }) | Out-Null
+    return New-GitResult 0 ('Upstream rewrote its history. Fetched ' + $range + '; applied after the security scan.') ''
+  }
+  $PendingFastForwards.Add([PSCustomObject]@{ name = $Label; path = $RepoPath; from = $from; to = $to }) | Out-Null
+  return New-GitResult 0 ('Fetched ' + $range + '; applied after the security scan.') ''
+}
+
 function Invoke-GitCommandWithTimeout([string[]]$Arguments, [string]$Label, [int]$TimeoutMilliseconds) {
   $process = $null
   $stdoutTask = $null
@@ -1403,6 +1503,10 @@ foreach ($repo in $ConfiguredRepositoriesForUpdate) {
   }
 
   if (Test-Path -LiteralPath (Join-Path $target '.git')) {
+    if (-not $NoPull -and $UnchangedRepos.Contains([string]$repo.name)) {
+      Add-RepoUpdateLog ([string]$repo.name) 'pull' 'ok' 'Already up to date.'
+      continue
+    }
     if (-not $NoPull) {
       $configuredAttemptCap = $GitStatusAttemptCapSeconds + $GitNetworkAttemptCapSeconds
       if (-not (Test-GitUpdateBudget ($configuredAttemptCap + $ManualGitUpdateReserveSeconds))) {
@@ -1440,7 +1544,7 @@ foreach ($repo in $ConfiguredRepositoriesForUpdate) {
         Add-RepoUpdateLog ([string]$repo.name) 'pull' 'skipped' 'Git update budget exhausted; deferred by the persistent rotation.'
         continue
       }
-      $gitResult = Invoke-GitCommandWithTimeout @('-C', $target, 'pull', '--ff-only') ([string]$repo.name) $pullTimeout
+      $gitResult = Invoke-SourceUpdate $target ([string]$repo.name) $pullTimeout $ManualGitUpdateReserveSeconds
       if ($gitResult.ExitCode -eq 0) {
         Add-RepoUpdateLog ([string]$repo.name) 'pull' 'ok' (($gitResult.Stdout + ' ' + $gitResult.Stderr).Trim())
       } elseif ($gitResult.TimedOut) {
@@ -1509,6 +1613,10 @@ if ($Config.autoDiscoverManualRepos -and -not $ReportOnly -and -not $NoPull) {
       Add-RepoUpdateLog $manualRepo.Name 'pull' 'pinned' "Pinned revision $pinnedRevision; network update skipped."
       continue
     }
+    if ($UnchangedRepos.Contains($manualRepo.Name)) {
+      Add-RepoUpdateLog $manualRepo.Name 'pull' 'ok' 'Already up to date.'
+      continue
+    }
     if (-not (Test-GitUpdateBudget $ManualAttemptCapSeconds)) {
       if ([string]::IsNullOrWhiteSpace($ManualBudgetDeferred)) { $ManualBudgetDeferred = $manualRepo.Name }
       Write-Warning "Git update budget exhausted. Deferring manual repository $($manualRepo.Name) to a later rotation."
@@ -1544,7 +1652,7 @@ if ($Config.autoDiscoverManualRepos -and -not $ReportOnly -and -not $NoPull) {
       Add-RepoUpdateLog $manualRepo.Name 'pull' 'skipped' 'Git update budget exhausted; deferred by the persistent rotation.'
       continue
     }
-    $gitResult = Invoke-GitCommandWithTimeout @('-C', $manualRepo.FullName, 'pull', '--ff-only') $manualRepo.Name $pullTimeout
+    $gitResult = Invoke-SourceUpdate $manualRepo.FullName $manualRepo.Name $pullTimeout
     if ($gitResult.ExitCode -eq 0) {
       Add-RepoUpdateLog $manualRepo.Name 'pull' 'ok' (($gitResult.Stdout + ' ' + $gitResult.Stderr).Trim())
     } elseif ($gitResult.TimedOut) {
@@ -1558,6 +1666,13 @@ if ($Config.autoDiscoverManualRepos -and -not $ReportOnly -and -not $NoPull) {
   if (-not [string]::IsNullOrWhiteSpace($ManualBudgetDeferred)) {
     $NextManualRepository = $ManualBudgetDeferred
   }
+}
+
+if ($GatedUpdates -and -not [string]::IsNullOrWhiteSpace([string]$env:AI_SKILLHUB_PENDING_FAST_FORWARDS)) {
+  Write-JsonUtf8 ([string]$env:AI_SKILLHUB_PENDING_FAST_FORWARDS) ([PSCustomObject]@{
+    version = 1
+    items = $PendingFastForwards.ToArray()
+  }) 4
 }
 
 if (-not $ReportOnly -and -not $NoPull) {
@@ -1592,6 +1707,49 @@ if (-not $ReportOnly -and -not $NoPull) {
 }
 
 Add-SyncTiming 'repository updates'
+
+function Write-LastSyncJson([int]$ActiveSkills) {
+  $failedUpdates = @($RepoUpdateLog | Where-Object { $_.Status -in @('failed', 'timeout', 'governance-blocked', 'pinned-missing', 'safety-check-failed', 'not-git') })
+  $successfulUpdates = @($RepoUpdateLog | Where-Object { $_.Status -eq 'ok' })
+  $skippedUpdates = @($RepoUpdateLog | Where-Object { $_.Status -in @('skipped', 'pinned', 'dirty-blocked') })
+  $syncStatus = if ($RepoUpdateLog.Count -eq 0 -or $successfulUpdates.Count -eq 0) {
+    if ($failedUpdates.Count -gt 0) { 'failed' } else { 'no-network-update' }
+  } elseif ($failedUpdates.Count -gt 0 -or $skippedUpdates.Count -gt 0) {
+    'partial'
+  } else {
+    'ok'
+  }
+  Write-JsonUtf8 $ReportJsonPath ([PSCustomObject]@{
+    schemaVersion = 1
+    generatedAt = (Get-Date).ToUniversalTime().ToString('o')
+    status = $syncStatus
+    total = $RepoUpdateLog.Count
+    succeeded = $successfulUpdates.Count
+    failed = $failedUpdates.Count
+    skipped = $skippedUpdates.Count
+    activeSkills = $ActiveSkills
+    timings = @($SyncTimings.ToArray())
+    # Windows PowerShell 5.1 can throw "Argument types do not match" when a
+    # generic List[object] is wrapped directly with @(...). Materialize a plain
+    # object array before ConvertTo-Json so partial syncs still finish normally.
+    repositories = @($RepoUpdateLog.ToArray())
+  }) 8
+}
+
+if ($UpdateOnly) {
+  # The catalog did not change here; its size is the one last published.
+  $publishedCount = 0
+  try {
+    if (Test-Path -LiteralPath $StatePath) {
+      $publishedState = [string](Get-Content -LiteralPath $StatePath -Raw -ErrorAction Stop) | ConvertFrom-Json
+      foreach ($publishedEntry in $publishedState) { $publishedCount++ }
+    }
+  } catch {
+    $publishedCount = 0
+  }
+  Write-LastSyncJson $publishedCount
+  exit 0
+}
 
 Write-Host ''
 Write-Host 'Discovering skills...'
@@ -1903,31 +2061,19 @@ foreach ($repo in ($Config.repositories | Where-Object { $_.type -eq 'prompt' })
 }
 
 Write-Utf8Bom $ReportPath ($report -join [Environment]::NewLine)
-$failedUpdates = @($RepoUpdateLog | Where-Object { $_.Status -in @('failed', 'timeout', 'governance-blocked', 'pinned-missing', 'safety-check-failed', 'not-git') })
-$successfulUpdates = @($RepoUpdateLog | Where-Object { $_.Status -eq 'ok' })
-$skippedUpdates = @($RepoUpdateLog | Where-Object { $_.Status -in @('skipped', 'pinned', 'dirty-blocked') })
-$syncStatus = if ($RepoUpdateLog.Count -eq 0 -or $successfulUpdates.Count -eq 0) {
-  if ($failedUpdates.Count -gt 0) { 'failed' } else { 'no-network-update' }
-} elseif ($failedUpdates.Count -gt 0 -or $skippedUpdates.Count -gt 0) {
-  'partial'
-} else {
-  'ok'
-}
 if (-not $NoPull -or -not (Test-Path -LiteralPath $ReportJsonPath -PathType Leaf)) {
-  Write-JsonUtf8 $ReportJsonPath ([PSCustomObject]@{
-    schemaVersion = 1
-    generatedAt = (Get-Date).ToUniversalTime().ToString('o')
-    status = $syncStatus
-    total = $RepoUpdateLog.Count
-    succeeded = $successfulUpdates.Count
-    failed = $failedUpdates.Count
-    skipped = $skippedUpdates.Count
-    activeSkills = $selected.Count
-    # Windows PowerShell 5.1 can throw "Argument types do not match" when a
-    # generic List[object] is wrapped directly with @(...). Materialize a plain
-    # object array before ConvertTo-Json so partial syncs still finish normally.
-    repositories = @($RepoUpdateLog.ToArray())
-  }) 8
+  Write-LastSyncJson $selected.Count
+} else {
+  # The last update's results stay; only the catalog's size was just decided here.
+  try {
+    $lastSync = Get-Content -LiteralPath $ReportJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ([int]$lastSync.activeSkills -ne $selected.Count) {
+      $lastSync.activeSkills = $selected.Count
+      Write-JsonUtf8 $ReportJsonPath $lastSync 8
+    }
+  } catch {
+    Write-Warning 'The last sync report could not be updated; its results remain valid.'
+  }
 }
 Add-SyncTiming 'report written'
 

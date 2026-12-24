@@ -148,7 +148,8 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
   const [tab, setTab] = useState<"mine" | "discover">(initialTab);
   const [query, setQuery] = useState("");
   const [addSheet, setAddSheet] = useState<AddSheetState | null>(null);
-  const [editing, setEditing] = useState<{ serverId: string; focus?: "secret" } | null>(null);
+  // `focusKey` changes on every "fill in the key" request, so an open drawer moves focus to the key again.
+  const [editing, setEditing] = useState<{ serverId: string; focus?: "secret"; focusKey?: number } | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [confirm, setConfirm] = useState<{ confirmation: McpConfirmation; resolve: (answer: ConfirmAnswer | null) => void } | null>(null);
   const [consent, setConsent] = useState<{ row: McpServerRow; clientId: McpClientId } | null>(null);
@@ -170,6 +171,7 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
   const queue = useRef<Promise<unknown>>(Promise.resolve());
   const toastId = useRef(0);
   const addKey = useRef(0);
+  const keyFocus = useRef(0);
   const mounted = useRef(true);
   const pendingConfirm = useRef<((answer: ConfirmAnswer | null) => void) | null>(null);
   const testingRef = useRef(testing);
@@ -410,15 +412,16 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
     // A failed client is retried by writing the same desired state again; failed undo, rollback or
     // removal cannot be "retried" that way, so they point to the file instead.
     const retryable = ["add", "enable", "disable", "update", "resync", "resolve", "secret"].includes(summary.kind);
-    const desired = summary.kind !== "disable";
     for (const failed of outcome.results.filter(item => item.status === "failed").slice(0, 2)) {
       const clientId = failed.clientId;
-      const serverIds = failed.serverIds;
-      actions.push(retryable
+      const retries = failed.retryCells ?? [];
+      actions.push(retryable && retries.length > 0
         ? {
             label: t("mcp.toast.retryClient", { client: clientLabel(clientId, clients) }),
             run: () => {
-              for (const serverId of serverIds) void setCell(serverId, clientId, desired);
+              for (const retry of retries) {
+                void setCell(retry.serverId, retry.clientId, retry.enabled, retry.allowInline, retry.placement);
+              }
             }
           }
         : { label: `${clientLabel(clientId, clients)} · ${t("mcp.col.openLocation")}`, run: () => void openLocation(clientId) });
@@ -449,10 +452,27 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
   latestSnapshot.current = snapshot;
 
   // ---------- actions ----------
-  function setCell(serverId: string, clientId: McpClientId, enabled: boolean, allowInline?: boolean) {
-    return runWrite(answer => mcpApi.setCell({ serverId, clientId, enabled, allowInline, confirmToken: answer?.token }), {
+  function openKeyEditor(serverId: string) {
+    keyFocus.current += 1;
+    setEditing({ serverId, focus: "secret", focusKey: keyFocus.current });
+  }
+
+  async function setCell(serverId: string, clientId: McpClientId, enabled: boolean, allowInline?: boolean, placement?: McpAddRequest["placement"]) {
+    const result = await runWrite(answer => mcpApi.setCell({ serverId, clientId, enabled, allowInline, placement, confirmToken: answer?.token }), {
       pending: [pendingKey(serverId, clientId)]
     });
+    // Nothing was written: say why, so a click never looks ignored. A missing key (e.g. after the
+    // inline-consent dialog) opens the key editor.
+    if (result.status === "done" && result.outcome.kind === "noop") {
+      const client = clientLabel(clientId, latestSnapshot.current?.clients);
+      if (result.outcome.reason === "missing-secret") {
+        pushToast({ tone: "warn", text: previewSuffix(t("mcp.toast.missingSecret", { client })), actions: [] });
+        openKeyEditor(serverId);
+      } else {
+        pushToast({ tone: "info", text: previewSuffix(t("mcp.toast.noop.cell", { client })), actions: [] });
+      }
+    }
+    return result;
   }
 
   async function undo(undoToken: string) {
@@ -463,6 +483,7 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
     const intent = cellIntent(cell);
     if (intent.kind === "toggle" || intent.kind === "retry") void setCell(row.id, client.id, intent.enabled);
     else if (intent.kind === "consent") setConsent({ row, clientId: client.id });
+    else if (intent.kind === "fill-secret") openKeyEditor(row.id);
     else if (intent.kind === "resolve") setResolveChange({ row, clientId: client.id });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [snapshot]);
@@ -672,7 +693,7 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
         if (issue.clientId) void openLocation(issue.clientId);
         return;
       case "fill-secret":
-        if (issue.serverId) setEditing({ serverId: issue.serverId, focus: "secret" });
+        if (issue.serverId) openKeyEditor(issue.serverId);
         return;
       case "review-change":
         if (row && issue.clientId) setResolveChange({ row, clientId: issue.clientId });
@@ -937,6 +958,7 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
       {editing && snapshot && editingRow && (
         <McpEditDrawer
           focus={editing.focus}
+          focusKey={editing.focusKey}
           key={editing.serverId}
           onCell={onCell}
           onClose={() => setEditing(null)}
@@ -1034,9 +1056,11 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
 
       {report && <ImportReportDialog clients={snapshot?.clients ?? []} onClose={() => setReport(null)} report={report} />}
 
-      {confirm && snapshot && (
+      {/* Not gated on a loaded snapshot: a write waiting for this answer (e.g. 撤销 from the history
+          drawer while the list failed to load) must never hang the write queue. */}
+      {confirm && (
         <McpConfirmDialog
-          clients={snapshot.clients}
+          clients={snapshot?.clients ?? []}
           confirmation={confirm.confirmation}
           onAnswer={answer => {
             const current = confirm;

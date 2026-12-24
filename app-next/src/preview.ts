@@ -381,41 +381,6 @@ function createFixtureSnapshot(): LegacySnapshot {
         skillCount: 0
       }
     ],
-    agentSkillStatuses: [
-      {
-        id: "preview-claude-paper-workflow",
-        agentId: "claude",
-        agentName: "Claude Desktop / Claude Code",
-        skillName: "paper-workflow",
-        skillFolderName: "paper-workflow",
-        status: "installed",
-        expectedPath: "~\\.claude\\skills\\paper-workflow",
-        targetPath: "../skills/paper-workflow",
-        summary: "Claude 已能看到 /paper-workflow。"
-      },
-      {
-        id: "preview-codex-paper-workflow",
-        agentId: "codex",
-        agentName: "ChatGPT Desktop / OpenAI Codex",
-        skillName: "paper-workflow",
-        skillFolderName: "paper-workflow",
-        status: "agent-disabled",
-        expectedPath: "~\\.agents\\skills\\paper-workflow",
-        targetPath: "",
-        summary: "Codex 已检测但未启用接管。"
-      },
-      {
-        id: "preview-antigravity-paper-workflow",
-        agentId: "antigravity",
-        agentName: "Antigravity",
-        skillName: "paper-workflow",
-        skillFolderName: "paper-workflow",
-        status: "agent-missing",
-        expectedPath: "~\\.gemini\\antigravity\\skills\\paper-workflow",
-        targetPath: "",
-        summary: "Antigravity 未检测到，暂不能判断此 Skill。"
-      }
-    ],
     agentAdapters: [
       {
         id: "claude",
@@ -1165,7 +1130,7 @@ function createFixtureSnapshot(): LegacySnapshot {
     ],
     diagnostics: {
       available: false,
-      appVersion: "3.3.0 preview",
+      appVersion: "3.3.2 preview",
       generatedAt: new Date().toISOString(),
       overallStatus: "preview",
       ok: 6,

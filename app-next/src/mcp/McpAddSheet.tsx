@@ -146,7 +146,8 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
   // ---------- paste ----------
   const [pasteText, setPasteText] = useState(initialText);
   const [parsing, setParsing] = useState(false);
-  const [result, setResult] = useState<McpPasteResult | null>(null);
+  const [parsed, setParsed] = useState<{ text: string; result: McpPasteResult } | null>(null);
+  const result = parsed?.text === pasteText ? parsed.result : null;
   const [pasteError, setPasteError] = useState("");
   const [choices, setChoices] = useState<Record<string, CandidateChoice>>({});
   const [batchMode, setBatchMode] = useState<McpSecretMode>("user_env");
@@ -180,6 +181,7 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
 
   const candidates = result?.candidates ?? [];
   const pasteActive = candidates.length > 0;
+  const pastePending = parsing || (Boolean(pasteText.trim()) && !pasteActive);
 
   useEffect(() => {
     if (templateCache) return;
@@ -201,10 +203,12 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
     if (initialGithub) {
       parseSeq.current += 1;
       setPasteText(initialGithub.source);
-      setResult(initialGithub.result);
+      setParsed({ text: initialGithub.source, result: initialGithub.result });
+      setParsing(false);
       resetChoices(initialGithub.result);
     }
     return () => {
+      parseSeq.current += 1;
       if (parseTimer.current !== null) window.clearTimeout(parseTimer.current);
     };
     // Mount-only: the initial hand-off text is parsed once.
@@ -330,18 +334,15 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
   function schedulePaste(text: string, immediate = false) {
     if (parseTimer.current !== null) window.clearTimeout(parseTimer.current);
     parseTimer.current = null;
-    if (!text.trim()) {
-      parseSeq.current += 1;
-      setResult(null);
-      setPasteError("");
+    parseSeq.current += 1;
+    setParsed(null);
+    setChoices({});
+    setPasteError("");
+    if (!text.trim() || looksLikeGithub(text)) {
       setParsing(false);
       return;
     }
-    if (looksLikeGithub(text)) {
-      setResult(null);
-      setPasteError("");
-      return;
-    }
+    setParsing(true);
     parseTimer.current = window.setTimeout(() => void runParse(text), immediate ? 0 : 300);
   }
 
@@ -373,12 +374,12 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
     try {
       const next = await mcpApi.parsePaste(text);
       if (seq !== parseSeq.current) return;
-      setResult(next);
+      setParsed({ text, result: next });
       resetChoices(next);
       if (next.candidates.length > 0) setManualOpen(false);
     } catch (raw) {
       if (seq !== parseSeq.current) return;
-      setResult(null);
+      setParsed(null);
       setPasteError(errorText(raw as McpError, t, clients));
     } finally {
       if (seq === parseSeq.current) setParsing(false);
@@ -392,12 +393,12 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
     try {
       const next = await mcpApi.importGithub(source.trim());
       if (seq !== parseSeq.current) return;
-      setResult(next);
+      setParsed({ text: source, result: next });
       resetChoices(next);
       if (next.candidates.length > 0) setManualOpen(false);
     } catch (raw) {
       if (seq !== parseSeq.current) return;
-      setResult(null);
+      setParsed(null);
       setPasteError(errorText(raw as McpError, t, clients));
     } finally {
       if (seq === parseSeq.current) setParsing(false);
@@ -409,11 +410,8 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
   }
 
   function applyTemplate(template: McpTemplate) {
-    parseSeq.current += 1;
+    schedulePaste("");
     setPasteText("");
-    setResult(null);
-    setPasteError("");
-    setChoices({});
     setManualOpen(true);
     setTemplateId(template.id);
     setAttempted(false);
@@ -535,6 +533,8 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
   }
 
   async function submit() {
+    if (pastePending || submitting) return;
+    const seq = parseSeq.current;
     setAttempted(true);
     setSubmitError("");
     if (pasteActive ? !pasteValid : !manualValid) {
@@ -547,6 +547,7 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
       if (outcome.status === "failed" && outcome.error.code === "paste-expired" && pasteActive) {
         // The paste vault forgets values after 15 minutes: parse again silently and retry once.
         const fresh = await mcpApi.parsePaste(pasteText);
+        if (seq !== parseSeq.current || fresh.candidates.length === 0) return;
         const byName = new Map(fresh.candidates.map(item => [item.name.toLowerCase(), item]));
         const request = buildRequest();
         request.pasteHandle = fresh.pasteHandle ?? undefined;
@@ -845,15 +846,9 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
             id="mcp-paste-box"
             onChange={event => {
               setPasteText(event.target.value);
-              schedulePaste(event.target.value);
+              schedulePaste(event.target.value, (event.nativeEvent as InputEvent).inputType === "insertFromPaste");
             }}
-            onPaste={event => {
-              const text = event.clipboardData.getData("text");
-              if (text) {
-                const next = pasteText ? `${pasteText}${text}` : text;
-                window.setTimeout(() => schedulePaste(pasteRef.current?.value ?? next, true), 0);
-              }
-            }}
+            disabled={submitting}
             placeholder={t("mcp.add.pastePlaceholder")}
             ref={pasteRef}
             rows={pasteActive ? 4 : 5}
@@ -1023,6 +1018,7 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
                     <label className="mcp-field">
                       <span>{t("mcp.add.cwd")}</span>
                       <input autoComplete="off" onChange={event => setCwd(event.target.value)} placeholder={t("mcp.add.cwdPlaceholder")} spellCheck={false} value={cwd} />
+                      <span className="mcp-field-hint">{t("mcp.add.cwdHint")}</span>
                     </label>
                   )}
                   <label className="mcp-check">
@@ -1109,7 +1105,7 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
           <div className="mcp-foot-actions">
             {submitError && <span className="mcp-field-error" role="alert">{submitError}</span>}
             <button className="mcp-btn quiet" disabled={submitting} onClick={requestClose} type="button">{t("mcp.common.cancel")}</button>
-            <button className="mcp-btn solid" disabled={submitting || (!pasteActive && !manualOpen && !templateId) || (pasteActive && sentCandidates.length === 0)} onClick={() => void submit()} ref={submitRef} type="button">
+            <button className="mcp-btn solid" disabled={submitting || pastePending || (!pasteActive && !manualOpen && !templateId) || (pasteActive && sentCandidates.length === 0)} onClick={() => void submit()} ref={submitRef} type="button">
               {submitting ? <Spinner /> : <Glyph name="plus" />} {submitLabel}
             </button>
           </div>

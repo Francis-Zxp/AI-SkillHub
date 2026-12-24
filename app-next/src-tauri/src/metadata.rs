@@ -19,7 +19,20 @@ const MAX_TAGS: usize = 12;
 const MAX_SKILL_SUMMARY_CHARS: usize = 220;
 const MAX_SOURCE_SUMMARY_CHARS: usize = 260;
 
-pub(crate) const ANALYZER_VERSION: &str = "offline-compact-v2";
+pub(crate) const ANALYZER_VERSION: &str = "offline-compact-v3";
+
+pub(crate) fn index_version_current(db: &rusqlite::Connection) -> Result<bool, String> {
+    db.query_row("SELECT EXISTS (SELECT 1 FROM operator_preferences WHERE key='metadata_analyzer_version' AND value=?1)",
+        [ANALYZER_VERSION], |row| row.get(0)).map_err(|e| e.to_string())
+}
+
+pub(crate) fn record_index_version(
+    db: &rusqlite::Connection,
+    timestamp: &str,
+) -> Result<(), String> {
+    db.execute("INSERT OR REPLACE INTO operator_preferences(key,value,updated_at) VALUES('metadata_analyzer_version',?1,?2)",
+        [ANALYZER_VERSION, timestamp]).map(|_| ()).map_err(|e| e.to_string())
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct MetadataAnalysis {
@@ -61,7 +74,7 @@ pub(crate) fn analyze_skill(skill_dir: &Path) -> MetadataAnalysis {
         .and_then(|path| read_text_limited(&path, MAX_DOCUMENT_BYTES))
         .unwrap_or_default();
 
-    let frontmatter_summary = clean_summary(&frontmatter.description);
+    let frontmatter_summary = declared_description(&frontmatter.description);
     let readme_summary = first_meaningful_paragraph(&readme_text);
     let body_summary = first_meaningful_paragraph(&strip_frontmatter(&skill_text));
     let summary = first_nonempty(&[frontmatter_summary, readme_summary.clone(), body_summary]);
@@ -173,6 +186,9 @@ pub(crate) fn analyze_source(source_dir: &Path) -> MetadataAnalysis {
 
     let skill_files = collect_skill_files(source_dir);
     let mut child_names = Vec::new();
+    let mut distinct_names = HashSet::new();
+    let mut root_description = String::new();
+    let mut first_description = String::new();
     let mut child_tags = Vec::new();
     let mut child_category_text = String::new();
     for skill_file in skill_files.iter().take(MAX_SOURCE_SKILLS) {
@@ -190,7 +206,16 @@ pub(crate) fn analyze_source(source_dir: &Path) -> MetadataAnalysis {
         } else {
             parsed.name
         };
-        if !name.is_empty() && child_names.len() < 5 {
+        if first_description.is_empty() || skill_file.parent() == Some(source_dir) {
+            let description = declared_description(&parsed.description);
+            if skill_file.parent() == Some(source_dir) {
+                root_description.clone_from(&description);
+            }
+            if first_description.is_empty() {
+                first_description = description;
+            }
+        }
+        if !name.is_empty() && distinct_names.insert(name.to_lowercase()) {
             child_names.push(name);
         }
         child_tags.extend(parsed.tags);
@@ -201,30 +226,32 @@ pub(crate) fn analyze_source(source_dir: &Path) -> MetadataAnalysis {
     }
 
     let readme_summary = first_meaningful_paragraph(&readme_text);
-    let root_summary = root_skill
-        .as_ref()
-        .map(|analysis| analysis.summary.clone())
-        .unwrap_or_default();
-    let generated_summary = if skill_files.is_empty() {
-        String::new()
-    } else if child_names.is_empty() {
-        format!("包含 {} 个子 Skill。", skill_files.len())
-    } else {
-        format!(
-            "包含 {} 个子 Skill：{}{}。",
-            skill_files.len(),
-            child_names.join("、"),
-            if skill_files.len() > child_names.len() {
-                " 等"
-            } else {
-                ""
-            }
-        )
-    };
+    let folder = source_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let pack_name = folder.split_once("--").map_or(folder, |(repo, _)| repo);
+    let count = child_names.len();
+    let generated_summary =
+        if count == 0 || (count == 1 && child_names[0].eq_ignore_ascii_case(pack_name)) {
+            String::new()
+        } else {
+            format!(
+                "包含 {count} 个子 Skill：{}{}。",
+                child_names[..count.min(5)].join("、"),
+                if count > 5 { " 等" } else { "" }
+            )
+        };
     let purpose = first_nonempty(&[
-        clean_summary(&descriptor.summary),
+        declared_description(&descriptor.summary),
+        if count == 1 {
+            first_description.clone()
+        } else {
+            String::new()
+        },
         readme_summary,
-        root_summary,
+        root_description,
+        first_description,
     ]);
     let summary = if generated_summary.is_empty() {
         compact_description(&purpose, MAX_SOURCE_SUMMARY_CHARS, 2)
@@ -667,56 +694,203 @@ fn strip_frontmatter(raw: &str) -> String {
 }
 
 fn first_meaningful_paragraph(raw: &str) -> String {
-    if raw.trim().is_empty() {
-        return String::new();
-    }
-    let body = strip_frontmatter(raw);
-    let mut paragraph = Vec::new();
-    let mut in_code = false;
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_code = !in_code;
-            continue;
-        }
-        if in_code {
-            continue;
-        }
-        if trimmed.is_empty() {
-            if !paragraph.is_empty() {
-                break;
-            }
-            continue;
-        }
-        if should_skip_markdown_line(trimmed) {
-            continue;
-        }
-        let text = markdown_to_plain(trimmed);
-        if text.chars().count() < 8 {
-            continue;
-        }
-        paragraph.push(text);
-        if paragraph.join(" ").chars().count() >= 240 {
-            break;
-        }
-    }
-    clean_summary(&paragraph.join(" "))
+    description_paragraph(&strip_frontmatter(raw), true)
 }
 
-fn should_skip_markdown_line(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    line.starts_with('#')
-        || line.starts_with("![")
-        || line.starts_with("[![")
-        || line.starts_with('<')
-        || line.starts_with('|')
-        || line == "---"
-        || lower.starts_with("name:")
-        || lower.starts_with("description:")
-        || lower.starts_with("tags:")
-        || lower.starts_with("keywords:")
-        || lower.starts_with("table of contents")
-        || line.starts_with("目录")
+fn declared_description(raw: &str) -> String {
+    description_paragraph(raw, false)
+}
+
+fn description_paragraph(raw: &str, readme: bool) -> String {
+    let body = strip_html(raw);
+    let mut paragraph = String::new();
+    let mut fenced = false;
+    let mut in_intro = readme;
+    let mut admonition = false;
+    for line in body.lines().chain(std::iter::once("")) {
+        let mut line = line.trim();
+        in_intro &= !line.starts_with("## ");
+        // Under the title a one-line quote is often the description itself. Notes, warnings
+        // and quotes further down are not.
+        let quote = line.strip_prefix('>').map(str::trim);
+        admonition = quote.is_some_and(|text| admonition || text.starts_with("[!"));
+        if let Some(text) = quote.filter(|_| in_intro && !admonition) {
+            line = text;
+        }
+        let fence = line.starts_with("```") || line.starts_with("~~~");
+        if fence {
+            fenced = !fenced;
+        }
+        let boundary = fence
+            || fenced
+            || line.is_empty()
+            || line.starts_with(['#', '>', '|'])
+            || line == "---"
+            || line.starts_with("[!") && !line.contains("](")
+            || (line.starts_with('[') && line.contains("]: "));
+        let text = if boundary {
+            String::new()
+        } else {
+            markdown_inline(line)
+        };
+        let text = text.trim();
+        let link_bar = readme
+            && line.contains("](")
+            && (line.matches("](").count() > 1 || !descriptive(text))
+            && !inline_text(line, false).contains(char::is_alphanumeric);
+        if text.is_empty() || noise(text) || link_bar {
+            if !paragraph.is_empty() && !noise(&paragraph) && (!readme || descriptive(&paragraph)) {
+                return clean_summary(&paragraph);
+            }
+            paragraph.clear();
+            continue;
+        }
+        if !paragraph.is_empty() {
+            paragraph.push(' ');
+        }
+        paragraph.push_str(text);
+    }
+    String::new()
+}
+
+fn noise(text: &str) -> bool {
+    let lower = text
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase();
+    let language = |word: &str| {
+        matches!(
+            word.trim()
+                .trim_end_matches(['.', '。'])
+                .to_lowercase()
+                .as_str(),
+            "中文"
+                | "简体中文"
+                | "簡體中文"
+                | "繁體中文"
+                | "繁體中文版"
+                | "english"
+                | "日本語"
+                | "日本語版"
+                | "한국어"
+                | "español"
+                | "português"
+                | "deutsch"
+                | "français"
+                | "русский"
+        )
+    };
+    let parts = text
+        .split(['|', '·', '•', '/', '｜', '、'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    let navigation = |part: &str| {
+        matches!(
+            part.to_lowercase()
+                .trim_matches(|c: char| !c.is_alphanumeric()),
+            "overview"
+                | "installation"
+                | "install"
+                | "usage"
+                | "quick start"
+                | "features"
+                | "examples"
+                | "documentation"
+                | "license"
+                | "目录"
+                | "安装"
+                | "使用"
+        )
+    };
+    // A bar of short items, or a line that begins or ends on its separator, is a menu.
+    let bars = text.matches(['|', '｜']).count();
+    lower.is_empty()
+        || text.trim().starts_with(['|', '｜', '·', '•'])
+        || text.trim().ends_with(['|', '｜', '·', '•'])
+        || (bars > 1 && parts.iter().all(|s| s.chars().count() < 32))
+        || (parts.len() > 1 && parts.iter().all(|s| s.to_lowercase().ends_with(".md")))
+        || language(&lower)
+        || lower
+            .split_once([':', '：'])
+            .is_some_and(|(a, b)| language(a) && b.trim().starts_with("readme"))
+        || navigation(&lower)
+        || lower.starts_with("sponsor ")
+        || lower.contains(" is sponsored by ")
+        || (parts.len() > 1
+            && parts.iter().all(|s| s.chars().count() < 32)
+            && (parts.iter().filter(|s| language(s)).count() * 2 >= parts.len()
+                || parts.iter().any(|s| navigation(s))))
+        || [
+            "new:",
+            "news:",
+            "what's new",
+            "sponsored by",
+            "sponsor:",
+            "sponsors",
+            "赞助",
+            "官网与商业授权",
+            "查看我的新项目",
+            "check out my new",
+            "announcement",
+            "公告",
+            "更名",
+            "renamed ",
+            "项目公告",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+        || (text.trim_start().starts_with('🔔') && lower.contains(" is now "))
+        || lower.contains(" has been renamed ")
+        || lower.contains("更名为")
+        || lower.contains("现已改名")
+        || (text.starts_with(['「', '『', '“', '"']) && text.ends_with(['」', '』', '”', '"']))
+}
+
+fn descriptive(text: &str) -> bool {
+    if text.chars().filter(|c| !c.is_whitespace()).count() < 12 {
+        return false;
+    }
+    let words: Vec<_> = text.split_whitespace().collect();
+    if text.chars().count() <= 22
+        && text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        && !text.contains(['。', '，', '！', '：'])
+    {
+        return [
+            "用",
+            "支持",
+            "帮助",
+            "分析",
+            "生成",
+            "设计",
+            "创建",
+            "整理",
+            "提取",
+            "转换",
+            "检查",
+            "管理",
+            "可安装",
+            "实现",
+            "让",
+            "将",
+        ]
+        .iter()
+        .any(|verb| text.contains(verb));
+    }
+    if text.chars().all(|c| !c.is_alphabetic() || c.is_ascii()) && words.len() <= 7 {
+        let lower = text.to_lowercase();
+        return words.iter().any(|w| {
+            matches!(
+                w.to_ascii_lowercase().as_str(),
+                "is" | "are" | "for" | "to" | "can"
+            )
+        }) || [
+            "use ", "build", "create", "generate", "convert", "analy", "extract", "verify", "make",
+            "help", "render", "design ",
+        ]
+        .iter()
+        .any(|start| lower.starts_with(start));
+    }
+    true
 }
 
 fn extract_usage_section(raw: &str) -> String {
@@ -1113,7 +1287,7 @@ fn clean_summary(value: &str) -> String {
         .replace("[ROUTER-HUB]", "")
         .replace("[CHILD-SKILL]", "")
         .replace("[CONFLICT-DISPATCHER]", "");
-    truncate_chars(&compact_whitespace(&markdown_to_plain(&value)), 600)
+    truncate_chars(&compact_whitespace(&value), 600)
 }
 
 fn clean_usage(value: &str) -> String {
@@ -1124,7 +1298,7 @@ fn clean_usage(value: &str) -> String {
 /// sentence-aware instead of a CSS-only clamp so exported/indexed metadata is concise
 /// on every client, including freshly installed machines.
 pub(crate) fn concise_skill_summary(value: &str) -> String {
-    compact_description(value, MAX_SKILL_SUMMARY_CHARS, 2)
+    compact_description(&declared_description(value), MAX_SKILL_SUMMARY_CHARS, 2)
 }
 
 fn compact_description(value: &str, max_chars: usize, max_sentences: usize) -> String {
@@ -1139,9 +1313,28 @@ fn compact_description(value: &str, max_chars: usize, max_sentences: usize) -> S
     let mut sentence_count = 0usize;
     let mut ended_on_sentence = false;
 
+    let mut quote = None;
     for index in 0..hard_end {
         let current = chars[index];
         let next = chars.get(index + 1).copied();
+        if quote == Some(current) {
+            quote = None;
+            continue;
+        }
+        if quote.is_none() {
+            quote = match current {
+                '“' => Some('”'),
+                '‘' => Some('’'),
+                '「' => Some('」'),
+                '『' => Some('』'),
+                '"' => Some('"'),
+                '\'' if index == 0 || chars[index - 1].is_whitespace() => Some('\''),
+                _ => None,
+            };
+        }
+        if quote.is_some() {
+            continue;
+        }
         let boundary = matches!(current, '。' | '！' | '？' | '!' | '?')
             || (current == '.' && next.map(|value| value.is_whitespace()).unwrap_or(true));
         if boundary {
@@ -1209,27 +1402,168 @@ fn compact_whitespace(value: &str) -> String {
 }
 
 fn markdown_to_plain(value: &str) -> String {
-    let mut output = value
+    markdown_inline(&strip_html(value))
+}
+
+// Consume whole tags, including quoted attributes that span lines.
+fn strip_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    let mut in_anchor = false;
+    while let Some(i) = rest.find(['<', '&']) {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        if let Some(comment) = rest.strip_prefix("<!--") {
+            rest = comment.split_once("-->").map_or("", |(_, tail)| tail);
+            continue;
+        }
+        if rest.starts_with('<')
+            && rest[1..]
+                .trim_start_matches('/')
+                .starts_with(|c: char| c.is_ascii_alphabetic())
+        {
+            let mut quote = None;
+            let end = rest.char_indices().skip(1).find(|(_, c)| {
+                if quote == Some(*c) {
+                    quote = None;
+                } else if quote.is_none() && matches!(c, '"' | '\'') {
+                    quote = Some(*c);
+                }
+                *c == '>' && quote.is_none()
+            });
+            if let Some((end, _)) = end {
+                let tag = rest[1..end]
+                    .trim_start_matches('/')
+                    .split([' ', '\n', '\r', '\t', '/'])
+                    .next()
+                    .unwrap_or("");
+                match tag.to_ascii_lowercase().as_str() {
+                    "a" if rest.starts_with("</") && in_anchor => {
+                        out.push_str("]()");
+                        in_anchor = false;
+                    }
+                    "a" if !rest.starts_with("</") => {
+                        out.push('[');
+                        in_anchor = true;
+                    }
+                    "br" => out.push(' '),
+                    "p" | "div" | "nav" | "section" | "h1" | "h2" => out.push('\n'),
+                    _ => {}
+                }
+                rest = &rest[end + 1..];
+                continue;
+            }
+            return out;
+        }
+        if rest.starts_with('&') {
+            if let Some(end) = rest.as_bytes().iter().take(32).position(|b| *b == b';') {
+                let entity = &rest[1..end];
+                if !entity.is_empty()
+                    && entity
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'#')
+                {
+                    let decoded = match entity {
+                        "amp" => '&',
+                        "lt" => '<',
+                        "gt" => '>',
+                        "quot" => '"',
+                        "apos" => '\'',
+                        "middot" => '·',
+                        _ => entity
+                            .strip_prefix("#x")
+                            .and_then(|n| u32::from_str_radix(n, 16).ok())
+                            .or_else(|| entity.strip_prefix('#').and_then(|n| n.parse().ok()))
+                            .and_then(char::from_u32)
+                            .unwrap_or(' '),
+                    };
+                    out.push(decoded);
+                    rest = &rest[end + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push(rest.as_bytes()[0] as char);
+        rest = &rest[1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn bracket_end(text: &str, open: char, close: char) -> Option<usize> {
+    let mut depth = 0;
+    for (i, c) in text.char_indices().take(4096) {
+        if c == open {
+            depth += 1;
+        }
+        if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn markdown_inline(value: &str) -> String {
+    let linked = inline_text(value, true);
+    let mut out = String::with_capacity(linked.len());
+    let mut code = false;
+    let mut previous = ' ';
+    let mut chars = linked.chars().peekable();
+    while let Some(c) = chars.next() {
+        let next = chars.peek().copied().unwrap_or(' ');
+        match c {
+            '`' => code = !code,
+            _ if code => out.push(c),
+            '_' if previous.is_alphanumeric() && next.is_alphanumeric() => out.push(c),
+            '*' if next == '.' || (previous.is_whitespace() && next.is_whitespace()) => out.push(c),
+            '_' | '*' => {}
+            _ => out.push(c),
+        }
+        previous = c;
+    }
+    out
+}
+
+fn inline_text(value: &str, keep_links: bool) -> String {
+    let mut out = String::new();
+    let mut rest = value
         .trim()
         .trim_start_matches("- ")
-        .trim_start_matches("* ")
-        .trim_start_matches("> ")
-        .replace("**", "")
-        .replace("__", "")
-        .replace('`', "");
-    while let Some(open) = output.find('[') {
-        let Some(close_offset) = output[open + 1..].find("](") else {
-            break;
-        };
-        let close = open + 1 + close_offset;
-        let Some(end_offset) = output[close + 2..].find(')') else {
-            break;
-        };
-        let end = close + 2 + end_offset;
-        let label = output[open + 1..close].to_string();
-        output.replace_range(open..=end, &label);
+        .trim_start_matches("* ");
+    let mut code = false;
+    while let Some(c) = rest.chars().next() {
+        let image = rest.starts_with("![");
+        if c == '`' {
+            code = !code;
+        }
+        if !code && (c == '[' || image) {
+            let link = if image { &rest[1..] } else { rest };
+            if let Some(close) = bracket_end(link, '[', ']') {
+                let dest = &link[close + 1..];
+                let end = if dest.starts_with('(') {
+                    bracket_end(dest, '(', ')')
+                } else if dest.starts_with('[') {
+                    bracket_end(dest, '[', ']')
+                } else {
+                    None
+                };
+                if let Some(end) = end {
+                    let label = &link[1..close];
+                    if keep_links && !image && !label.trim_start().starts_with("![") {
+                        out.push_str(label);
+                    }
+                    rest = &dest[end + 1..];
+                    continue;
+                }
+            }
+        }
+        rest = &rest[c.len_utf8()..];
+        out.push(c);
     }
-    output
+    compact_whitespace(&out)
 }
 
 fn truncate_chars(value: &str, limit: usize) -> String {
@@ -1302,7 +1636,7 @@ mod tests {
 
         let source = analyze_source(&root);
         let skill = analyze_skill(&root);
-        assert!(source.summary.contains("literature retrieval"));
+        assert!(source.summary.contains("Verify scholarly citations"));
         assert!(source.summary.contains("包含 1 个子 Skill：citation-lab"));
         assert!(source.usage_guide.is_empty());
         assert_eq!(skill.category, "Evidence Engineering");
@@ -1322,6 +1656,173 @@ mod tests {
         assert!(compact.contains("multi-panel layouts"));
         assert!(!compact.contains("implementation discussion"));
         assert!(compact.chars().count() <= MAX_SKILL_SUMMARY_CHARS);
+    }
+
+    #[test]
+    fn a_quote_under_the_title_describes_and_a_menu_does_not() {
+        let scholar = "<strong>支持平台</strong>: <a href=\"a\">Claude Code</a> | <a href=\"b\">Codex CLI</a> | <a href=\"c\">Kimi Code CLI</a>\n\n> 面向学术研究和软件开发的半自动研究助手，尤其适合计算机科学与 AI 研究者。\n\n## OwnPI\n\nOwnPI 是一个研究智能体，内置了科研技能。\n";
+        assert_eq!(
+            first_meaningful_paragraph(scholar),
+            "面向学术研究和软件开发的半自动研究助手，尤其适合计算机科学与 AI 研究者。"
+        );
+        let menu = "# T\n\n<a href=\"az\">🇦🇿 Azərbaycanca</a> |\n<a href=\"vi\">🇻🇳 Tiếng Việt</a> |\n\nAn AI skill that provides design intelligence for building interfaces.\n";
+        assert_eq!(
+            first_meaningful_paragraph(menu),
+            "An AI skill that provides design intelligence for building interfaces."
+        );
+        for bar in [
+            "> **New:** Another Tool — a free assistant that runs on your desktop.",
+            "> 📄 中文版: [README.md](README.md) · 📜 Changelog: [CHANGELOG.md](CHANGELOG.md)",
+        ] {
+            assert_eq!(
+                first_meaningful_paragraph(&format!(
+                    "# T\n\n{bar}\n\nA collection of research skills for AI agents.\n"
+                )),
+                "A collection of research skills for AI agents."
+            );
+        }
+        let note = "# T\n\n> [!IMPORTANT]\n> Restart the application after you install this package.\n\nDraws charts for research papers from a data file.\n\n## Usage\n\n> Later quotes are not the description of anything.\n";
+        assert_eq!(
+            first_meaningful_paragraph(note),
+            "Draws charts for research papers from a data file."
+        );
+    }
+
+    #[test]
+    fn skips_readme_front_matter_and_navigation() {
+        let good = "在你的 agent 里打一句话，拿回一份能交付的设计。";
+        for prefix in [
+            "&nbsp;![version](badge.svg)", "[![release](badge.svg)](https://example.org)",
+            "English | 繁體中文版 | 日本語版 | 한국어 | Español | Português。",
+            "[中文](README.md) | [English](en.md)。", "English · 中文 · 日本語 · 한국어 · Deutsch · Español。",
+            "English · 简体中文。", "English: README.md.", "sponsored by cfo.ai.\n\n![logo](img)",
+            "> *「打字。回车。一份能交付的设计。」*\n> *\"Type. Hit enter. Deliver.\"*",
+            "<p align=\"center\">\n<a\n href=\"#overview\">Overview</a> ·\n<a href=\"#install\">Install</a></p>",
+            "&nbsp;&nbsp;<a href=\"https://example.org\"><img\n alt=\"badge\" src=\"badge.svg\"></a>",
+            "Overview · AI Prompt Library · Installation。", "SciPilot Skills family.",
+            "🔔 Example Name is now A Different Name.", "查看我的新项目 Multica —— 提供团队服务。",
+            "官网与商业授权，请访问网站。", "<!-- badges\n and links -->",
+        ] {
+            assert_eq!(first_meaningful_paragraph(&format!("{prefix}\n\n**{good}**")), good, "{prefix}");
+        }
+        assert_eq!(first_meaningful_paragraph("<div align='center'><b>_187 个可安装 AI Agent Skills_，<br />帮助生成图表。</b></div>"),
+            "187 个可安装 AI Agent Skills， 帮助生成图表。");
+        assert_eq!(
+            concise_skill_summary("Create [graphs](docs/plot(v1))<br>with _raw_data_."),
+            "Create graphs with raw_data."
+        );
+        assert_eq!(
+            compact_description("Use “Type. Hit enter.” to build it. Next.", 200, 1),
+            "Use “Type. Hit enter.” to build it."
+        );
+    }
+
+    #[test]
+    fn source_prefers_distinct_skill_and_manifest_and_falls_back_to_child() {
+        let dir = temp_dir("priority");
+        let root = dir.join("example--owner");
+        for tool in ["first", "second"] {
+            let skill = root.join(tool);
+            fs::create_dir_all(&skill).unwrap();
+            fs::write(
+                skill.join("SKILL.md"),
+                "---\nname: example\ndescription: Build **charts**<br>for papers.\n---",
+            )
+            .unwrap();
+            assert_eq!(analyze_skill(&skill).summary, "Build charts for papers.");
+        }
+        fs::write(
+            root.join("README.md"),
+            "Generate useful results for this sample project.",
+        )
+        .unwrap();
+        assert_eq!(analyze_source(&root).summary, "Build charts for papers.");
+        fs::write(
+            root.join(".skillhub-source.json"),
+            r#"{"summary":"Explicit purpose."}"#,
+        )
+        .unwrap();
+        assert_eq!(analyze_source(&root).summary, "Explicit purpose.");
+        fs::remove_file(root.join(".skillhub-source.json")).unwrap();
+        fs::write(
+            root.join("SKILL.md"),
+            "---\nname: other\ndescription: Root description.\n---",
+        )
+        .unwrap();
+        assert!(analyze_source(&root)
+            .summary
+            .starts_with("Generate useful results"));
+        fs::write(root.join("README.md"), "中文 | English").unwrap();
+        assert!(analyze_source(&root)
+            .summary
+            .starts_with("Root description."));
+        fs::rename(root.join("SKILL.md"), root.join("second/SKILL2.md")).unwrap();
+        let other = root.join("zzz");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("SKILL.md"), "---\nname: other\n---").unwrap();
+        let summary = analyze_source(&root).summary;
+        assert_eq!(
+            summary,
+            "Build charts for papers. 包含 2 个子 Skill：example、other。"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "set SKILLHUB_README_CORPUS to a directory of sample repositories"]
+    fn readme_corpus() {
+        let root = std::env::var_os("SKILLHUB_README_CORPUS").expect("SKILLHUB_README_CORPUS");
+        let mut dirs = fs::read_dir(root)
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_type().unwrap().is_dir())
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>();
+        dirs.sort();
+        for dir in dirs {
+            let candidate = find_readme(&dir)
+                .and_then(|p| read_text_limited(&p, MAX_DOCUMENT_BYTES))
+                .map(|raw| first_meaningful_paragraph(&raw))
+                .unwrap_or_default();
+            println!(
+                "{}\t{}\tREADME: {}",
+                dir.display(),
+                analyze_source(&dir).summary,
+                candidate
+            );
+        }
+    }
+
+    #[test]
+    fn analyzer_version_only_becomes_current_on_committed_index_refresh() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE operator_preferences(key TEXT PRIMARY KEY, value TEXT, updated_at TEXT);
+            INSERT INTO operator_preferences VALUES ('metadata_analyzer_version','offline-compact-v2','1');").unwrap();
+        assert!(!index_version_current(&db).unwrap());
+        let tx = db.transaction().unwrap();
+        record_index_version(&tx, "2").unwrap();
+        tx.rollback().unwrap();
+        assert!(!index_version_current(&db).unwrap());
+        record_index_version(&db, "3").unwrap();
+        assert!(index_version_current(&db).unwrap());
+    }
+
+    #[test]
+    fn declared_routing_conditions_survive_cleanup() {
+        let code = "Check `__init__.py` and *.rs when importing a module.";
+        assert_eq!(
+            concise_skill_summary(code),
+            "Check __init__.py and *.rs when importing a module."
+        );
+        let text = "当用户希望生成统计图、表格、流程图时，使用 **figure_tools**。";
+        assert_eq!(
+            concise_skill_summary(text),
+            "当用户希望生成统计图、表格、流程图时，使用 figure_tools。"
+        );
+        assert_eq!(
+            concise_skill_summary("[ROUTER-HUB] Use this pack to find the correct drafting tool."),
+            "Use this pack to find the correct drafting tool."
+        );
     }
 
     #[test]

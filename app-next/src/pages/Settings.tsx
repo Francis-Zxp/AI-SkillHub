@@ -143,10 +143,17 @@ export function Settings({
     if (!section) return;
     const element = document.getElementById(`settings-${section}`);
     if (!element) return;
-    element.scrollIntoView({ block: "start", behavior: "smooth" });
+    // Scroll in a later task: when Settings mounts in the same commit as the page change, App's
+    // scroll-to-top for the new page runs after this effect and would cancel a smooth scroll
+    // started here, leaving the page at the top.
+    const scroll = window.setTimeout(() => element.scrollIntoView({ block: "start", behavior: "smooth" }), 0);
     element.classList.add("flash");
     const timer = window.setTimeout(() => element.classList.remove("flash"), 1600);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(scroll);
+      window.clearTimeout(timer);
+      element.classList.remove("flash");
+    };
   }, [focus]);
 
   function sourceUpdateProblemMessage(status: string, action = "") {

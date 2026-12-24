@@ -182,6 +182,47 @@ fn same_manifest_bytes(entry: &Path, original_manifest: &Path) -> bool {
     }
 }
 
+/// Removes only the named entries, and only those SkillHub owns: an intact
+/// sealed manifest (personal files beside it stay) or a link into the managed
+/// source root. Used when both tools that read the folder are uninstalled but
+/// still taken over; the folder is never created and nothing is written.
+pub fn prune_shared(
+    root: &Path,
+    names: &[String],
+    managed_source_root: &Path,
+) -> Result<SharedSyncReport, String> {
+    let mut report = SharedSyncReport::default();
+    if !root.is_dir() {
+        return Ok(report);
+    }
+    if !root.is_absolute()
+        || !managed_source_root.is_absolute()
+        || paths_equal(root, managed_source_root)
+    {
+        return Err("Shared and source Skills directories must be distinct absolute paths".into());
+    }
+    check_directory(root)?;
+    for name in names.iter().filter(|name| valid_entry_name(name)) {
+        let path = root.join(name);
+        if managed_link(&path, managed_source_root) {
+            remove_directory_link(&path).map_err(|e| e.to_string())?;
+            report.removed.push(name.clone());
+        } else if is_managed_entry(&path) {
+            apply_changes(vec![Change::Remove(path.join("SKILL.md"))])?;
+            report.removed.push(name.clone());
+        }
+    }
+    Ok(report)
+}
+
+/// Whether `name` in the shared folder is still SkillHub's (see `prune_shared`).
+pub fn holds_managed_entry(root: &Path, name: &str, managed_source_root: &Path) -> bool {
+    valid_entry_name(name) && {
+        let path = root.join(name);
+        managed_link(&path, managed_source_root) || is_managed_entry(&path)
+    }
+}
+
 /// `path` is an entry directory, not its SKILL.md. Links never count as entries.
 pub fn is_managed_entry(path: &Path) -> bool {
     path.is_dir()
@@ -330,7 +371,7 @@ fn paths_equal(left: &Path, right: &Path) -> bool {
     normalize(left) == normalize(right)
 }
 
-fn managed_link(path: &Path, managed_source_root: &Path) -> bool {
+pub(super) fn managed_link(path: &Path, managed_source_root: &Path) -> bool {
     if !is_link(path).unwrap_or(false) {
         return false;
     }
@@ -557,8 +598,14 @@ fn wrapper(fallback_name: &str, source: &Path) -> Result<String, String> {
         .to_string_lossy()
         .replace('\\', "/");
     // JSON strings are valid YAML quoted scalars, including colons and newlines.
+    // A prompt entry stays something the user calls, in these tools as well.
+    let manual_only = if field(&original, "disable-model-invocation").as_deref() == Some("true") {
+        "disable-model-invocation: true\n"
+    } else {
+        ""
+    };
     let body = format!(
-        "---\nname: {}\ndescription: {}\n---\n\nRead the original skill instructions before performing this skill: [{}](<{}>).\nResolve its relative files and scripts from the original skill directory: `{}`.\nFollow that original SKILL.md; this entry only makes it discoverable.\n\n<!-- source-sha256:{:x} -->\n",
+        "---\nname: {}\ndescription: {}\n{manual_only}---\n\nRead the original skill instructions before performing this skill: [{}](<{}>).\nResolve its relative files and scripts from the original skill directory: `{}`.\nFollow that original SKILL.md; this entry only makes it discoverable.\n\n<!-- source-sha256:{:x} -->\n",
         serde_json::to_string(&name).map_err(|e| e.to_string())?,
         serde_json::to_string(&description).map_err(|e| e.to_string())?,
         name, source_path, parent, Sha256::digest(original.as_bytes())
@@ -752,6 +799,42 @@ mod tests {
         entries[0].1 = original;
         fs::create_dir_all(&root).unwrap();
         (base, root, source_root, entries)
+    }
+
+    #[test]
+    fn prune_removes_only_the_named_entries_skillhub_owns() {
+        let (base, root, source_root, mut entries) = shared_fixture();
+        let second = source_root.join("second").join("SKILL.md");
+        fs::create_dir_all(second.parent().unwrap()).unwrap();
+        fs::write(&second, "---\nname: second\ndescription: d\n---\nbody\n").unwrap();
+        entries.push(("second".into(), second));
+        sync_shared(&root, &entries, &source_root).unwrap();
+        fs::write(root.join("author-skill").join("personal.txt"), "keep").unwrap();
+        fs::create_dir_all(root.join("mine")).unwrap();
+        fs::write(root.join("mine").join("SKILL.md"), "personal").unwrap();
+
+        let names = ["author-skill", "mine", "../outside", "missing"].map(String::from);
+        let report = prune_shared(&root, &names, &source_root).unwrap();
+        assert_eq!(report.removed, ["author-skill"]);
+        assert!(!holds_managed_entry(&root, "author-skill", &source_root));
+        assert_eq!(
+            fs::read_to_string(root.join("author-skill").join("personal.txt")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("mine").join("SKILL.md")).unwrap(),
+            "personal"
+        );
+        // The entry the user kept is untouched.
+        assert!(holds_managed_entry(&root, "second", &source_root));
+        // Nothing is created when the folder is gone.
+        let absent = base.join("absent");
+        assert!(prune_shared(&absent, &names, &source_root)
+            .unwrap()
+            .removed
+            .is_empty());
+        assert!(!absent.exists());
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

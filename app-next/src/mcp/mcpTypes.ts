@@ -27,7 +27,7 @@ export type McpErrorCode =
   | "client-not-installed" | "client-unsupported" | "transport-unsupported"
   | "config-unreadable" | "config-jsonc" | "config-parse-failed" | "config-too-large"
   | "config-changed" | "config-ambiguous-project" | "codex-structured-env" | "stuck-transaction"
-  | "secret-name-invalid" | "secret-name-reserved" | "secret-value-invalid" | "env-write-failed"
+  | "batch-env-conflict" | "secret-name-invalid" | "secret-name-reserved" | "secret-value-invalid" | "env-write-failed"
   | "paste-unrecognized" | "paste-too-large" | "paste-expired"
   | "undo-unavailable" | "undo-conflict"
   | "test-preview-required" | "test-busy"
@@ -68,6 +68,7 @@ export type McpCellState =
 export type McpCellReason =
   | McpReadonlyReason
   | "transport-unsupported" | "name-incompatible"
+  | "codex-builtin" | "codex-managed"                 // Codex's own components: elsewhere / in Codex
   | "needs-inline-consent" | "missing-secret"          // blocked
   | "write-failed" | "stuck-transaction"               // error
   | "entry-removed-outside" | "entry-edited-outside" | "entry-added-outside"; // changed-outside
@@ -77,9 +78,11 @@ export type McpCell = {
   state: McpCellState;
   reason?: McpCellReason;
   errorMessage?: string;                        // secret-free zh fallback for state "error"
+  errorCode?: McpErrorCode;                     // state "error": code of the failed write, shown in the UI language
   presentInFile: boolean;
   disabledInFile: boolean;                      // codex: entry present with enabled = false
-  outOfDate: boolean;                           // on, but file holds an older projection SkillHub wrote → silent resync offered
+  desiredEnabled: boolean;                      // the library's wanted state for this client; a retry re-applies it
+  outOfDate: boolean;                         // on, but file holds an older projection SkillHub wrote → silent resync offered
   windowsFixAvailable: boolean;                 // claude-*: npx-family entry written without cmd /c
   projectCount: number;                         // project/local bindings of this server in this client
 };
@@ -124,6 +127,7 @@ export type McpServerSource =
   | { kind: "manual" };
 
 export type McpServerRow = {
+  libraryOnlyRemoval?: boolean;
   id: string;
   name: string;
   displayName: string;
@@ -212,6 +216,7 @@ export type McpServerDetail = {
 
 // ---------- write outcomes ----------
 export type McpClientResult = {
+  retryCells?: McpSetCellRequest[];
   clientId: McpClientId;
   scope: McpScope;
   projectLabel?: string;
@@ -241,7 +246,7 @@ export type McpEntryPreview = {
 };
 
 export type McpConfirmationKind =
-  | "remove-from-library" | "remove-from-client" | "overwrite-different" | "changed-outside"
+  | "remove-library-only" | "remove-from-library" | "remove-from-client" | "overwrite-different" | "changed-outside"
   | "rollback" | "overwrite-env-var" | "delete-env-var" | "inline-secret" | "resync";
 
 export type McpConfirmationItem = {
@@ -255,6 +260,7 @@ export type McpConfirmationItem = {
 };
 
 export type McpConfirmation = {
+  steps?: McpOperationSummary[];
   kinds: McpConfirmationKind[];                 // usually one; e.g. ["changed-outside","overwrite-different"]
   confirmToken: string;
   items: McpConfirmationItem[];
@@ -266,13 +272,14 @@ export type McpWriteOutcome =
   | { kind: "done"; operationId: string; undoToken: string | null; summary: McpOperationSummary;
       results: McpClientResult[]; generation: number }
   | { kind: "needs-confirmation"; confirmation: McpConfirmation }
-  | { kind: "noop"; reason: "already-in-state" | "nothing-selected" };
+  | { kind: "noop"; reason: "already-in-state" | "nothing-selected" | "missing-secret" }; // missing-secret: mcp_set_cell only
 
 // ---------- requests ----------
 export type McpEmptyRequest = Record<string, never>;
 export type McpGetServerRequest = { serverId: string };
 export type McpImportRequest = { reason: "first-run" | "onboarding" | "user"; clientIds?: McpClientId[] };
 export type McpSetCellRequest = {
+  placement?: McpAddRequest["placement"];
   serverId: string; clientId: McpClientId; enabled: boolean;
   allowInline?: boolean;                        // consent: write literal secret values into this client file
   confirmToken?: string;
@@ -365,7 +372,7 @@ export type McpHistoryEntry = {
   envVarNames: string[];
   partial: boolean;
   undoAvailable: boolean;
-  undoUnavailableReason?: "expired" | "already-undone" | "superseded" | "import-only" | "legacy-changed";
+  undoUnavailableReason?: "expired" | "already-undone" | "superseded" | "import-only" | "legacy-changed" | "name-reused";
   legacySnapshotId?: string;                    // pre-3.3 plan/apply snapshots
 };
 

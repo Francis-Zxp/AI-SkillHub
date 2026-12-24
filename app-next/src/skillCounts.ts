@@ -190,21 +190,23 @@ function deriveLibraryRows(snapshot: SnapshotInput): LibraryRow[] {
     const owned = ownedBySource.get(source.id) ?? [];
     const callable = owned.filter(skill => isCallableSkill(skill, owned.length));
     const sourceFolder = resolveFolder(source.userFolderId);
-    const kind: LibraryRowKind = callable.length > 0
-      ? "pack"
-      : source.sourceType === "prompt" || source.sourceType === "mixed" ? "prompt" : "empty";
+    // A prompt source stays a prompt source when it has a generated entry to call.
+    const kind: LibraryRowKind = source.sourceType === "prompt"
+      ? "prompt"
+      : callable.length > 0 ? "pack" : source.sourceType === "mixed" ? "prompt" : "empty";
     rows.push({
       key: source.id,
       kind,
       source,
       skill: null,
-      skills: callable,
+      // A prompt source's generated entry is how it is called, not a skill it holds.
+      skills: kind === "prompt" ? [] : callable,
       ownedSkills: owned,
       unit: unitsById.get(source.id) ?? null,
       targets: targetsByUnit.get(source.id) ?? [],
       governance: governanceById.get(source.id) ?? null,
       folderId: sourceFolder,
-      skillFolderIds: callable.map(skill => resolveFolder(skill.userFolderId) || sourceFolder)
+      skillFolderIds: kind === "prompt" ? [] : callable.map(skill => resolveFolder(skill.userFolderId) || sourceFolder)
     });
   }
   for (const skill of standalone) {
@@ -309,4 +311,28 @@ export function countSkills(snapshot: SnapshotInput | null | undefined, scope: C
     if (state.problem) counts.problemRows += 1;
   }
   return counts;
+}
+
+/** The name an AI tool accepts for a skill: the backend's call name, else its folder. */
+function skillCallName(skill: SkillCard): string {
+  return skill.invocationName?.trim() || skill.folderName.trim() || skill.name.trim();
+}
+
+/**
+ * What "复制调用名" copies for a whole row, on the row and in the drawer alike: the entry the
+ * AI tools list. For a pack that is the delivered parent entry (`unit.entryName`, such as
+ * `cell-cns-figure-yrui-cmd-fcd6a858f2c9`), never the raw source folder or a child's name.
+ */
+export function rowCallName(row: Pick<LibraryRow, "skill" | "skills" | "ownedSkills" | "unit">): string {
+  if (row.skill) return skillCallName(row.skill);
+  const delivered = row.unit?.kind === "source" ? (row.unit.entryName ?? "").trim() : "";
+  if (delivered) return delivered;
+  const entry = row.ownedSkills.find(skill => isGeneratedRouterSkill(skill)) ?? row.skills[0];
+  return entry ? skillCallName(entry) : "";
+}
+
+/** The user's own note on a pack; "" when the note is only the automatic summary. */
+export function sourceManualNote(source: Pick<SourceCard, "note" | "manualNote" | "metadataOrigin">): string {
+  const manual = source.manualNote ?? (source.metadataOrigin ?? "").startsWith("manual");
+  return manual ? (source.note ?? "").trim() : "";
 }

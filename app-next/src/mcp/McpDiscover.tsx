@@ -1,6 +1,7 @@
 // "发现" tab (contract §6.8): the verified Origin recipe (collapsed, detection only on click),
 // the built-in templates, and GitHub import. Browsing this tab never starts a process and never
 // fetches anything until the user presses a button.
+import { useImeFormGuard } from "../keyboard";
 import { useEffect, useState } from "react";
 import type { McpAddRequest, McpClientId, McpLibrarySnapshot, McpTemplate, McpTemplateId } from "./mcpTypes";
 import { mcpApi } from "./mcpApi";
@@ -33,6 +34,7 @@ export default function McpDiscover({
   onOpenExisting: (name: string) => void;
   focusRecipe?: boolean;
 }) {
+  const imeGuard = useImeFormGuard();
   const [templates, setTemplates] = useState<McpTemplate[] | null>(templateCache);
   const [source, setSource] = useState("");
   const [reading, setReading] = useState(false);
@@ -114,6 +116,7 @@ export default function McpDiscover({
         <h3 id="mcp-discover-github">{t("mcp.discover.github")}</h3>
         <p className="mcp-muted small">{t("mcp.discover.githubHint")}</p>
         <form
+          {...imeGuard}
           className="mcp-github-form"
           onSubmit={async event => {
             event.preventDefault();

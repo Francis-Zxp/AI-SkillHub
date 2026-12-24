@@ -144,19 +144,10 @@ impl StdioSession {
             let Ok(message) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            if message.get("id").and_then(Value::as_u64) != Some(id) {
+            if message.get("method").is_some() {
                 continue;
             }
-            if let Some(error) = message.get("error") {
-                return Err(format!(
-                    "{method} 返回错误：{}",
-                    error
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown")
-                ));
-            }
-            return Ok(message.get("result").cloned().unwrap_or(Value::Null));
+            return rpc_result(message, id, method);
         }
     }
 
@@ -438,10 +429,15 @@ fn plan_run(ctx: &McpLibraryContext, target: &library::TestTarget) -> PlannedRun
             )
         }
         Transport::Http | Transport::Sse => {
-            let url = spec
-                .url
-                .as_deref()
-                .map(|url| url.split(['?', '#']).next().unwrap_or_default().to_string());
+            // Scheme, host and path only, with an account part or a key-like
+            // path segment masked like everywhere else.
+            let url = spec.url.as_deref().map(|url| {
+                library::masked_url(url)
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_string()
+            });
             let (_, missing) = library::test_headers(ctx, spec);
             ("http", None, url, None, None, missing)
         }
@@ -521,12 +517,53 @@ impl ProbeOutcome {
     }
 }
 
-fn tool_count(result: &Value) -> u32 {
-    result
-        .get("tools")
-        .and_then(Value::as_array)
-        .map(|tools| tools.len() as u32)
-        .unwrap_or_default()
+fn rpc_result(mut reply: Value, id: u64, method: &str) -> Result<Value, String> {
+    let invalid = || "服务的回应不是 MCP 格式。".to_string();
+    if reply["jsonrpc"] != "2.0" || reply["id"].as_u64() != Some(id) {
+        return Err(invalid());
+    }
+    if let Some(error) = reply.get("error") {
+        return Err(format!(
+            "{method} 返回错误：{}",
+            error["message"].as_str().unwrap_or("unknown")
+        ));
+    }
+    let result = reply.get_mut("result").ok_or_else(invalid)?.take();
+    let valid = match method {
+        "initialize" => {
+            result["protocolVersion"]
+                .as_str()
+                .is_some_and(|v| !v.trim().is_empty())
+                && result["capabilities"].is_object()
+                && result["capabilities"]
+                    .get("tools")
+                    .is_none_or(Value::is_object)
+        }
+        "tools/list" => result["tools"].is_array(),
+        _ => true,
+    };
+    if valid {
+        Ok(result)
+    } else {
+        Err(invalid())
+    }
+}
+
+fn probe_success(initialized: &Value, count: u32) -> ProbeOutcome {
+    let field = |pointer: &str| {
+        initialized
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(|value| value.chars().take(80).collect())
+    };
+    ProbeOutcome {
+        status: "ok",
+        message_code: "ok",
+        message: format!("可用 · {count} 个工具"),
+        tools_count: Some(count),
+        server_name: field("/serverInfo/name"),
+        server_version: field("/serverInfo/version"),
+    }
 }
 
 /// initialize → notifications/initialized → tools/list, then stop. Never
@@ -607,42 +644,31 @@ pub(crate) fn run_stdio_probe(
         progress("stopping");
         return ProbeOutcome::failure("failed", "exit-early", "启动后很快退出了。");
     }
-    progress("tools-list");
-    let tools = match session.request(2, "tools/list", json!({})) {
-        Ok(result) => result,
-        Err(error) => {
-            let outcome = classify(error, &session);
-            progress("stopping");
-            return outcome;
+    let count = if initialized["capabilities"].get("tools").is_some() {
+        progress("tools-list");
+        match session.request(2, "tools/list", json!({})) {
+            Ok(result) => result["tools"].as_array().expect("validated tools").len() as u32,
+            Err(error) => {
+                progress("stopping");
+                return classify(error, &session);
+            }
         }
+    } else {
+        0
     };
     progress("stopping");
-    let count = tool_count(&tools);
-    let field = |pointer: &str| {
-        initialized
-            .pointer(pointer)
-            .and_then(Value::as_str)
-            .map(|value| value.chars().take(80).collect::<String>())
-    };
-    ProbeOutcome {
-        status: "ok",
-        message_code: "ok",
-        message: format!("可用 · {count} 个工具"),
-        tools_count: Some(count),
-        server_name: field("/serverInfo/name"),
-        server_version: field("/serverInfo/version"),
-    }
+    probe_success(&initialized, count)
 }
 
-fn parse_rpc_body(body: &str) -> Option<Value> {
+fn parse_rpc_body(body: &str, id: u64) -> Option<Value> {
     if let Ok(value) = serde_json::from_str::<Value>(body) {
         return Some(value);
     }
-    // SSE: the last `data:` line that parses as JSON-RPC.
+    // An SSE stream may also carry notifications.
     body.lines()
         .filter_map(|line| line.strip_prefix("data:"))
         .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
-        .next_back()
+        .find(|value| value["id"].as_u64() == Some(id))
 }
 
 fn run_http_probe(
@@ -715,25 +741,21 @@ fn run_http_probe(
                 }
             };
             let session_id = response.header("Mcp-Session-Id").map(str::to_string);
+            let Some(id) = body["id"].as_u64() else {
+                return Ok((Value::Null, session_id));
+            };
+            let invalid =
+                || ProbeOutcome::failure("failed", "invalid-response", "服务的回应不是 MCP 格式。");
             let mut text = String::new();
-            let _ = response
+            response
                 .into_reader()
                 .take(1024 * 1024)
-                .read_to_string(&mut text);
-            let value = parse_rpc_body(&text).ok_or_else(|| {
-                ProbeOutcome::failure("failed", "invalid-response", "服务的回应不是 MCP 格式。")
-            })?;
-            if value.get("error").is_some() {
-                return Err(ProbeOutcome::failure(
-                    "failed",
-                    "invalid-response",
-                    "服务返回了错误。",
-                ));
-            }
-            Ok((
-                value.get("result").cloned().unwrap_or(Value::Null),
-                session_id,
-            ))
+                .read_to_string(&mut text)
+                .map_err(|_| invalid())?;
+            let reply = parse_rpc_body(&text, id).ok_or_else(invalid)?;
+            let result = rpc_result(reply, id, body["method"].as_str().unwrap_or_default())
+                .map_err(|message| ProbeOutcome::failure("failed", "invalid-response", message))?;
+            Ok((result, session_id))
         };
     progress("initialize");
     let (initialized, session) = match post(
@@ -750,33 +772,25 @@ fn run_http_probe(
         Ok(result) => result,
         Err(outcome) => return outcome,
     };
-    let _ = post(
+    if let Err(outcome) = post(
         &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
         session.as_deref(),
-    );
-    progress("tools-list");
-    let tools = match post(
-        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
-        session.as_deref(),
     ) {
-        Ok((tools, _)) => tools,
-        Err(outcome) => return outcome,
-    };
-    let count = tool_count(&tools);
-    ProbeOutcome {
-        status: "ok",
-        message_code: "ok",
-        message: format!("可用 · {count} 个工具"),
-        tools_count: Some(count),
-        server_name: initialized
-            .pointer("/serverInfo/name")
-            .and_then(Value::as_str)
-            .map(|value| value.chars().take(80).collect()),
-        server_version: initialized
-            .pointer("/serverInfo/version")
-            .and_then(Value::as_str)
-            .map(|value| value.chars().take(80).collect()),
+        return outcome;
     }
+    let count = if initialized["capabilities"].get("tools").is_some() {
+        progress("tools-list");
+        match post(
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+            session.as_deref(),
+        ) {
+            Ok((result, _)) => result["tools"].as_array().expect("validated tools").len() as u32,
+            Err(outcome) => return outcome,
+        }
+    } else {
+        0
+    };
+    probe_success(&initialized, count)
 }
 
 /// Runs the test the user confirmed. Not under the write lock: it never
@@ -948,6 +962,73 @@ mod tests {
     }
 
     /// T4: resolution checks files on PATH × PATHEXT and never spawns.
+    #[test]
+    fn audit_d11_http_probe_requires_matching_rpc_results_and_respects_capabilities() {
+        use std::net::TcpListener;
+        let probe = |responses: Vec<Value>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let url = format!("http://{address}");
+            let worker = std::thread::spawn(move || {
+                for body in responses {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut reader = std::io::BufReader::new(&stream);
+                    let mut length = 0;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap() == 0 {
+                            return;
+                        }
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(value) =
+                            line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    reader.read_exact(&mut vec![0; length]).unwrap();
+                    let body = body.to_string();
+                    write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+                }
+            });
+            let result = run_http_probe(&url, &[], Duration::from_secs(2), "test", &|_| {});
+            if !worker.is_finished() {
+                let _ = std::net::TcpStream::connect(address);
+            }
+            worker.join().unwrap();
+            result
+        };
+        let rpc = |id, result| json!({"jsonrpc":"2.0","id":id,"result":result});
+        let init = json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}});
+        for bad in [
+            json!({}),
+            rpc(9, init.clone()),
+            json!({"jsonrpc":"1.0","id":1,"result":init}),
+            rpc(1, json!({"capabilities":{}})),
+        ] {
+            assert_eq!(probe(vec![bad]).message_code, "invalid-response");
+        }
+        for bad in [
+            rpc(9, json!({"tools":[]})),
+            rpc(2, json!({})),
+            rpc(2, json!({"tools":{}})),
+            json!({"id":2,"result":{"tools":[]}}),
+        ] {
+            assert_eq!(
+                probe(vec![rpc(1, init.clone()), Value::Null, bad]).message_code,
+                "invalid-response"
+            );
+        }
+        let no_tools = probe(vec![
+            rpc(1, json!({"protocolVersion":"2025-06-18","capabilities":{}})),
+            Value::Null,
+        ]);
+        assert_eq!(no_tools.status, "ok");
+        assert_eq!(no_tools.tools_count, Some(0));
+    }
+
     #[test]
     fn runner_resolution_uses_path_and_pathext_without_spawning() {
         let root = temp_dir("runner");

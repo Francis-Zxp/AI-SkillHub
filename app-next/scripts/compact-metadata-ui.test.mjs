@@ -18,7 +18,7 @@ test("offline recognition stores concise summaries and leaves the legacy usage f
   assert.match(backend, /MAX_SKILL_SUMMARY_CHARS: usize = 220/);
   assert.match(backend, /MAX_SOURCE_SUMMARY_CHARS: usize = 260/);
   assert.match(backend, /compact_description\(&purpose, 150, 1\)/);
-  assert.match(backend, /包含 \{\} 个子 Skill：/);
+  assert.match(backend, /包含 \{count\} 个子 Skill：/);
   assert.match(backend, /usage_guide: String::new\(\)/);
   assert.doesNotMatch(indexer, /使用方法：\{\}/);
   assert.match(indexer, /note: String::new\(\)/);

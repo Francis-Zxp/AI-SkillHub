@@ -112,6 +112,7 @@ export function McpRecipeCard({ runtimeAvailable, snapshot, onAdd, onEnable }: P
       return { id: client.id, label: client.label, connected: cell?.state === "on", changed: cell?.state === "changed-outside" };
     }), [snapshot, originRow]);
   const notConnected = clientOptions.filter(option => !option.connected).map(option => option.id);
+  const connectedIds = clientOptions.filter(option => option.connected).map(option => option.id);
   const selected = (chosen ?? notConnected).filter(id => notConnected.includes(id));
   const connectedLabels = clientOptions.filter(option => option.connected).map(option => option.label);
 
@@ -128,7 +129,10 @@ export function McpRecipeCard({ runtimeAvailable, snapshot, onAdd, onEnable }: P
   }
 
   async function connect(current: RecipeStatus, replace = false) {
-    if (selected.length === 0) {
+    // Switching the listed origin to this runtime also rewrites the tools it is already on in, so
+    // it works when every tool is already ticked (nothing left to select).
+    const targets = replace ? Array.from(new Set([...selected, ...connectedIds])) : selected;
+    if (targets.length === 0) {
       setError(rt("chooseHost"));
       return;
     }
@@ -151,7 +155,7 @@ export function McpRecipeCard({ runtimeAvailable, snapshot, onAdd, onEnable }: P
         // onConflict omitted: a different same-name entry in a client file gets the backend's
         // plain-language overwrite question; "overwrite" only after the user said yes above.
         const candidate = replace ? { input: recipeInput(current.runtimePython), onConflict: "overwrite" as const } : { input: recipeInput(current.runtimePython) };
-        outcome = await onAdd({ candidates: [candidate], clientIds: selected } as McpAddRequest);
+        outcome = await onAdd({ candidates: [candidate], clientIds: targets } as McpAddRequest);
       }
       setChosen(null);
       setPhase("");
@@ -170,11 +174,37 @@ export function McpRecipeCard({ runtimeAvailable, snapshot, onAdd, onEnable }: P
       setStatus(installed);
       setPhase("");
       if (notConnected.length > 0 && selected.length > 0) await connect(installed);
+      else if (needsRuntimeSwitch(installed)) await switchRuntime(installed);
       else await verify();
     } catch (reason) {
       setError(errorMessage(reason));
       setPhase("");
       await detect(false);
+    }
+  }
+
+  /**
+   * The backend finds no tool that starts this runtime, yet origin is already on in every tool the
+   * card lists: the listed origin starts another Python (or sits only in tools the check does not
+   * read). Nothing is left to tick, so the card offers the switch instead of a dead "check again".
+   */
+  function needsRuntimeSwitch(current: RecipeStatus) {
+    return current.nextStep === "connect" && Boolean(originRow) && connectedIds.length > 0 && notConnected.length === 0 && Boolean(current.runtimePython);
+  }
+
+  async function switchRuntime(current: RecipeStatus) {
+    if (!originRow) return;
+    setPhase("detecting");
+    setError("");
+    try {
+      const stored = await mcpApi.getServer(originRow.id);
+      setPhase("");
+      // Another Python: ask first, then connect(replaceAsk, true) rewrites every tool it is on in.
+      if (!matchesRecipe(stored, current.runtimePython)) setReplaceAsk(current);
+      else await verify();
+    } catch (reason) {
+      setError(errorMessage(reason));
+      setPhase("");
     }
   }
 
@@ -217,18 +247,21 @@ export function McpRecipeCard({ runtimeAvailable, snapshot, onAdd, onEnable }: P
   const busy = phase !== "";
   const state = status?.state ?? (error ? "error" : "");
   const next = status?.nextStep ?? "";
-  const primary = (() => {
-    if (!status) return { label: rt("check"), run: () => detect() };
-    if (next === "install") return { label: rt("installAndConnect"), run: installAndConnect };
-    if (next === "register-app") return { label: rt("registerAndStart"), run: prepareBridge };
-    if (next === "start-bridge") return { label: rt("startBridge"), run: prepareBridge };
-    if (["verify", "open-origin"].includes(next)) return { label: rt("verify"), run: verify };
+  // `id` names the action; labels are translated and may coincide in a language.
+  const primary: { id: string; label: string; run: () => Promise<void> } = (() => {
+    if (!status) return { id: "check", label: rt("check"), run: () => detect() };
+    if (next === "install") return { id: "install", label: rt("installAndConnect"), run: installAndConnect };
+    if (next === "register-app") return { id: "register", label: rt("registerAndStart"), run: prepareBridge };
+    if (next === "start-bridge") return { id: "start-bridge", label: rt("startBridge"), run: prepareBridge };
+    if (["verify", "open-origin"].includes(next)) return { id: "verify", label: rt("verify"), run: verify };
     if (notConnected.length > 0 && status.runtimePython) {
-      return { label: selected.length > 0 ? rt("connectN", { n: selected.length }) : rt("connect"), run: () => connect(status) };
+      return { id: "connect", label: selected.length > 0 ? rt("connectN", { n: selected.length }) : rt("connect"), run: () => connect(status) };
     }
-    if (state === "ready") return { label: rt("verifyAgain"), run: verify };
-    return { label: rt("recheck"), run: () => detect() };
+    if (needsRuntimeSwitch(status)) return { id: "switch-runtime", label: rt("switchRuntime"), run: () => switchRuntime(status) };
+    if (state === "ready") return { id: "verify-again", label: rt("verifyAgain"), run: verify };
+    return { id: "recheck", label: rt("recheck"), run: () => detect() };
   })();
+  const nextText = !status ? "" : notConnected.length > 0 && next === "none" ? rt("next.connect") : needsRuntimeSwitch(status) ? rt("next.switch-runtime") : rt(`next.${next}`);
 
   const summary = connectedLabels.length > 0 ? rt("connectedTo", { clients: connectedLabels.join(rt("sep")) }) : rt("notConnected");
 
@@ -279,7 +312,7 @@ export function McpRecipeCard({ runtimeAvailable, snapshot, onAdd, onEnable }: P
 
           {status && (
             <p className="recipe-next">
-              <strong>{rt("nextLabel")}</strong> {notConnected.length > 0 && next === "none" ? rt("next.connect") : rt(`next.${next}`)}
+              <strong>{rt("nextLabel")}</strong> {nextText}
               {status.verification?.verifiedAt && !status.verificationStale && (
                 <span className="recipe-time">{rt("lastVerified", { time: status.verification.verifiedAt })}</span>
               )}
@@ -352,7 +385,7 @@ export function McpRecipeCard({ runtimeAvailable, snapshot, onAdd, onEnable }: P
               {busy ? <Icon className="icon-spin" name="refresh" /> : null}
               {busy ? rt(`phase.${phase}`) : primary.label}
             </button>
-            {status && primary.label !== rt("recheck") && (
+            {status && primary.id !== "recheck" && (
               <button className="ghost-action" disabled={busy} onClick={() => void detect()} type="button">{rt("recheck")}</button>
             )}
           </div>
@@ -419,6 +452,7 @@ const zh: Dictionary = {
   "next.install-python": "安装 Python 3.10–3.14（不会改动现有环境），然后点“重新检测”。",
   "next.install": "安装独立运行环境，并接入下面勾选的 AI 工具。",
   "next.connect": "把 origin 接入下面勾选的 AI 工具。",
+  "next.switch-runtime": "origin 已在下面的 AI 工具里启用，但没有检测到它使用 SkillHub 装好的运行环境。点“改用这个运行环境”检查并切换。",
   "next.open-origin": "打开 Origin 后点“重新检测”，即可在这里注册并启动桥接。",
   "next.register-app": "Origin 已打开。点击“注册并启动”，首次安装时确认 Origin 弹窗即可。",
   "next.start-bridge": "App 已注册。点击“启动并验证”，连接当前 Origin 会话。",
@@ -431,6 +465,7 @@ const zh: Dictionary = {
   "phase.starting": "正在连接 Origin…",
   installAndConnect: "安装并接入",
   connect: "接入 AI 工具",
+  switchRuntime: "改用这个运行环境",
   verify: "验证连接",
   verifyAgain: "再次验证",
   recheck: "重新检测",
@@ -498,6 +533,7 @@ const en: Dictionary = {
   "next.install-python": "Install Python 3.10–3.14 (existing environments stay untouched), then click “Check again”.",
   "next.install": "Install the isolated runtime and add it to the AI tools ticked below.",
   "next.connect": "Add origin to the AI tools ticked below.",
+  "next.switch-runtime": "origin is on in the AI tools below, but none of them was found starting the runtime SkillHub set up. Click “Use this runtime” to check and switch.",
   "next.open-origin": "Open Origin and check again to register and start the bridge here.",
   "next.register-app": "Origin is open. Register and start the bridge; confirm the native installation prompt if shown.",
   "next.start-bridge": "The Apps are registered. Start and verify the bridge in the current Origin session.",
@@ -510,6 +546,7 @@ const en: Dictionary = {
   "phase.starting": "Connecting to Origin…",
   installAndConnect: "Install and add",
   connect: "Add to AI tools",
+  switchRuntime: "Use this runtime",
   verify: "Verify",
   verifyAgain: "Verify again",
   recheck: "Check again",
@@ -577,6 +614,7 @@ const ko: Dictionary = {
   "next.install-python": "Python 3.10–3.14를 설치하세요(기존 환경은 그대로). 그런 다음 “다시 확인”을 누르세요.",
   "next.install": "독립 실행 환경을 설치하고 아래에서 선택한 AI 도구에 추가합니다.",
   "next.connect": "아래에서 선택한 AI 도구에 origin을 추가합니다.",
+  "next.switch-runtime": "origin이 아래 AI 도구에서 켜져 있지만 SkillHub가 준비한 실행 환경을 쓰는 도구를 찾지 못했습니다. “이 실행 환경 사용”을 눌러 확인하고 바꾸세요.",
   "next.open-origin": "Origin을 열고 다시 확인하면 여기에서 브리지를 등록하고 시작할 수 있습니다.",
   "next.register-app": "Origin이 열려 있습니다. 등록하고 시작을 누르고 설치 창이 나타나면 확인하세요.",
   "next.start-bridge": "앱이 등록되어 있습니다. 현재 Origin 세션에서 브리지를 시작하고 확인하세요.",
@@ -589,8 +627,9 @@ const ko: Dictionary = {
   "phase.starting": "Origin 연결 중…",
   installAndConnect: "설치하고 추가",
   connect: "AI 도구에 추가",
+  switchRuntime: "이 실행 환경 사용",
   verify: "연결 확인",
-  verifyAgain: "다시 확인",
+  verifyAgain: "연결 다시 확인",
   recheck: "다시 확인",
   lastVerified: "마지막 확인 {time}",
   writeTo: "추가 대상",

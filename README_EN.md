@@ -100,7 +100,7 @@ The interface is available in English, Chinese, and Korean. You can adjust the t
 ## Skills, Prompts, and MCP
 
 - **Skills** include a `SKILL.md` file describing a capability an agent can load. A parent entry groups child Skills from the same source.
-- **Prompts** are reusable instructions or reference materials. AI SkillHub won’t install a Prompt repository as a Skill just because it contains Markdown files.
+- **Prompts** are reusable instructions or reference materials. AI SkillHub won’t install a Prompt repository as a Skill just because it contains Markdown files. Press Ctrl+Shift+P to search and copy a single prompt, or call it as `/prompt-name` in your AI tools; it works as soon as the source is added.
 - **MCP** connects AI clients to external servers or applications.
 
 > [!IMPORTANT]

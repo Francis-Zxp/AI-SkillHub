@@ -335,14 +335,16 @@ test("search matches only name, display name, runner, subject and host", () => {
 });
 
 test("column stats and one-click cell intents", () => {
-  const cells = states => states.map((state, index) => ({ clientId: ["codex", "claude-code", "claude-desktop", "cursor"][index], state, presentInFile: state === "on", disabledInFile: false, outOfDate: false, windowsFixAvailable: false, projectCount: 0 }));
+  const cells = states => states.map((state, index) => ({ clientId: ["codex", "claude-code", "claude-desktop", "cursor"][index], state, presentInFile: state === "on", disabledInFile: false, desiredEnabled: state === "on" || state === "error", outOfDate: false, windowsFixAvailable: false, projectCount: 0 }));
   const rows = [row("a", { cells: cells(["on", "off", "unsupported", "off"]) }), row("b", { cells: cells(["off", "on", "off", "error"]) })];
   assert.deepEqual(columnStats(rows, "codex"), { on: 1, total: 2, enableable: 1, enableableIds: ["id-b"], onIds: ["id-a"] });
   assert.equal(columnStats(rows, "claude-desktop").enableable, 1);
   assert.deepEqual(cellIntent(rows[0].cells[0]), { kind: "toggle", enabled: false });
   assert.deepEqual(cellIntent(rows[0].cells[1]), { kind: "toggle", enabled: true });
+  // A retry re-applies the library's desired state, whatever the file still holds.
   assert.deepEqual(cellIntent(rows[1].cells[3]), { kind: "retry", enabled: true });
-  assert.deepEqual(cellIntent({ ...rows[1].cells[3], presentInFile: true }), { kind: "retry", enabled: false });
+  assert.deepEqual(cellIntent({ ...rows[1].cells[3], presentInFile: true }), { kind: "retry", enabled: true });
+  assert.deepEqual(cellIntent({ ...rows[1].cells[3], presentInFile: true, desiredEnabled: false }), { kind: "retry", enabled: false });
   assert.deepEqual(cellIntent({ ...rows[0].cells[2] }), { kind: "none" });
   assert.deepEqual(cellIntent({ ...rows[0].cells[2], state: "blocked", reason: "needs-inline-consent" }), { kind: "consent" });
   assert.deepEqual(cellIntent({ ...rows[0].cells[2], state: "changed-outside" }), { kind: "resolve" });
@@ -536,4 +538,18 @@ test("an unquoted Windows program path with spaces stays one command", () => {
   assert.deepEqual(splitCommandLine("C:\\tools\\uvx.exe mcp-server-fetch"), { command: "C:\\tools\\uvx.exe", args: ["mcp-server-fetch"] });
   assert.deepEqual(normalizeCommand("C:\\Windows\\System32\\cmd.exe", ["/C", "npx.cmd", "-y", "pkg"]), { kind: "ok", command: "npx.cmd", args: ["-y", "pkg"], unwrapped: true });
   assert.equal(normalizeCommand("cmd", ["/c", "powershell", "-c", "x"]).kind, "shell");
+  // `cmd /c call "<runner path with a space>" …` is what SkillHub writes when another argument is quoted too.
+  assert.deepEqual(normalizeCommand("cmd", ["/c", "call", "C:\\Program Files\\nodejs\\npx.cmd", "-y", "pkg", "D:\\My Files\\proj"]), { kind: "ok", command: "C:\\Program Files\\nodejs\\npx.cmd", args: ["-y", "pkg", "D:\\My Files\\proj"], unwrapped: true });
+  assert.equal(normalizeCommand("cmd", ["/c", "call", "powershell", "-c", "x"]).kind, "shell");
+});
+
+test("the working folder field says it is used by Codex only", () => {
+  // Claude Code, Claude Desktop and Cursor have no working folder key: the field must not look universal.
+  for (const file of ["McpAddSheet.tsx", "McpEditDrawer.tsx"]) {
+    const source = mcp[file];
+    const start = source.indexOf('t("mcp.add.cwd")');
+    assert.ok(start >= 0, `${file} has the working folder field`);
+    assert.match(source.slice(start, source.indexOf("</label>", start)), /t\("mcp\.add\.cwdHint"\)/, `${file} explains the field`);
+  }
+  for (const lang of ["zh", "en", "ko"]) assert.match(dictionary(lang).get("mcp.add.cwdHint") ?? "", /Codex/, `${lang} hint names Codex`);
 });

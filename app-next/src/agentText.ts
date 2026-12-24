@@ -8,6 +8,15 @@ import type { DeliveryProblem, SkillAgent, SkillHubError } from "./types";
 
 type NamedAgent = Pick<SkillAgent, "id" | "name">;
 
+/** Shows the home folder as "~". Windows paths may use / or \, any drive and letter case, and the
+ *  extended-length prefix \\?\ that some tools report. */
+export function displayPath(path: string) {
+  return path
+    .replace(/^\\\\\?\\(?=[A-Za-z]:)/, "")
+    .replace(/^[A-Za-z]:[\\/]Users[\\/][^\\/]+/i, "~")
+    .replace(/^\/(?:home|Users)\/[^/]+/, "~");
+}
+
 function backendWordingFits(text: string | null | undefined): text is string {
   return getLang() === "zh" && Boolean(text?.trim());
 }
@@ -34,9 +43,10 @@ export function agentExperimentalReason(agent: Pick<SkillAgent, "name" | "experi
   return backendWordingFits(agent.experimentalReason) ? agent.experimentalReason : t("v33.experimentalReason", { tool: agent.name });
 }
 
-export function agentAfterSyncHint(agent: Pick<SkillAgent, "name" | "afterSyncHint">): string {
+export function agentAfterSyncHint(agent: Pick<SkillAgent, "id" | "name" | "afterSyncHint">): string {
   if (!agent.afterSyncHint.trim()) return "";
-  return backendWordingFits(agent.afterSyncHint) ? agent.afterSyncHint : t("v33.afterSyncHint", { tool: agent.name });
+  if (backendWordingFits(agent.afterSyncHint)) return agent.afterSyncHint;
+  return t(agent.id === "antigravity" ? "v33.afterSyncRestart" : "v33.afterSyncHint", { tool: agent.name });
 }
 
 export function agentUnsupportedReason(reason: string | null | undefined): string {

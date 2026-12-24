@@ -127,7 +127,7 @@ export function SourceUpdatePanel({ run, busy, onContinue, compact = false, init
         </div>
       )}
 
-      {summary.addedSkills > 0 && <p className="source-run-note">{rt("run.reloadHint")}</p>}
+      {summary.addedSkills > 0 && <p className="source-run-note">{rt("run.sourceAdded", { n: summary.addedSkills })}</p>}
 
       <ul className="source-run-list">
         {visible.map(entry => (

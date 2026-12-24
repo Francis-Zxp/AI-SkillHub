@@ -2587,7 +2587,9 @@ code { font-family: var(--ui-mono); font-size: .92em; }
   position: fixed;
   left: 50%;
   bottom: var(--toast-bottom, 112px);
-  z-index: 80;
+  /* The MCP toast layer: above drawers (101), sheets (110) and dialogs (120), so actions taken
+     inside them still show their result; below MCP dialogs (130) and floating menus (140). */
+  z-index: 125;
   display: flex;
   align-items: center;
   gap: var(--space-3);

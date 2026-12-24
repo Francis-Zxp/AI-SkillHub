@@ -2,6 +2,7 @@
 // /tree/ link, a local folder or a .zip; it checks automatically, shows what is inside, the
 // safety result and which AI tools get it, then installs with one click. A flagged source can
 // only be added to the library and stays off (I-5). Nothing here runs anything from the source.
+import { isImeComposing } from "../keyboard";
 import { type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Icon } from "../icons";
@@ -17,7 +18,8 @@ import {
   readSkillSourceProbeFile,
   type ImportProgress
 } from "../skillApi";
-import { normalizeSkillHubError, redactSecrets, skillHubErrorText } from "../skillErrors";
+import { explainedErrorDetail, normalizeSkillHubError, redactSecrets, skillHubErrorText } from "../skillErrors";
+import { pendingSyncAgents } from "../deliveryView";
 import type { LibraryRow } from "../skillCounts";
 import type {
   AgentId,
@@ -27,9 +29,10 @@ import type {
   SkillAgent,
   SkillFolderCard,
   SkillHubError,
-  SkillSourceProbe
+  SkillSourceProbe,
+  SkillTarget
 } from "../types";
-import { CATEGORY_IDS, displayCategoryName, inferCategoryIds, parseTagInput } from "../appShared";
+import { CATEGORY_IDS, displayCategoryName, parseTagInput } from "../appShared";
 import { useFocusTrap } from "../components/ui";
 import { AgentGlyph } from "../components/shell";
 import { chipDisabledReason, invalidSkillReason } from "../agentText";
@@ -53,13 +56,13 @@ type Phase =
 
 function readDraft(): string {
   try {
-    const value = window.localStorage.getItem(DRAFT_KEY)?.slice(0, 2048) ?? "";
+    const value = window.localStorage.getItem(DRAFT_KEY);
     // A draft stored before these rules existed is dropped rather than offered again.
-    if (value && draftLooksSecret(value)) {
+    if (value !== null && !isDraftAddress(value)) {
       window.localStorage.removeItem(DRAFT_KEY);
       return "";
     }
-    return value;
+    return value ?? "";
   } catch {
     return "";
   }
@@ -70,17 +73,36 @@ function readDraft(): string {
  * a URL with user:password@) and never a pasted MCP config or other multi-line text, which can
  * carry API keys in forms the token patterns don't recognise.
  */
-function draftLooksSecret(value: string) {
-  return redactSecrets(value) !== value || /\/\/[^/\s@]+@/.test(value) || /[\r\n]/.test(value.trim()) || looksLikeMcpConfig(value);
+function isDraftAddress(value: string) {
+  if (!value || value.length > 2048 || /[\x00-\x1f\x7f\u2028\u2029]/.test(value) || redactSecrets(value) !== value) return false;
+  const text = value.trim().replace(/^(["'])(.*)\1$/, "$2");
+  if (/[<>"|?*{}#]/.test(text)) return false;
+  const github = text.replace(/^(?:(?:(?:https?|git):\/\/)?(?:www\.)?github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)/i, "");
+  const repo = /^[-\w]{1,100}\/(?!\.{1,2}(?:\/|$))[-\w.]{1,100}$/;
+  if (repo.test(github.replace(/\/$/, ""))) return true;
+  if (github !== text) {
+    const [owner, name, kind, ...path] = github.replace(/\/$/, "").split("/");
+    return repo.test(owner + "/" + name) && kind === "tree" && path.length > 0
+      && path.every(part => /^[\p{L}\p{N}._%-]+$/u.test(part) && part !== "." && part !== "..");
+  }
+  if (/^file:\/\//i.test(text)) {
+    return /^file:\/\/(?:\/|localhost\/|[\w.-]+\/[^/@\\]+\/)[^@]+$/i.test(text);
+  }
+  return /^(?:[a-z]:[\\/]|~[\\/]|\/(?!\/)|\\\\[^\\/]+\\[^\\/]+(?:\\|$))/i.test(text) && !text.includes("://");
 }
 
 function writeDraft(value: string) {
   try {
-    if (value.trim() && !draftLooksSecret(value)) window.localStorage.setItem(DRAFT_KEY, value.slice(0, 2048));
+    if (isDraftAddress(value)) window.localStorage.setItem(DRAFT_KEY, value);
     else window.localStorage.removeItem(DRAFT_KEY);
   } catch {
     // The draft is a convenience only.
   }
+}
+
+/** The AI tools the library shows for one pack ([] when it is not in the library). */
+function rowTargets(rows: LibraryRow[], unitId: string): SkillTarget[] {
+  return rows.find(row => row.key === unitId)?.targets ?? [];
 }
 
 function stageLabel(stage: string) {
@@ -143,6 +165,8 @@ export function ImportSheet({
   const parseTimer = useRef<number | null>(null);
   const probeTimer = useRef<number | null>(null);
   const installedRef = useRef(false);
+  /** The address whose preview the 更多选项 fields belong to. */
+  const acceptedInputRef = useRef("");
 
   const managedAgents = agents.filter(agent => agent.takeover && agent.canDeliver);
 
@@ -246,7 +270,7 @@ export function ImportSheet({
       }
       operationRef.current = "";
       probeIdRef.current = result.probeId;
-      acceptProbe(result);
+      acceptProbe(result, value);
     } catch (error) {
       if (generation !== generationRef.current) return;
       operationRef.current = "";
@@ -257,13 +281,29 @@ export function ImportSheet({
     }
   }
 
-  function acceptProbe(result: SkillSourceProbe) {
+  /** 更多选项 describe one pack: name, folder, category, tags and note start empty for the next. */
+  function resetPackOptions() {
+    setName("");
+    setFolderId("");
+    setNewFolderName("");
+    // "" = 自动识别: only a category the user picks is sent, never a guess.
+    setCategory("");
+    setTags("");
+    setNote("");
+    setMoreOpen(false);
+  }
+
+  function acceptProbe(result: SkillSourceProbe, value: string) {
     const valid = result.skillGroups.flatMap(group => [...(group.parent ? [group.parent] : []), ...group.children]).filter(node => node.valid);
     setSelectedPaths(new Set(valid.map(node => node.path)));
     setChips(new Set(result.agentChips.filter(chip => chip.preselected && !chip.disabled).map(chip => chip.agentId)));
-    setName(result.displayName);
-    const descriptions = valid.slice(0, 12).map(node => `${node.name} ${node.description}`).join(" ");
-    setCategory(inferCategoryIds(`${result.displayName} ${descriptions}`)[0] ?? "general");
+    // A different address starts clean. Probing the same one again (an expired probe, 重试,
+    // Enter) keeps what the user already entered for it.
+    if (value.trim() !== acceptedInputRef.current) {
+      acceptedInputRef.current = value.trim();
+      resetPackOptions();
+      setName(result.displayName);
+    }
     setTab(result.skillCount > 0 ? "skills" : result.mcpConfigs.length > 0 ? "mcp" : "docs");
     setPhase({ kind: "preview", probe: result });
   }
@@ -283,6 +323,9 @@ export function ImportSheet({
     const review = probe.security.status === "review";
     const blocked = probe.security.status === "blocked" || !probe.security.canAddToLibrary;
     if (blocked) return;
+    // The click that got here already marked the sheet as touched; only what the user does
+    // from now on keeps it open after the install.
+    setTouched(false);
     setInstallStage("install");
     setPhase({ kind: "installing", probe });
     const operationId = probe.operationId || createOperationId("install");
@@ -306,9 +349,14 @@ export function ImportSheet({
       installedRef.current = true;
       probeIdRef.current = "";
       writeDraft("");
+      // A pack that was already in the library only gained the tools it was not synced to yet
+      // (`rows` is still the library from before this install).
+      const synced = result.outcome === "updated-existing"
+        ? pendingSyncAgents(agentIds, rowTargets(rows, result.source.id), result.source.id).length
+        : agentIds.length;
       onInstalled(result);
       if (result.snapshotStale) void onReloadLibrary();
-      setPhase({ kind: "done", probe, result, agents: agentIds.length });
+      setPhase({ kind: "done", probe, result, agents: synced });
     } catch (error) {
       const normalized = normalizeSkillHubError(error);
       if (normalized.code === "PROBE_EXPIRED" || normalized.code === "PROBE_STALE") {
@@ -366,6 +414,7 @@ export function ImportSheet({
                 scheduleCheck(event.target.value, 300, false);
               }}
               onKeyDown={event => {
+                if (isImeComposing(event.nativeEvent)) return;
                 if (event.key === "Enter" && input.trim() && !installing) {
                   event.preventDefault();
                   scheduleCheck(input, 0, true);
@@ -419,7 +468,12 @@ export function ImportSheet({
         {(phase.kind === "invalid" || phase.kind === "failed") && (
           <section className="import-notice error" data-testid="import-error" data-code={phase.error.code} role="alert">
             <Icon name="alert" />
-            <span>{skillHubErrorText(phase.error, t)}</span>
+            <span>
+              {skillHubErrorText(phase.error, t)}
+              {explainedErrorDetail(phase.error) && (
+                <small className="import-notice-detail" data-testid="import-error-detail">{explainedErrorDetail(phase.error)}</small>
+              )}
+            </span>
             {phase.kind === "failed" && phase.error.code !== "SECURITY_BLOCKED" && (
               <button className="ghost-action small" onClick={() => scheduleCheck(input, 0, true)} type="button">{t("err.action.retry")}</button>
             )}
@@ -430,6 +484,7 @@ export function ImportSheet({
           <ProbePreview
             category={category}
             chips={chips}
+            existingTargets={phase.probe.duplicate ? rowTargets(rows, phase.probe.duplicate.sourceId) : []}
             folderId={folderId}
             folders={folders}
             installing={phase.kind === "installing"}
@@ -480,9 +535,12 @@ export function ImportSheet({
                   ? t("v33.doneLibraryOnly")
                   : phase.result.outcome === "prompt-library"
                     ? t("v33.donePrompt")
-                    : phase.agents > 0
-                      ? t("v33.doneSyncing", { n: phase.agents })
-                      : t("v33.doneLibrary")}
+                    : phase.result.outcome === "updated-existing"
+                      // The pack was already in the library: say it was updated, not added.
+                      ? phase.agents > 0 ? t("v33.doneUpdatedSyncing", { n: phase.agents }) : t("v33.doneUpdated")
+                      : phase.agents > 0
+                        ? t("v33.doneSyncing", { n: phase.agents })
+                        : t("v33.doneLibrary")}
               </strong>
               {phase.result.disabledSkills.length > 0 && <span>{t("v33.doneDisabledSkills", { n: phase.result.disabledSkills.length })}</span>}
             </div>
@@ -491,6 +549,8 @@ export function ImportSheet({
               className="primary-action small"
               onClick={() => {
                 installedRef.current = false;
+                acceptedInputRef.current = "";
+                resetPackOptions();
                 setInput("");
                 setPhase({ kind: "idle" });
                 inputRef.current?.focus();
@@ -513,6 +573,7 @@ export function ImportSheet({
 function ProbePreview({
   category,
   chips,
+  existingTargets,
   folderId,
   folders,
   installing,
@@ -542,6 +603,8 @@ function ProbePreview({
 }: {
   category: string;
   chips: ReadonlySet<AgentId>;
+  /** The library's AI tools for the pack this one duplicates ([] for a new pack). */
+  existingTargets: SkillTarget[];
   folderId: string;
   folders: SkillFolderCard[];
   installing: boolean;
@@ -580,17 +643,20 @@ function ProbePreview({
   const chosen = chipsLocked ? 0 : chips.size;
   const categories = CATEGORY_IDS.includes(category as (typeof CATEGORY_IDS)[number]) || !category ? CATEGORY_IDS : [...CATEGORY_IDS, category];
   const nothingSelected = probe.skillCount > 0 && selectedPaths.size === 0;
-  // The same pack is already in the library: the button only adds AI tools, so with no tool
-  // chosen there is nothing to do (the backend would answer DUPLICATE_SOURCE).
+  // The same pack is already in the library: the button only adds AI tools, so it counts the
+  // ticked tools the pack is not synced to yet (its chips start ticked for the ones it is). With
+  // none of those there is nothing to do (the backend would answer DUPLICATE_SOURCE or change
+  // nothing).
   const sameAsExisting = duplicate?.relation === "same";
-  const nothingToDo = sameAsExisting && chosen === 0;
+  const adding = sameAsExisting && !chipsLocked ? pendingSyncAgents(chips, existingTargets, duplicate.sourceId).length : 0;
+  const nothingToDo = sameAsExisting && adding === 0;
 
   let submitLabel: string;
   if (blocked) submitLabel = t("v33.submitBlocked");
   else if (nothingToDo) submitLabel = t("v33.inLibrary");
   else if (review) submitLabel = t("v33.submitLibraryOnly");
   else if (promptOnly) submitLabel = t("v33.submitPrompt");
-  else if (sameAsExisting) submitLabel = t("v33.submitSyncExisting", { n: chosen });
+  else if (sameAsExisting) submitLabel = t("v33.submitSyncExisting", { n: adding });
   else if (managedCount === 0 || chosen === 0) submitLabel = t("v33.submitLibrary");
   else submitLabel = t("v33.submitInstall", { n: chosen });
 
@@ -646,7 +712,7 @@ function ProbePreview({
       </div>
 
       <section className={`import-security tone-${security.status}`} data-testid="import-security-card" data-status={security.status}>
-        <Icon name={security.status === "passed" ? "shield" : "alert"} />
+        <Icon name={security.status === "passed" || security.status === "noted" ? "shield" : "alert"} />
         <div>
           <strong>
             {security.status === "passed"
@@ -654,6 +720,8 @@ function ProbePreview({
                 // Duplicate fast path: nothing was downloaded now, so "0 files checked" would mislead.
                 ? t("v33.securityCheckedBefore")
                 : t("v33.securityPassed", { n: security.scannedFiles })
+              : security.status === "noted"
+                ? t("v33.securityNoted", { n: security.findingCount })
               : security.status === "review"
                 ? t("v33.securityReview", { n: security.findingCount })
                 : t("v33.securityBlocked", { summary: security.plainSummary })}
@@ -731,6 +799,7 @@ function ProbePreview({
           <label className="field">
             <span>{t("v33.fieldCategory")}</span>
             <select onChange={event => onCategory(event.target.value)} value={category}>
+              <option value="">{t("metadata.auto")}</option>
               {categories.map(id => <option key={id} value={id}>{displayCategoryName(id)}</option>)}
             </select>
           </label>

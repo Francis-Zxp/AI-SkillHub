@@ -4,7 +4,7 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, RefObject } from "react";
 import type { McpCell, McpClient, McpClientId, McpServerRow, McpTestProgressEvent } from "./mcpTypes";
-import { cellFor, cellReasonText, cellStateText, columnStats, targetLine, testText, testTone } from "./mcpLogic";
+import { cellErrorText, cellFor, cellReasonText, cellStateText, columnStats, targetLine, testText, testTone } from "./mcpLogic";
 import { Glyph, MenuButton, Spinner, t } from "./mcpUi";
 import type { GlyphName, MenuItem } from "./mcpUi";
 
@@ -74,7 +74,7 @@ function rowMenu(row: McpServerRow, handlers: MatrixHandlers, busy: boolean): Me
     { kind: "action", icon: "play", label: t("mcp.row.testConnection"), onSelect: () => handlers.onTest(row) },
     { kind: "action", icon: "copy", label: t("mcp.row.copyJson"), onSelect: () => handlers.onCopyJson(row) },
     { kind: "separator" },
-    { kind: "action", icon: "close", label: t("mcp.row.delete"), danger: true, disabled: busy, onSelect: () => handlers.onDelete(row) }
+    { kind: "action", icon: "close", label: t(row.libraryOnlyRemoval ? "mcp.row.removeLibraryOnly" : "mcp.row.delete"), danger: true, disabled: busy, onSelect: () => handlers.onDelete(row) }
   ];
 }
 
@@ -93,7 +93,7 @@ function cellWord(cell: McpCell): string {
     case "unsupported":
       return t("mcp.cell.unsupportedShort");
     case "readonly":
-      return t("mcp.cell.readonlyShort");
+      return t(cell.reason === "codex-managed" ? "mcp.cell.codexManagedShort" : "mcp.cell.readonlyShort");
     case "blocked":
       return t(cell.reason === "missing-secret" ? "mcp.cell.needsKeyShort" : "mcp.cell.blockedShort");
     case "changed-outside":
@@ -114,7 +114,10 @@ function cellMark(cell: McpCell, pending: boolean) {
 
 function cellTitle(cell: McpCell, client: McpClient): string {
   if (cell.state === "unsupported" || cell.state === "readonly") return cell.reason ? cellReasonText(cell.reason, t, client.label) : cellStateText(cell, t, client.label);
-  if (cell.state === "error") return cell.errorMessage ? `${t("mcp.cell.error")} · ${cell.errorMessage}` : t("mcp.cell.error");
+  if (cell.state === "error") {
+    const reason = cellErrorText(cell, t, [client]);
+    return reason ? `${t("mcp.cell.error")} · ${reason}` : t("mcp.cell.error");
+  }
   if (cell.state === "changed-outside" && cell.reason) return cellReasonText(cell.reason, t, client.label);
   if (cell.state === "blocked") return cell.reason ? cellReasonText(cell.reason, t, client.label) : t("mcp.cell.blocked");
   return cellStateText(cell, t, client.label);
@@ -242,7 +245,8 @@ export function McpMatrix(props: Props) {
   const handlers: MatrixHandlers = props;
   const [active, setActive] = useState({ r: 0, c: 0 });
   const bodyRef = useRef<HTMLTableSectionElement>(null);
-  const focusAfter = useRef<{ r: number; c: number } | null>(null);
+  // The container the key press came from: the wide <tbody> or the narrow card list.
+  const focusAfter = useRef<{ r: number; c: number; root: HTMLElement } | null>(null);
   const virtual = !narrow && rows.length > VIRTUAL_THRESHOLD;
   const range = useWindowedRange(virtual, rows.length, bodyRef);
   const [cardLimit, setCardLimit] = useState(VIRTUAL_THRESHOLD);
@@ -255,7 +259,7 @@ export function McpMatrix(props: Props) {
     const target = focusAfter.current;
     if (!target) return;
     focusAfter.current = null;
-    bodyRef.current?.querySelector<HTMLElement>(`[data-r="${target.r}"][data-c="${target.c}"]`)?.focus();
+    target.root.querySelector<HTMLElement>(`[data-r="${target.r}"][data-c="${target.c}"]`)?.focus();
   });
 
   function onGridKey(event: ReactKeyboardEvent<HTMLElement>) {
@@ -263,16 +267,18 @@ export function McpMatrix(props: Props) {
     if (!element.dataset || element.dataset.r === undefined) return;
     const r = Number(element.dataset.r);
     const c = Number(element.dataset.c);
+    // Cards past "show more" are not rendered, so focus stays within the shown ones.
+    const lastRow = (narrow ? Math.min(rows.length, cardLimit) : rows.length) - 1;
     let next: { r: number; c: number } | null = null;
     if (event.key === "ArrowRight") next = { r, c: Math.min(columns.length - 1, c + 1) };
     else if (event.key === "ArrowLeft") next = { r, c: Math.max(0, c - 1) };
-    else if (event.key === "ArrowDown") next = { r: Math.min(rows.length - 1, r + 1), c };
+    else if (event.key === "ArrowDown") next = { r: Math.min(lastRow, r + 1), c };
     else if (event.key === "ArrowUp") next = { r: Math.max(0, r - 1), c };
     else if (event.key === "Home") next = { r, c: 0 };
     else if (event.key === "End") next = { r, c: columns.length - 1 };
     if (!next) return;
     event.preventDefault();
-    focusAfter.current = next;
+    focusAfter.current = { ...next, root: event.currentTarget };
     setActive(next);
     if (virtual && (next.r < range.start + 2 || next.r > range.end - 3)) {
       window.scrollBy({ top: (next.r - r) * ROW_HEIGHT });

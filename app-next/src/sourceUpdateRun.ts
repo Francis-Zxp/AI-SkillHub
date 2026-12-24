@@ -5,6 +5,7 @@ import type { SourceCard, SourceUpdateOutcome, SourceUpdateRun, SourceUpdateRunE
 /** Display order: what needs attention first, quiet results last. */
 export const SOURCE_UPDATE_OUTCOMES: SourceUpdateOutcome[] = [
   "failed",
+  "pending-review",
   "local-changes",
   "deferred",
   "updated",
@@ -126,11 +127,13 @@ const zh: Dictionary = {
   "run.keptLocal": "{n} 个文件保留了你本地的版本",
   "run.dependencies": "补齐依赖目录：{names}",
   "run.tracking": "跟踪 {branch}",
-  "run.reloadHint": "新增的 Skill 已投递。已打开的 AI 客户端可能需要重新开始会话才能看到。",
+  "run.sourceAdded": "来源新增了 {n} 个技能。",
   "run.toast": "已检查 {checked}/{total} 个来源：{updated} 个更新、{unchanged} 个无变化{rest}",
   "run.toastPending": "，{n} 个待继续",
   "run.toastFailed": "，{n} 个失败",
   "run.toastAdded": "，新增 {n} 个 Skill",
+  "outcome.pending-review": "有新版本，等你看一眼",
+  "run.toastReview": "，{n} 个新版本待确认",
   "outcome.updated": "已更新",
   "outcome.unchanged": "无变化",
   "outcome.pinned": "固定版本",
@@ -173,11 +176,13 @@ const en: Dictionary = {
   "run.keptLocal": "{n} files kept your local version",
   "run.dependencies": "Added linked folders: {names}",
   "run.tracking": "Tracks {branch}",
-  "run.reloadHint": "New Skills are delivered. An AI client that is already open may need a new session to see them.",
+  "run.sourceAdded": "The sources gained {n} new skills.",
   "run.toast": "Checked {checked}/{total} sources: {updated} updated, {unchanged} unchanged{rest}",
   "run.toastPending": ", {n} waiting",
   "run.toastFailed": ", {n} failed",
   "run.toastAdded": ", {n} new Skills",
+  "outcome.pending-review": "Update awaits review",
+  "run.toastReview": ", {n} updates to review",
   "outcome.updated": "Updated",
   "outcome.unchanged": "Unchanged",
   "outcome.pinned": "Pinned",
@@ -220,11 +225,13 @@ const ko: Dictionary = {
   "run.keptLocal": "파일 {n}개는 로컬 버전을 유지했습니다",
   "run.dependencies": "연결된 폴더 추가: {names}",
   "run.tracking": "{branch} 추적",
-  "run.reloadHint": "새 Skill을 전달했습니다. 이미 열린 AI 클라이언트는 새 세션을 시작해야 보일 수 있습니다.",
+  "run.sourceAdded": "소스에 스킬 {n}개가 추가되었습니다.",
   "run.toast": "소스 {checked}/{total}개 확인: {updated}개 업데이트, {unchanged}개 변경 없음{rest}",
   "run.toastPending": ", {n}개 대기",
   "run.toastFailed": ", {n}개 실패",
   "run.toastAdded": ", 새 Skill {n}개",
+  "outcome.pending-review": "새 버전 확인 필요",
+  "run.toastReview": ", 새 버전 {n}개 확인 필요",
   "outcome.updated": "업데이트됨",
   "outcome.unchanged": "변경 없음",
   "outcome.pinned": "버전 고정",
@@ -254,7 +261,7 @@ export function sourceUpdateToast(run: SourceUpdateRun | null | undefined): { me
   if (summary.counts.unchanged === summary.total && summary.keptLocal === 0) {
     return { message: rt("run.latestToast", { n: summary.total }), tone: "ok" };
   }
-  let rest = "";
+  let rest = summary.counts["pending-review"] ? rt("run.toastReview", { n: summary.counts["pending-review"] }) : "";
   if (summary.addedSkills > 0) rest += rt("run.toastAdded", { n: summary.addedSkills });
   if (summary.counts.failed > 0) rest += rt("run.toastFailed", { n: summary.counts.failed });
   if (summary.pending > 0) rest += rt("run.toastPending", { n: summary.pending });
@@ -294,6 +301,7 @@ export function sourceUpdateFeedback(run: SourceUpdateRun | null | undefined, so
   if (!toast) return null;
   const { counts, pending, total, keptLocal } = summarizeSourceUpdateRun(run);
   const label = counts.failed > 0 ? rt(counts.failed === total ? "run.checkFailed" : "run.partialFailed")
+    : counts["pending-review"] > 0 ? rt("outcome.pending-review")
     : pending > 0 ? rt("run.waitingShort")
     : counts.pinned + counts["not-git"] + counts["local-changes"] + keptLocal > 0 ? rt("run.skippedShort")
     : counts.updated > 0 ? rt("run.updatedShort", { n: counts.updated })

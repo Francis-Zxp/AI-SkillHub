@@ -384,10 +384,12 @@ if ($TargetsMode) {
     if ($KnownTargetRecipients -notcontains $recipientId) {
       throw "Agent Skill targets name an unknown AI tool: $recipientId. Existing AI tool links were preserved."
     }
-    if (@('deliver', 'release', 'skip') -notcontains $recipientAction) {
+    if (@('deliver', 'release', 'skip', 'prune') -notcontains $recipientAction) {
       throw "Agent Skill targets use an unknown action: $recipientAction. Existing AI tool links were preserved."
     }
-    foreach ($name in @($recipient.names)) {
+    # Prune names only remove SkillHub's own links, so they need not be in the allowlist.
+    $namesToCheck = if ($recipientAction -eq 'prune') { @() } else { @($recipient.names) }
+    foreach ($name in $namesToCheck) {
       if (-not [string]::IsNullOrWhiteSpace([string]$name) -and -not $unionNames.ContainsKey([string]$name)) {
         throw "Agent Skill allowlist contains no entry $name requested for $recipientId. Existing AI tool links were preserved."
       }
@@ -493,14 +495,16 @@ function Sync-LegacySharedCatalog {
   if (Test-Path -LiteralPath $backupRoot) { Write-Step "Shared catalog migration backup: $backupRoot" }
 }
 
-# v3.3 (I-2): is this reparse point one SkillHub created? Every link into the
-# active catalog is ours. A link into the shared Coze/Codex folder (codex-legacy
-# compatibility) is ours only when it is the alias SkillHub makes, <name> ->
-# <shared>\<name>, and that target is gone or is SkillHub's generated entry. A
-# user's own link to their personal skill there is never removed or replaced.
-function Test-SkillHubLinkTarget([string]$Name, [string]$Target, [string]$LinkSourceRoot) {
+# Old entry names need a matching delivery record for this recipient and target.
+function Test-SkillHubLinkTarget([string]$Name, [string]$Target, [string]$LinkSourceRoot, $RecordedLinks) {
   if ([string]::IsNullOrWhiteSpace($Target)) { return $false }
-  if (Test-UnderRoot $Target $Shared) { return $true }
+  $actual = (Convert-ToFullPath $Target).TrimEnd('\', '/')
+  $activeRoot = (Convert-ToFullPath $Shared).TrimEnd('\', '/')
+  if ((Split-Path -Parent $actual) -ieq $activeRoot -or $actual -ieq $activeRoot) {
+    if ($actual -ine $activeRoot -and (Split-Path -Leaf $actual) -ieq $Name) { return $true }
+    return ($null -ne $RecordedLinks -and $RecordedLinks.$Name -and
+      (Convert-ToFullPath $RecordedLinks.$Name).TrimEnd('\', '/') -ieq $actual)
+  }
   if ([string]::IsNullOrWhiteSpace($LinkSourceRoot) -or
       (Convert-ToFullPath $LinkSourceRoot).TrimEnd('\', '/') -ieq (Convert-ToFullPath $Shared).TrimEnd('\', '/') -or
       -not (Test-UnderRoot $Target $LinkSourceRoot)) {
@@ -527,7 +531,8 @@ function Sync-TargetSkillDirectory(
   [string[]]$Names,
   $Entries,
   # Only 'Skip' exists: a same-name entry that is not ours is never replaced.
-  [ValidateSet('Skip')][string]$ConflictPolicy = 'Skip'
+  [ValidateSet('Skip')][string]$ConflictPolicy = 'Skip',
+  $RecordedLinks
 ) {
   $rootItem = Get-PathItemNoFollow $RecipientSkillsRoot
   if ($null -ne $rootItem) {
@@ -547,20 +552,12 @@ function Sync-TargetSkillDirectory(
   foreach ($name in @($Names)) { if (-not [string]::IsNullOrWhiteSpace($name)) { $wantedNames[$name] = $true } }
   $wanted = @($activeSkillDirs | Where-Object { $wantedNames.ContainsKey($_.Name) })
 
-  foreach ($oldName in @('AI_global_skills')) {
-    $oldItem = Get-PathItemNoFollow (Join-Path $RecipientSkillsRoot $oldName)
-    if ($null -ne $oldItem -and ($oldItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -and
-        (([string]$oldItem.Target -eq $Shared) -or (Test-UnderRoot ([string]$oldItem.Target) $Shared))) {
-      Remove-ReparsePointPath $oldItem.FullName
-    }
-  }
-
   foreach ($existing in @(Get-ChildItem -LiteralPath $RecipientSkillsRoot -Force -Directory -ErrorAction SilentlyContinue)) {
     if ($existing.Name -eq '.system') { continue }
     $item = Get-Item -LiteralPath $existing.FullName -Force
     if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) { continue }
     $target = [string]$item.Target
-    if ((Test-SkillHubLinkTarget $item.Name $target $LinkSourceRoot) -and -not $wantedNames.ContainsKey($item.Name)) {
+    if ((Test-SkillHubLinkTarget $item.Name $target $LinkSourceRoot $RecordedLinks) -and -not $wantedNames.ContainsKey($item.Name)) {
       Remove-ReparsePointPath $item.FullName
       $Entries.Add([PSCustomObject]@{ name = $item.Name; state = 'removed'; detail = '' }) | Out-Null
     }
@@ -578,7 +575,7 @@ function Sync-TargetSkillDirectory(
           $linked.Add([PSCustomObject]@{ Name = $skill.Name; State = 'unchanged' }) | Out-Null
           continue
         }
-        if (-not (Test-SkillHubLinkTarget $skill.Name $currentTarget $LinkSourceRoot)) {
+        if (-not (Test-SkillHubLinkTarget $skill.Name $currentTarget $LinkSourceRoot $RecordedLinks)) {
           $Entries.Add([PSCustomObject]@{ name = $skill.Name; state = 'conflict'; detail = 'external-link' }) | Out-Null
           continue
         }
@@ -604,9 +601,14 @@ function Sync-TargetSkillDirectory(
       $body = [System.IO.File]::ReadAllText($deliveredSkillMd, [System.Text.Encoding]::UTF8)
       if ($body.Contains('[ROUTER-HUB]')) {
         $declaredCount = 0
-        foreach ($line in ($body -split "`r?`n")) {
-          if ($line -notmatch '^\s*-\s+\[CHILD-SKILL\]') { continue }
-          $match = [regex]::Match($line, '来源文件：`([^`]+)`')
+        # Only the generated part: a pack's own text below it may show such lines as examples.
+        # The heading has a line of its own, and a line's own file comes last, because a child's
+        # line can quote its author, who may mention either.
+        $generatedPart = ($body -split '(?m)^Original parent Skill content preserved from source:\s*$', 2)[0]
+        $itemPattern = if ($generatedPart -match '(?m)^# ◈ 提示词入口 · ') { '^\s*-\s+\[PROMPT\]' } else { '^\s*-\s+\[CHILD-SKILL\]' }
+        foreach ($line in ($generatedPart -split "`r?`n")) {
+          if ($line -notmatch $itemPattern) { continue }
+          $match = [regex]::Match($line, '文件：`([^`]+)`', [System.Text.RegularExpressions.RegexOptions]::RightToLeft)
           if (-not $match.Success) { $problem = '父 Skill 子项声明格式无效'; break }
           $declaredCount++
           $declaredPath = [string]$match.Groups[1].Value
@@ -630,7 +632,7 @@ function Sync-TargetSkillDirectory(
 
 # v3.3 release: remove only reparse points that point into SkillHub's own
 # folders. Never creates the folder and never touches anything else.
-function Remove-TargetSkillLinks([string]$RecipientSkillsRoot, [string]$LinkSourceRoot, $Entries) {
+function Remove-TargetSkillLinks([string]$RecipientSkillsRoot, [string]$LinkSourceRoot, $Entries, $RecordedLinks) {
   $rootItem = Get-PathItemNoFollow $RecipientSkillsRoot
   if ($null -eq $rootItem) { return }
   if (($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
@@ -650,7 +652,25 @@ function Remove-TargetSkillLinks([string]$RecipientSkillsRoot, [string]$LinkSour
     $item = Get-Item -LiteralPath $existing.FullName -Force
     if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) { continue }
     $target = [string]$item.Target
-    if (Test-SkillHubLinkTarget $item.Name $target $LinkSourceRoot) {
+    if (Test-SkillHubLinkTarget $item.Name $target $LinkSourceRoot $RecordedLinks) {
+      Remove-ReparsePointPath $item.FullName
+      $Entries.Add([PSCustomObject]@{ name = $item.Name; state = 'removed'; detail = '' }) | Out-Null
+    }
+  }
+}
+
+# v3.3 prune (an uninstalled tool that is still taken over): remove only the named
+# entries, and only when they are reparse points into SkillHub's own folders.
+function Remove-NamedTargetSkillLinks([string]$RecipientSkillsRoot, [string]$LinkSourceRoot, [string[]]$Names, $Entries, $RecordedLinks) {
+  $rootItem = Get-PathItemNoFollow $RecipientSkillsRoot
+  if ($null -eq $rootItem -or -not $rootItem.PSIsContainer) { return }
+  if (($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return }
+  foreach ($name in @($Names)) {
+    $entryName = [string]$name
+    if ([string]::IsNullOrWhiteSpace($entryName) -or $entryName -match '[\\/]' -or $entryName -eq '.' -or $entryName -eq '..') { continue }
+    $item = Get-PathItemNoFollow (Join-Path $RecipientSkillsRoot $entryName)
+    if ($null -eq $item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) { continue }
+    if (Test-SkillHubLinkTarget $item.Name ([string]$item.Target) $LinkSourceRoot $RecordedLinks) {
       Remove-ReparsePointPath $item.FullName
       $Entries.Add([PSCustomObject]@{ name = $item.Name; state = 'removed'; detail = '' }) | Out-Null
     }
@@ -682,19 +702,8 @@ function Sync-ManagedSkillDirectory([string]$RecipientSkillsRoot, [string]$LinkS
     foreach ($skill in $activeSkillDirs) {
       $entry = Get-PathItemNoFollow (Join-Path $RecipientSkillsRoot $skill.Name)
       if ($null -ne $entry -and (-not ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-          -not ((Test-UnderRoot ([string]$entry.Target) $Shared) -or (Test-UnderRoot ([string]$entry.Target) $LinkSourceRoot)))) {
+          -not (Test-SkillHubLinkTarget $entry.Name ([string]$entry.Target) $LinkSourceRoot))) {
         throw "Personal or external Skill entry preserved: $($entry.FullName)"
-      }
-    }
-  }
-
-  foreach ($oldName in @('AI_global_skills')) {
-    $oldPath = Join-Path $RecipientSkillsRoot $oldName
-    $oldItem = Get-PathItemNoFollow $oldPath
-    if ($null -ne $oldItem) {
-      if (($oldItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -and
-          (-not $PreserveConflicts -or ([string]$oldItem.Target -eq $Shared) -or (Test-UnderRoot ([string]$oldItem.Target) $Shared))) {
-        Remove-ReparsePointPath $oldPath
       }
     }
   }
@@ -705,7 +714,7 @@ function Sync-ManagedSkillDirectory([string]$RecipientSkillsRoot, [string]$LinkS
       $item = Get-Item -LiteralPath $_.FullName -Force
       if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
         $target = [string]$item.Target
-        if (((Test-UnderRoot $target $Shared) -or (Test-UnderRoot $target $LinkSourceRoot)) -and -not $activeSkillNames.ContainsKey($item.Name)) {
+        if ((Test-SkillHubLinkTarget $item.Name $target $LinkSourceRoot) -and -not $activeSkillNames.ContainsKey($item.Name)) {
           Remove-ReparsePointPath $item.FullName
         }
       }
@@ -719,6 +728,7 @@ function Sync-ManagedSkillDirectory([string]$RecipientSkillsRoot, [string]$LinkS
       if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
         $currentTarget = [string]$item.Target
         if ($currentTarget -eq $target) { continue }
+        if (-not (Test-SkillHubLinkTarget $item.Name $currentTarget $LinkSourceRoot)) { throw "Personal or external Skill entry preserved: $dest" }
         Remove-ReparsePointPath $dest
       } elseif ($item.Name -ne '.system') {
         # Beside the skills folder, never inside it: AI tools scan one level down and would
@@ -845,8 +855,11 @@ if ($TargetsMode) {
           $linkRoot = $Shared
         }
         if ($action -eq 'release') {
-          Remove-TargetSkillLinks $path $linkRoot $entries
+          Remove-TargetSkillLinks $path $linkRoot $entries $recipient.recordedLinks
           $outcome = 'released'
+        } elseif ($action -eq 'prune') {
+          Remove-NamedTargetSkillLinks $path $linkRoot @($recipient.names) $entries $recipient.recordedLinks
+          $outcome = 'skipped'
         } elseif (-not (Get-TargetRecipientPresence $id)) {
           # I-12: never create the folder of a tool without install evidence.
           $outcome = 'skipped-not-installed'
@@ -864,7 +877,7 @@ if ($TargetsMode) {
           }
           $outcome = 'ok'
         } else {
-          Sync-TargetSkillDirectory $path $linkRoot @($recipient.names) $entries -ConflictPolicy Skip
+          Sync-TargetSkillDirectory $path $linkRoot @($recipient.names) $entries -ConflictPolicy Skip -RecordedLinks $recipient.recordedLinks
           $outcome = 'ok'
         }
         if ($outcome -eq 'ok' -and @($entries | Where-Object { $_.state -in @('conflict', 'invalid-manifest') }).Count -gt 0) {

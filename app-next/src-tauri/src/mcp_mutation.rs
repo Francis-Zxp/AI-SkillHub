@@ -55,6 +55,10 @@ pub struct McpMutationContext {
     pub private_state_dir: PathBuf,
     /// `CLAUDE_CONFIG_DIR` (process or HKCU) when set; `None` means `~`.
     pub claude_config_dir: Option<PathBuf>,
+    /// `CODEX_HOME` (process or HKCU) when set; `None` means `~/.codex`.
+    /// Codex loads its user config from there, so SkillHub reads and writes
+    /// the same file.
+    pub codex_home: Option<PathBuf>,
     /// `%APPDATA%` (Roaming) for Claude Desktop.
     pub app_data_dir: Option<PathBuf>,
     /// `%LOCALAPPDATA%` for the MSIX Claude Desktop package.
@@ -75,9 +79,30 @@ impl McpMutationContext {
             registered_workspaces,
             private_state_dir,
             claude_config_dir: None,
+            codex_home: None,
             app_data_dir: None,
             local_app_data_dir: None,
         }
+    }
+
+    /// The Codex home folder: `CODEX_HOME` when set, otherwise `~/.codex`.
+    /// A `CODEX_HOME` that does not exist is never replaced by `~/.codex`:
+    /// Codex itself would not read that file.
+    pub(crate) fn codex_dir(&self) -> PathBuf {
+        self.codex_home
+            .clone()
+            .unwrap_or_else(|| self.home_dir.join(".codex"))
+    }
+
+    /// The Codex user config file and its display form.
+    pub(crate) fn codex_user_config(&self) -> (PathBuf, String) {
+        let path = self.codex_dir().join("config.toml");
+        let display = if self.codex_home.is_some() {
+            redact_home_path(&path, &self.home_dir)
+        } else {
+            "~/.codex/config.toml".to_string()
+        };
+        (path, display)
     }
 
     fn app_data(&self) -> PathBuf {
@@ -1569,10 +1594,16 @@ pub(crate) fn validate_command_with_args(command: &str, args: &[String]) -> Resu
     if !(command.eq_ignore_ascii_case("cmd") || command.eq_ignore_ascii_case("cmd.exe")) {
         return Err("MCP 命令不能是 shell 或脚本解释器。".to_string());
     }
-    let valid_wrapper = args.len() >= 2
+    // `cmd /c call <runner> …` is the same wrapper for a runner path with a
+    // space (§2.5): `call` keeps cmd from stripping the quotes around it.
+    let runner = match args.get(1) {
+        Some(word) if word.eq_ignore_ascii_case("call") => 2,
+        _ => 1,
+    };
+    let valid_wrapper = args.len() > runner
         && args[0].eq_ignore_ascii_case("/c")
-        && is_wrap_family(&args[1])
-        && validate_command(&args[1]).is_ok();
+        && is_wrap_family(&args[runner])
+        && validate_command(&args[runner]).is_ok();
     if !valid_wrapper {
         return Err(
             "cmd 只能以 cmd /c npx（或 npm、pnpm、yarn、node、bun、deno）的形式使用。".to_string(),
@@ -1676,31 +1707,7 @@ pub(crate) fn is_sensitive_argument_key(value: &str) -> bool {
     )
 }
 
-pub(crate) fn has_common_secret_prefix(value: &str) -> bool {
-    let candidate = value.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
-    let prefixes = [
-        "sk-",
-        "sk_",
-        "rk-",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "github_pat_",
-        "glpat-",
-        "xoxb-",
-        "xoxp-",
-        "xapp-",
-    ];
-    let credential = candidate
-        .split_once('=')
-        .map(|(_, value)| value)
-        .unwrap_or(candidate.as_str());
-    prefixes.iter().any(|prefix| credential.starts_with(prefix))
-        || ((credential.starts_with("akia") || credential.starts_with("asia"))
-            && credential.len() >= 16)
-        || (credential.starts_with("eyj") && credential.matches('.').count() == 2)
-}
+pub(crate) use crate::mcp_secrets::has_common_secret_prefix;
 
 pub(crate) fn validate_safe_url(value: &str) -> Result<(), String> {
     validate_plain_field(value, 2048, "URL")?;
@@ -1841,13 +1848,9 @@ fn derive_target(
     };
     let (path, display, workspace_path) = match (change.host_id.as_str(), change.scope.as_str()) {
         (HOST_CODEX, "user") if workspace.is_none() => {
-            let parent = context.home_dir.join(".codex");
-            validate_existing_directory(&parent, "Codex 配置目录")?;
-            (
-                parent.join("config.toml"),
-                "~/.codex/config.toml".to_string(),
-                None,
-            )
+            validate_existing_directory(&context.codex_dir(), "Codex 配置目录")?;
+            let (path, display) = context.codex_user_config();
+            (path, display, None)
         }
         (HOST_CODEX, "project") => {
             let workspace =
@@ -2100,9 +2103,29 @@ fn codex_servers_mut(document: &mut DocumentMut) -> Result<&mut Table, String> {
             .as_table_mut()
             .insert("mcp_servers", Item::Table(servers));
     }
-    document["mcp_servers"]
-        .as_table_mut()
+    codex_child_table_mut(document.as_table_mut(), "mcp_servers")
         .ok_or_else(|| "Codex mcp_servers 必须是 TOML table。".to_string())
+}
+
+/// The table `name` of `parent` for editing. Codex reads an inline table
+/// (`foo = { command = "npx" }`, or `mcp_servers = { … }`) exactly like a
+/// `[section]`, and so does `read_codex_entries`; the editing code needs a
+/// regular table, so an inline one is promoted in place first. It keeps its
+/// keys, values and position, and its entry hash does not change.
+fn codex_child_table_mut<'a>(parent: &'a mut Table, name: &str) -> Option<&'a mut Table> {
+    if parent.get(name).is_some_and(Item::is_inline_table) {
+        if let Some(mut key) = parent.key_mut(name) {
+            // `foo = {…}` decor (the space before `=`) does not belong in a
+            // `[mcp_servers.foo]` header.
+            key.fmt();
+        }
+        let item = parent.get_mut(name)?;
+        *item = match std::mem::take(item).into_table() {
+            Ok(table) => Item::Table(table),
+            Err(original) => original,
+        };
+    }
+    parent.get_mut(name).and_then(Item::as_table_mut)
 }
 
 fn codex_has_structured_env_vars(table: &dyn TableLike) -> bool {
@@ -2126,9 +2149,7 @@ fn apply_codex_change(document: &mut DocumentMut, change: &McpBindingChange) -> 
         }
         "set-enabled" => {
             let enabled = change.enabled.expect("validated enabled state");
-            let table = servers
-                .get_mut(&change.server_name)
-                .and_then(Item::as_table_mut)
+            let table = codex_child_table_mut(servers, &change.server_name)
                 .ok_or_else(|| "要启停的 Codex MCP Server 不存在或结构无效。".to_string())?;
             table["enabled"] = value(enabled);
         }
@@ -2136,9 +2157,7 @@ fn apply_codex_change(document: &mut DocumentMut, change: &McpBindingChange) -> 
             if !servers.contains_key(&change.server_name) {
                 servers.insert(&change.server_name, Item::Table(Table::new()));
             }
-            let table = servers
-                .get_mut(&change.server_name)
-                .and_then(Item::as_table_mut)
+            let table = codex_child_table_mut(servers, &change.server_name)
                 .ok_or_else(|| "Codex MCP Server 不是可编辑 table。".to_string())?;
             if codex_has_structured_env_vars(&*table) {
                 return Err(CODEX_STRUCTURED_ENV_MESSAGE.to_string());
@@ -3103,9 +3122,7 @@ fn apply_entry_change_codex(
             servers.remove(&change.server_name);
         }
         EntryOp::SetCodexEnabled(enabled) => {
-            let table = servers
-                .get_mut(&change.server_name)
-                .and_then(Item::as_table_mut)
+            let table = codex_child_table_mut(servers, &change.server_name)
                 .ok_or_else(|| "要启停的 Codex MCP Server 不存在或结构无效。".to_string())?;
             if !enabled {
                 table["enabled"] = value(false);
@@ -3123,9 +3140,7 @@ fn apply_entry_change_codex(
                 }
                 servers.insert(&change.server_name, Item::Table(table));
             }
-            let table = servers
-                .get_mut(&change.server_name)
-                .and_then(Item::as_table_mut)
+            let table = codex_child_table_mut(servers, &change.server_name)
                 .ok_or_else(|| "Codex MCP Server 不是可编辑 table。".to_string())?;
             if codex_has_structured_env_vars(&*table) {
                 return Err(CODEX_STRUCTURED_ENV_MESSAGE.to_string());
@@ -3139,9 +3154,7 @@ fn apply_entry_change_codex(
             if !servers.contains_key(&change.server_name) {
                 servers.insert(&change.server_name, Item::Table(Table::new()));
             }
-            let table = servers
-                .get_mut(&change.server_name)
-                .and_then(Item::as_table_mut)
+            let table = codex_child_table_mut(servers, &change.server_name)
                 .ok_or_else(|| "Codex MCP Server 不是可编辑 table。".to_string())?;
             let wanted = map.keys().cloned().collect::<HashSet<_>>();
             let stale = table
@@ -3396,6 +3409,8 @@ pub(crate) fn dry_run_entry_changes(
     })
 }
 
+pub(crate) const PREFLIGHT_ENTRY_CHANGED: &str = "目标 MCP 在预检后发生变化，已保留外部修改。";
+
 /// One target file per call: read + fingerprint, compute the final text with
 /// `mcp_json_doc` / `toml_edit`, validate and verify, then run the shared
 /// executor (DPAPI snapshot, atomic write with fingerprint recheck, read-back).
@@ -3405,6 +3420,7 @@ pub(crate) fn apply_entry_changes_now(
     changes: Vec<EntryChange>,
     operation_id: &str,
     target_index: usize,
+    expected_before: &[(String, Option<Node>)],
 ) -> Result<EntryApplyOutcome, String> {
     validate_stored_id(operation_id, "operation")?;
     let snapshot_id = &format!(
@@ -3412,6 +3428,15 @@ pub(crate) fn apply_entry_changes_now(
         operation_id.trim_start_matches("mcp-op-")
     );
     let dry_run = dry_run_entry_changes(context, &changes)?;
+    if dry_run.before.len() != expected_before.len()
+        || dry_run.before.iter().zip(expected_before).any(
+            |((name, current), (expected_name, expected))| {
+                name != expected_name || !nodes_equivalent(current.as_ref(), expected.as_ref())
+            },
+        )
+    {
+        return Err(PREFLIGHT_ENTRY_CHANGED.to_string());
+    }
     if !dry_run.changed {
         return Ok(EntryApplyOutcome {
             changed: false,
@@ -5970,6 +5995,10 @@ env_vars = [{ name = "REMOTE_TOKEN", source = "remote" }]
         let editor = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(30));
             fs::write(external_path, "# external\n").unwrap();
+            // Keep the lock a little after the edit, so at least one retry re-checks the
+            // fingerprint while the edit is on disk; dropping it at the same instant
+            // made the test depend on where a retry happened to fall.
+            std::thread::sleep(std::time::Duration::from_millis(40));
             drop(held);
         });
         let result = write_atomic(

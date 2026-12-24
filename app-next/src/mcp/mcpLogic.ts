@@ -151,7 +151,9 @@ export type CommandCheck =
 export function normalizeCommand(command: string, args: readonly string[]): CommandCheck {
   const stem = fileStem(command);
   if (stem === "cmd") {
-    const [flag, runner, ...rest] = args;
+    // `cmd /c call <runner> …` is the same wrapper (written for a runner path with a space).
+    const [flag, ...after] = args;
+    const [runner, ...rest] = after[0]?.toLowerCase() === "call" ? after.slice(1) : after;
     if (flag && flag.toLowerCase() === "/c" && runner && WINDOWS_RUNNER_FAMILY.has(fileStem(runner))) {
       return { kind: "ok", command: runner, args: rest, unwrapped: true };
     }
@@ -234,6 +236,7 @@ export type CellIntent =
   | { kind: "toggle"; enabled: boolean }
   | { kind: "retry"; enabled: boolean }
   | { kind: "consent" }
+  | { kind: "fill-secret" }
   | { kind: "resolve" }
   | { kind: "none" };
 
@@ -245,10 +248,15 @@ export function cellIntent(cell: McpCell): CellIntent {
     case "off":
       return { kind: "toggle", enabled: true };
     case "error":
-      // A failed write leaves the file as it was, so the desired state is the opposite of what the file holds.
-      return { kind: "retry", enabled: !(cell.presentInFile && !cell.disabledInFile) };
+      // The failed write may have been an enable, a disable, an edit, a key change or a resync; the
+      // file still holds the old entry either way. Retrying re-applies the library's desired state,
+      // so a retry never turns into the opposite action.
+      return { kind: "retry", enabled: cell.desiredEnabled };
     case "blocked":
-      return cell.reason === "needs-inline-consent" ? { kind: "consent" } : { kind: "toggle", enabled: true };
+      if (cell.reason === "needs-inline-consent") return { kind: "consent" };
+      // Nothing can be written without the key, so the click opens the key editor.
+      if (cell.reason === "missing-secret") return { kind: "fill-secret" };
+      return { kind: "toggle", enabled: true };
     case "changed-outside":
       return { kind: "resolve" };
     default:
@@ -349,6 +357,20 @@ export function errorText(error: McpError, t: Translate, clients?: readonly McpC
   return text === key ? error.message : text;
 }
 
+/**
+ * Why a cell's last write failed, in the UI language. The backend keeps the failure's code next to
+ * its zh fallback message; the message itself is shown only in the zh UI.
+ */
+export function cellErrorText(cell: McpCell, t: Translate, clients?: readonly McpClient[] | null): string {
+  const message = cell.errorMessage ?? "";
+  const zh = t("mcp.err.backendDetail") === "zh";
+  if (!cell.errorCode) return zh ? message : "";
+  if (cell.errorCode === "engine") return zh && message ? message : t("mcp.err.engine");
+  const text = errorText({ code: cell.errorCode, message, clientId: cell.clientId }, t, clients);
+  // A code without copy falls back to the zh message in errorText; en/ko get the plain sentence.
+  return zh || text !== message ? text : t("mcp.err.engine");
+}
+
 // ---------- outcomes → toasts (contract §6.3, §6.5) ----------
 
 export type OutcomeToast = {
@@ -442,8 +464,12 @@ export function outcomeToast(
     const key = summary.kind === "add" ? "mcp.toast.nothingWritten.add" : "mcp.toast.nothingWritten";
     return { tone: "warn", text: t(key, { servers }), failed: [], skipped, restartClients: [] };
   }
+  // As in historyLabel: with no tool to name (e.g. keeping the files after an interrupted write,
+  // which has no server either), a ".noClient" wording is used when there is one.
   const key = verbKey(summary);
-  const text = t(key, vars);
+  const noClientKey = `${key}.noClient`;
+  const noClientText = allClientIds.length === 0 ? t(noClientKey, vars) : noClientKey;
+  const text = noClientText !== noClientKey ? noClientText : t(key, vars);
   return { tone: skipped.length > 0 ? "warn" : "ok", text: text === key ? t("mcp.toast.done") : text, failed: [], skipped, restartClients };
 }
 
@@ -456,6 +482,7 @@ export function sameConfirmation(a: McpConfirmation, b: McpConfirmation): boolea
   const strip = (value: McpConfirmation) => JSON.stringify({
     kinds: [...value.kinds].sort(),
     items: value.items,
+    steps: value.steps ?? [],
     envVars: value.envVars ?? [],
     undoable: value.undoable
   });
@@ -495,7 +522,7 @@ export function formatWhen(value: string, locale: string, now: Date, t: Translat
   return `${date.toLocaleDateString(locale, { month: "short", day: "numeric" })} ${time}`;
 }
 
-export function historyLabel(entry: McpHistoryEntry, t: Translate, clients?: readonly McpClient[] | null): string {
+export function historyLabel(entry: Pick<McpHistoryEntry, "kind" | "clientIds" | "serverNames" | "envVarNames">, t: Translate, clients?: readonly McpClient[] | null): string {
   if (entry.kind === "legacy") {
     return entry.clientIds.length > 0
       ? t("mcp.history.legacyFiles", { n: entry.clientIds.length })
@@ -546,7 +573,7 @@ export function issueText(issue: McpIssue, snapshot: McpLibrarySnapshot, t: Tran
   if (issue.kind === "write-failed" && issue.serverId && issue.clientId) {
     const row = snapshot.servers.find(item => item.id === issue.serverId);
     const cell = row ? cellFor(row, issue.clientId) : undefined;
-    reason = cell?.errorMessage ?? "";
+    reason = cell ? cellErrorText(cell, t, snapshot.clients) : "";
   }
   return t(`mcp.issue.${issue.kind}`, { client, server, n: issue.count ?? 0, reason: reason || t("mcp.issue.reasonUnknown") });
 }

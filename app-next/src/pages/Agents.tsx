@@ -13,7 +13,7 @@ import {
   type ImportProgress
 } from "../skillApi";
 import { normalizeSkillHubError, skillHubErrorText } from "../skillErrors";
-import { agentAfterSyncHint, agentExperimentalReason, agentSharedNote, agentUnsupportedReason, problemText } from "../agentText";
+import { agentAfterSyncHint, agentExperimentalReason, agentSharedNote, agentUnsupportedReason, displayPath, problemText } from "../agentText";
 import type {
   AdoptCandidate,
   AdoptReport,
@@ -35,15 +35,6 @@ const CodexPluginDoctorPanel = lazy(() =>
 );
 
 type DetailTab = "skills" | "mcp" | "diagnostics";
-
-/** Shows the home folder as "~". Windows paths may use / or \, any drive and letter case, and the
- *  extended-length prefix \\?\ that some tools report. */
-export function displayPath(path: string) {
-  return path
-    .replace(/^\\\\\?\\(?=[A-Za-z]:)/, "")
-    .replace(/^[A-Za-z]:[\\/]Users[\\/][^\\/]+/i, "~")
-    .replace(/^\/(?:home|Users)\/[^/]+/, "~");
-}
 
 export function Agents({
   agentDetailId,
@@ -145,7 +136,7 @@ export function Agents({
                     <AgentGlyph agentId={agent.id} name={agent.name} />
                     <strong>{agent.name}</strong>
                     <span className="chip">{t(`v33.word.${agent.statusWord}`)}</span>
-                    <small>{agent.statusWord === "unsupported" ? agentUnsupportedReason(agent.unsupportedReason) : t("v33.notInstalledReason")}</small>
+                    <small>{agent.statusWord === "unsupported" ? agentUnsupportedReason(agent.unsupportedReason) : agent.takeover ? t("v33.uninstalledResumes") : t("v33.notInstalledReason")}</small>
                     {(() => {
                       const leftovers = delivery.targets.filter(target => target.agentId === agent.id && target.status === "orphan").length;
                       return leftovers > 0 ? (

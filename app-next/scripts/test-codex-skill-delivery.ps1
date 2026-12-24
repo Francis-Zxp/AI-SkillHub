@@ -152,9 +152,7 @@ description: >-
     throw 'Claude received a Skill that was absent from the curated allowlist.'
   }
 
-  # A junction whose target disappeared is invisible to Test-Path, but the link
-  # object still occupies the destination. Reproduce that exact field failure
-  # and verify the next reconciliation replaces it with a healthy managed link.
+  # A dangling foreign junction still occupies the destination.
   $danglingEntry = Join-Path $allowlistedHome '.agents\skills\demo-skill'
   $danglingTarget = Join-Path $resolvedTestRoot 'removed-router-target'
   [IO.Directory]::Delete($danglingEntry, $false)
@@ -164,11 +162,24 @@ description: >-
   if (Test-Path -LiteralPath (Join-Path $danglingEntry 'SKILL.md') -PathType Leaf) {
     throw 'Dangling-junction fixture unexpectedly exposes a SKILL.md after its target was removed.'
   }
+  $savedErrorActionPreference = $ErrorActionPreference
+  try {
+    $ErrorActionPreference = 'Continue'
+    $conflict = & $powerShellHost -NoProfile -ExecutionPolicy Bypass -File $scriptPath `
+      -Quiet -HomePath $allowlistedHome -SimulateOpenAIDesktopPresent -SimulateClaudePresent 2>&1
+    if ($LASTEXITCODE -eq 0 -or ($conflict -join ' ') -notmatch 'Personal or external Skill entry preserved') {
+      throw 'An unrecorded foreign junction must be reported as a conflict.'
+    }
+  } finally { $ErrorActionPreference = $savedErrorActionPreference }
+  if ([string](Get-Item -LiteralPath $danglingEntry -Force).Target -ne $danglingTarget) {
+    throw 'The dangling personal junction was replaced.'
+  }
+  [IO.Directory]::Delete($danglingEntry, $false)
   & $powerShellHost -NoProfile -ExecutionPolicy Bypass -File $scriptPath `
     -Quiet -HomePath $allowlistedHome -SimulateOpenAIDesktopPresent -SimulateClaudePresent
-  if ($LASTEXITCODE -ne 0) { throw "Dangling-link repair failed with exit code $LASTEXITCODE" }
+  if ($LASTEXITCODE -ne 0) { throw "Delivery after the conflict was cleared failed with exit code $LASTEXITCODE" }
   if (-not (Test-Path -LiteralPath (Join-Path $danglingEntry 'SKILL.md') -PathType Leaf)) {
-    throw 'Agent delivery did not replace a dangling managed junction.'
+    throw 'Agent delivery did not recreate the missing managed entry.'
   }
 
   $preservedDemo = Join-Path $allowlistedHome '.agents\skills\demo-skill\SKILL.md'
@@ -223,7 +234,7 @@ description: >-
   Write-Host 'PASS: invalid SKILL.md manifests are excluded from delivery.'
   Write-Host 'PASS: folded YAML descriptions remain valid for Codex and Claude Code.'
   Write-Host 'PASS: parent entries outside the Claude-compatible name subset are rejected before delivery.'
-  Write-Host 'PASS: dangling managed junctions are repaired on the next reconciliation.'
+  Write-Host 'PASS: a dangling foreign junction is preserved and delivery resumes after it is removed.'
 } finally {
   if ($null -eq $previousConfig) {
     Remove-Item Env:AI_SKILLHUB_CONFIG_PATH -ErrorAction SilentlyContinue

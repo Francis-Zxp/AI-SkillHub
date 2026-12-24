@@ -12,6 +12,7 @@ import type {
   DeliveryControlState,
   DeliveryDepth,
   DeliveryJobStatus,
+  PromptSourceItems,
   DeliveryJobTicket,
   InstallSkillSourceRequest,
   InstallSkillSourceResult,
@@ -20,6 +21,8 @@ import type {
   OnboardingState,
   ParsedSkillSource,
   ProbeFileText,
+  SecurityConfirmResult,
+  SecurityReviewItem,
   SkillAgentList,
   SkillDeliveryState,
   SkillSourceDroppedEvent,
@@ -86,6 +89,23 @@ export async function listSkillAgents(): Promise<SkillAgentList> {
   return wrap(invoke<SkillAgentList>("list_skill_agents"));
 }
 
+/* ---------- prompts ---------- */
+
+export async function listPromptItems(): Promise<PromptSourceItems[]> {
+  if (!desktop()) return preview("list_prompt_items");
+  return wrap(invoke<PromptSourceItems[]>("list_prompt_items"));
+}
+
+export async function readPromptItem(sourceId: string, itemId: string): Promise<string> {
+  if (!desktop()) return preview("read_prompt_item", { sourceId, itemId });
+  return wrap(invoke<string>("read_prompt_item", { sourceId, itemId }));
+}
+
+export async function setPromptEntry(sourceId: string, enabled: boolean): Promise<{ jobId: number }> {
+  if (!desktop()) return preview("set_prompt_entry", { sourceId, enabled });
+  return wrap(invoke<{ jobId: number }>("set_prompt_entry", { sourceId, enabled }));
+}
+
 /* ---------- takeover, pause, targets ---------- */
 
 export async function setAgentTakeover(agentId: AgentId, enabled: boolean, fillTargets?: boolean): Promise<TakeoverResult> {
@@ -125,6 +145,22 @@ export async function setSourceLibraryEnabled(
 export async function requestSkillDelivery(reason: string, depth: DeliveryDepth, refreshDetection?: boolean): Promise<DeliveryJobTicket> {
   if (!desktop()) return preview("request_skill_delivery", { reason, depth, refreshDetection });
   return wrap(invoke<DeliveryJobTicket>("request_skill_delivery", { reason, depth, refreshDetection: refreshDetection ?? null }));
+}
+
+/** Every pack waiting to be looked at, or one pack whatever its state. */
+export async function listSecurityReviews(sourceId?: string): Promise<SecurityReviewItem[]> {
+  if (!desktop()) return preview("list_security_reviews", { sourceId: sourceId ?? null });
+  return wrap(invoke<SecurityReviewItem[]>("list_security_reviews", { sourceId: sourceId ?? null }));
+}
+
+export async function confirmSecurityReviews(sourceIds: string[], reviewTokens: Record<string,string> = {}): Promise<SecurityConfirmResult> {
+  if (!desktop()) return preview("confirm_security_reviews", { sourceIds, reviewTokens });
+  return wrap(invoke<SecurityConfirmResult>("confirm_security_reviews", { sourceIds, reviewTokens }));
+}
+
+export async function rescanSourceSecurity(sourceId: string): Promise<SecurityReviewItem> {
+  if (!desktop()) return preview("rescan_source_security", { sourceId });
+  return wrap(invoke<SecurityReviewItem>("rescan_source_security", { sourceId }));
 }
 
 /* ---------- onboarding ---------- */
