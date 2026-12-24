@@ -1,11 +1,11 @@
 {
-    "version":  "3.3.0",
-    "notes":  "按工具同步技能、MCP 管理矩阵、群岛天气与内存优化；提示词、窄窗口和 Windows MCP 长路径及文件占用修复。",
-    "pub_date":  "2026-10-14T19:00:58Z",
-    "platforms":  {
-                      "windows-x86_64":  {
-                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUV1ZJUVZYMGlCcVpURUZRMkVhZ0hIUW5LNGhSSUtoZnI2Q1VZRXJBV2VrS1NVd1ZsZWZELzVnMXFuRXRpNXZtaSsrU2M1Unp3V3hQNDY1TXo3alBwTzlLYmpLTUlROWdrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzkyMDA0NDU1CWZpbGU6QUkgU2tpbGxIdWJfMy4zLjBfeDY0LXNldHVwLmV4ZQpSNkhyYnFqSVovVFBjM20vMXhMb1pYNzZPS3QvY29nUEwwZzdMVWl1bjNJeFJWc0lucGgxSXdudkFob3d4aTMxbFRObDRoL1ZvT290WWtQNVFyN0ZCdz09Cg==",
-                                             "url":  "https://github.com/Francis-Zxp/AI-SkillHub/releases/download/v3.3.0/AI-SkillHub-3.3.0-setup.exe"
-                                         }
-                  }
+  "version": "3.3.2",
+  "notes": "更新不再让技能包失效、确认过的不再反复问、误报大幅减少；更新更快，内存和磁盘占用更低；提示词搜索与调用、MCP 与说明文字修复。",
+  "pub_date": "2026-12-24T16:59:21Z",
+  "platforms": {
+    "windows-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUV1ZJUVZYMGlCcVdOdS84cEZqY3YxMkN3Z0ZrSDdpMlVPQi96aVdsMFJHUFhzREpXMzh4MmcrbzA2Y3o2MW9kY3hxN1IvcDJFeXFPOFoveDRZaUlxd2JkUmN5NnBFZ2drPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTMxNTYwCWZpbGU6QUkgU2tpbGxIdWJfMy4zLjJfeDY0LXNldHVwLmV4ZQpxL0ZTMC9mVDJGOWgwRGtjcW9mTVlwWGk1b3hONHQ5eHlicVRYQnhkVGFvckZybmh6UWZleXRUa1BVaVhpTE1ibUs3L08rMkVrT2xFNExONW41dkxBdz09Cg==",
+      "url": "https://github.com/Francis-Zxp/AI-SkillHub/releases/download/v3.3.2/AI-SkillHub-3.3.2-setup.exe"
+    }
+  }
 }
