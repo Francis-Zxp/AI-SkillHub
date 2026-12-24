@@ -2200,6 +2200,7 @@ pub(crate) fn read_security_reviews(
     for mut item in rows {
         let findings = read_security_findings(connection, &item.source_id)?;
         item.total_findings = findings.len();
+        item.review_token = shown_report_token(&item.status, &findings);
         item.findings = findings.into_iter().take(REVIEW_FINDINGS_SHOWN).collect();
         items.push(item);
     }
@@ -2340,6 +2341,22 @@ pub(crate) fn delivery_evidence(
                 })
         })
         .collect())
+}
+
+/// Names the report a page shows, so a confirmation sent from a page that was open while an
+/// update replaced the result is refused instead of covering findings nobody saw.
+fn shown_report_token(status: &str, findings: &[StoredSecurityFinding]) -> String {
+    let mut lines = findings
+        .iter()
+        .map(|f| {
+            format!(
+                "{} {} {} {}",
+                f.rule_id, f.severity, f.relative_path, f.content_digest
+            )
+        })
+        .collect::<Vec<_>>();
+    lines.sort();
+    crate::security_scan::content_digest(format!("{status}\n{}", lines.join("\n")).as_bytes())
 }
 
 /// Records that the user looked at these packs' findings. Only a `review` or `noted`
@@ -4155,6 +4172,34 @@ mod tests {
         open_first_scan_grace(&connection, "delivered", &first).unwrap();
         require_fresh_review(&connection, "delivered").unwrap();
         assert_eq!(status_and_grace(&connection, "delivered").unwrap().1, 0);
+    }
+
+    #[test]
+    fn a_report_that_changed_has_another_token() {
+        let finding = |path: &str, digest: &str| StoredSecurityFinding {
+            rule_id: "remote-pipe-bash".into(),
+            severity: "high".into(),
+            category: "remote-execution".into(),
+            relative_path: path.into(),
+            line: 1,
+            summary: String::new(),
+            evidence: String::new(),
+            content_digest: digest.into(),
+            match_digest: String::new(),
+            line_digests: String::new(),
+        };
+        let shown = shown_report_token("review", &[finding("a.sh", "1"), finding("b.sh", "2")]);
+        assert_eq!(
+            shown,
+            shown_report_token("review", &[finding("b.sh", "2"), finding("a.sh", "1")])
+        );
+        for (status, findings) in [
+            ("noted", vec![finding("a.sh", "1"), finding("b.sh", "2")]),
+            ("review", vec![finding("a.sh", "1"), finding("b.sh", "3")]),
+            ("review", vec![finding("a.sh", "1")]),
+        ] {
+            assert_ne!(shown, shown_report_token(status, &findings));
+        }
     }
 
     #[test]

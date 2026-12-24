@@ -165,10 +165,12 @@ export function SecurityReviewCenter({
     setError("");
     try {
       const result = await skillApi.confirmSecurityReviews(targets.map(item => item.sourceId),
-        Object.fromEntries(targets.filter(item => item.pendingUpdate).map(item => [item.sourceId, item.reviewToken])));
+        Object.fromEntries(targets.filter(item => item.reviewToken).map(item => [item.sourceId, item.reviewToken])));
       update(result.reviews);
     } catch (failure) {
       setError(skillHubErrorText(normalizeSkillHubError(failure), t));
+      // An update can replace a report while this page is open: show what there is now.
+      await skillApi.listSecurityReviews().then(update, () => undefined);
     } finally {
       setBusy(false);
     }

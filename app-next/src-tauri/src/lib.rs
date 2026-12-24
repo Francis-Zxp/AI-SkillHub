@@ -23632,6 +23632,13 @@ async fn confirm_security_reviews(
                         depth = delivery_queue::Depth::Full;
                     }
                     (None, None) => ordinary.push(id.clone()),
+                    (None, Some(token))
+                        if source_governance::read_security_reviews(&connection, Some(id))?
+                            .iter()
+                            .any(|shown| &shown.review_token == token) =>
+                    {
+                        ordinary.push(id.clone())
+                    }
                     _ => {
                         return Err("待确认的版本已变化，请重新打开安全检查。"
                             .to_string()

@@ -68,6 +68,9 @@ test("the review page shows what was found and never offers to confirm a refused
   assert.ok(page.includes('const confirmable = [...groups.updates, ...groups.rollbacks, ...groups.held, ...groups.working];'));
   assert.ok(page.includes("updates: items.filter(item => item.pendingUpdate && item.pendingKind !== \"rollback\")"));
   assert.ok(page.includes("[item.sourceId, item.reviewToken]"));
+  // Every confirmation names the report it is about, and a refused one shows the current report.
+  assert.ok(page.includes("targets.filter(item => item.reviewToken)"));
+  assert.ok(page.includes("await skillApi.listSecurityReviews().then(update, () => undefined);"));
   // A noted pack is already in use, so its button only says it was seen, never "confirm and use".
   assert.ok(page.includes('{item.pendingUpdate ? t(item.pendingKind === "rollback" ? "sec.applyRollback" : "sec.applyUpdate") : item.inGrace || item.status === "noted" ? t("sec.confirmSeen") : t("sec.confirmUse")}'));
   assert.ok(drawer.includes('const refused = item !== null && !["review", "noted", "passed"].includes(item.status);'));
