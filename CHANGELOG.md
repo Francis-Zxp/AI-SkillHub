@@ -14,7 +14,7 @@ All notable changes to AI SkillHub are documented here.
 - A confirmation on the security page applies only to the report you saw. A rollback checks the old version before it lands. One pack that cannot be backed up no longer stops the rest.
 - Imports keep every file the author committed, a ZIP import stays on the branch you chose, and links you made under another name are never removed.
 - Enter while choosing a Chinese, Japanese or Korean input candidate no longer copies a prompt or submits a form.
-- Much faster: a full rebuild takes about 7 seconds instead of 26, and "update all" with five changed packs about 36. The update script now only fetches; SkillHub does the rest once.
+- Measured on a library of 70 packs: updating 13 changed packs takes about 44 seconds; 13 updates on 3.3.1 candidates took 80 to 176. A full rebuild takes about 7 seconds instead of 26. The update script now only fetches; SkillHub does the rest once.
 - Prompts: search and copy a single prompt from anywhere with Ctrl+Shift+P, or call it as `/prompt-<name>` in your AI tools. It works as soon as the source is added, with nothing to turn on. It only runs when you call it, you can switch it off per source, and a source with no recognisable prompts gets no entry.
 - Antigravity 2.x sees your skills: real folders plus a declaration in its `skills.json`. SkillHub adds and removes only its own entry there. Antigravity reads skills at startup, so restart it after a change; SkillHub now tells you when.
 - A source whose upstream rewrote its history updates again, when it is certain that nobody committed locally. The change still passes the security scan, and the old version is kept.

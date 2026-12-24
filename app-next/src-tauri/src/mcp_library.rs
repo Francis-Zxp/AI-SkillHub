@@ -4130,16 +4130,14 @@ fn load_undo_blob(
 
 fn overlaps(left: &McpOperationSummary, right: &McpOperationSummary) -> bool {
     let whole = |summary: &McpOperationSummary, name: &str| {
-        summary.whole_server_names.as_ref().map_or_else(
+        match &summary.whole_server_names {
+            Some(names) => names.iter().any(|n| n.eq_ignore_ascii_case(name)),
             // Older history did not distinguish whole-record and per-client adds/removals.
-            || {
-                matches!(
-                    summary.kind.as_str(),
-                    "add" | "remove" | "undo" | "rollback"
-                )
-            },
-            |names| names.iter().any(|n| n.eq_ignore_ascii_case(name)),
-        )
+            None => matches!(
+                summary.kind.as_str(),
+                "add" | "remove" | "undo" | "rollback"
+            ),
+        }
     };
     let client_overlap = left.client_ids.is_empty()
         || right.client_ids.is_empty()
