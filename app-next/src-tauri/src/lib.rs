@@ -2766,10 +2766,13 @@ fn refresh_zip_packages(root: &Path, connection: &Connection) -> Result<(), Stri
     let Ok(entries) = fs::read_dir(active_sources_dir(root)) else {
         return Ok(());
     };
-    let mut query = connection.prepare("SELECT source_id FROM source_pending_updates WHERE kind='zip'")
+    let mut query = connection
+        .prepare("SELECT source_id FROM source_pending_updates WHERE kind='zip'")
         .map_err(|e| e.to_string())?;
-    let pending_zips: HashSet<String> = query.query_map([], |r| r.get(0))
-        .and_then(|rows| rows.collect()).map_err(|e| e.to_string())?;
+    let pending_zips: HashSet<String> = query
+        .query_map([], |r| r.get(0))
+        .and_then(|rows| rows.collect())
+        .map_err(|e| e.to_string())?;
     drop(query);
     for entry in entries.flatten() {
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
@@ -2784,8 +2787,13 @@ fn refresh_zip_packages(root: &Path, connection: &Connection) -> Result<(), Stri
             continue;
         }
         let (refresh, settled) = active_catalog::plan_zip_refresh_checked(&repo);
-        if !pending_zips.is_empty() && settled && refresh.as_ref().is_none_or(|plan| !plan.brings_content()) {
-            if let Some(id) = source_id_for_path(connection, &repo)?.filter(|id| pending_zips.contains(id)) {
+        if !pending_zips.is_empty()
+            && settled
+            && refresh.as_ref().is_none_or(|plan| !plan.brings_content())
+        {
+            if let Some(id) =
+                source_id_for_path(connection, &repo)?.filter(|id| pending_zips.contains(id))
+            {
                 source_governance::clear_pending_kind(connection, &id, "zip")?;
             }
         }
@@ -2884,6 +2892,12 @@ fn zip_content_may_land(
         Ok(false)
     };
     decide().unwrap_or(false)
+}
+
+/// The link run took the pack out of every AI tool: it ran, and no tool reported a
+/// failure (a tool that failed may still hold the old link).
+fn withdrawn_from_every_tool(run: Result<DeliveryRun, String>) -> bool {
+    matches!(&run, Ok(run @ DeliveryRun::Completed { .. }) if run.failed_agents().is_empty())
 }
 
 fn withdraw_for_source_review(
@@ -23618,12 +23632,21 @@ async fn confirm_security_reviews(
                         depth = delivery_queue::Depth::Full;
                     }
                     (None, None) => ordinary.push(id.clone()),
-                    _ => return Err("待确认的版本已变化，请重新打开安全检查。".to_string().into()),
+                    _ => {
+                        return Err("待确认的版本已变化，请重新打开安全检查。"
+                            .to_string()
+                            .into())
+                    }
                 }
             }
-            released.extend(source_governance::confirm_security_reviews(&connection, &ordinary)?);
+            released.extend(source_governance::confirm_security_reviews(
+                &connection,
+                &ordinary,
+            )?);
             let _ = write_audit_event(
-                &connection, "source_security_reviewed", "已查看技能包的安全检查结果",
+                &connection,
+                "source_security_reviewed",
+                "已查看技能包的安全检查结果",
                 serde_json::json!({ "sources": source_ids, "released": released }),
             );
             skill_delivery::materialize_defaults(&connection)?;
@@ -33947,7 +33970,9 @@ mod tests {
         let second = commit("documentation");
         assert_eq!(update(&first, &second).applied, 1);
         let reflog = fs::read_to_string(repo.join(".git/logs/refs/remotes/origin/main")).unwrap();
-        assert!(reflog.lines().any(|entry| entry.starts_with(&format!("{first} {second} "))));
+        assert!(reflog
+            .lines()
+            .any(|entry| entry.starts_with(&format!("{first} {second} "))));
         record_scan_report(&db, &id, &scan()).unwrap();
         assert!(!sources_waiting_for_review(&db).unwrap().contains(&id));
         fs::write(

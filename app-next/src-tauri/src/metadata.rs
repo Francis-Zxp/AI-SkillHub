@@ -705,8 +705,18 @@ fn description_paragraph(raw: &str, readme: bool) -> String {
     let body = strip_html(raw);
     let mut paragraph = String::new();
     let mut fenced = false;
+    let mut in_intro = readme;
+    let mut admonition = false;
     for line in body.lines().chain(std::iter::once("")) {
-        let line = line.trim();
+        let mut line = line.trim();
+        in_intro &= !line.starts_with("## ");
+        // Under the title a one-line quote is often the description itself. Notes, warnings
+        // and quotes further down are not.
+        let quote = line.strip_prefix('>').map(str::trim);
+        admonition = quote.is_some_and(|text| admonition || text.starts_with("[!"));
+        if let Some(text) = quote.filter(|_| in_intro && !admonition) {
+            line = text;
+        }
         let fence = line.starts_with("```") || line.starts_with("~~~");
         if fence {
             fenced = !fenced;
@@ -792,7 +802,13 @@ fn noise(text: &str) -> bool {
                 | "使用"
         )
     };
+    // A bar of short items, or a line that begins or ends on its separator, is a menu.
+    let bars = text.matches(['|', '｜']).count();
     lower.is_empty()
+        || text.trim().starts_with(['|', '｜', '·', '•'])
+        || text.trim().ends_with(['|', '｜', '·', '•'])
+        || (bars > 1 && parts.iter().all(|s| s.chars().count() < 32))
+        || (parts.len() > 1 && parts.iter().all(|s| s.to_lowercase().ends_with(".md")))
         || language(&lower)
         || lower
             .split_once([':', '：'])
@@ -805,6 +821,9 @@ fn noise(text: &str) -> bool {
             && (parts.iter().filter(|s| language(s)).count() * 2 >= parts.len()
                 || parts.iter().any(|s| navigation(s))))
         || [
+            "new:",
+            "news:",
+            "what's new",
             "sponsored by",
             "sponsor:",
             "sponsors",
@@ -1637,6 +1656,36 @@ mod tests {
         assert!(compact.contains("multi-panel layouts"));
         assert!(!compact.contains("implementation discussion"));
         assert!(compact.chars().count() <= MAX_SKILL_SUMMARY_CHARS);
+    }
+
+    #[test]
+    fn a_quote_under_the_title_describes_and_a_menu_does_not() {
+        let scholar = "<strong>支持平台</strong>: <a href=\"a\">Claude Code</a> | <a href=\"b\">Codex CLI</a> | <a href=\"c\">Kimi Code CLI</a>\n\n> 面向学术研究和软件开发的半自动研究助手，尤其适合计算机科学与 AI 研究者。\n\n## OwnPI\n\nOwnPI 是一个研究智能体，内置了科研技能。\n";
+        assert_eq!(
+            first_meaningful_paragraph(scholar),
+            "面向学术研究和软件开发的半自动研究助手，尤其适合计算机科学与 AI 研究者。"
+        );
+        let menu = "# T\n\n<a href=\"az\">🇦🇿 Azərbaycanca</a> |\n<a href=\"vi\">🇻🇳 Tiếng Việt</a> |\n\nAn AI skill that provides design intelligence for building interfaces.\n";
+        assert_eq!(
+            first_meaningful_paragraph(menu),
+            "An AI skill that provides design intelligence for building interfaces."
+        );
+        for bar in [
+            "> **New:** Another Tool — a free assistant that runs on your desktop.",
+            "> 📄 中文版: [README.md](README.md) · 📜 Changelog: [CHANGELOG.md](CHANGELOG.md)",
+        ] {
+            assert_eq!(
+                first_meaningful_paragraph(&format!(
+                    "# T\n\n{bar}\n\nA collection of research skills for AI agents.\n"
+                )),
+                "A collection of research skills for AI agents."
+            );
+        }
+        let note = "# T\n\n> [!IMPORTANT]\n> Restart the application after you install this package.\n\nDraws charts for research papers from a data file.\n\n## Usage\n\n> Later quotes are not the description of anything.\n";
+        assert_eq!(
+            first_meaningful_paragraph(note),
+            "Draws charts for research papers from a data file."
+        );
     }
 
     #[test]

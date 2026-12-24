@@ -70,6 +70,9 @@ type ProjectedNode = UniverseNode & {
   labelScore: number;
 };
 type LabelMetrics = { text: string; ownerText: string; titleWidth: number; ownerWidth: number };
+/** Just over one 100Hz refresh: up to 100Hz draws every refresh, faster panels settle at 60 to 82. */
+const AMBIENT_FRAME_MS = 10.5;
+
 type UniverseRuntime = {
   centerX: number;
   centerY: number;
@@ -429,7 +432,9 @@ export function SkillUniverse({
     const draw = (time: number) => {
       frame = 0;
       if (!canRender()) return;
-      const ambientInterval = runtime.drawMs > 18 ? 1000 / 30 : 0;
+      // Slow rotation looks the same at 60 frames a second. Without a floor a 240Hz panel
+      // redraws the whole map four times as often; 60 and 75Hz still draw every refresh.
+      const ambientInterval = runtime.drawMs > 18 ? 1000 / 30 : AMBIENT_FRAME_MS;
       if (!reducedMotion && lastDrawAt && !hasInteractiveMotion() && time - lastDrawAt < ambientInterval - 1) {
         scheduleDraw();
         return;

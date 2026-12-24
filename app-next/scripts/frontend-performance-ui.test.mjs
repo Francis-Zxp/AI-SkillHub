@@ -71,7 +71,14 @@ test("decorative canvases stop when hidden, unfocused, or outside the viewport",
 
 test("the Skill universe rotates slowly only while the homepage is active", () => {
   assert.match(universe, /hasInteractiveMotion/);
-  assert.match(universe, /const ambientInterval = runtime\.drawMs > 18 \? 1000 \/ 30 : 0/);
+  assert.match(universe, /const ambientInterval = runtime\.drawMs > 18 \? 1000 \/ 30 : AMBIENT_FRAME_MS/);
+  // Slow rotation never drops below 60 frames a second, and a fast panel no longer draws them all.
+  const floor = Number(universe.match(/const AMBIENT_FRAME_MS = ([\d.]+);/)?.[1]) - 1;
+  const drawn = refresh => refresh / Math.max(1, Math.ceil((floor * refresh) / 1000));
+  for (const refresh of [60, 75, 90, 100]) assert.equal(drawn(refresh), refresh);
+  for (const refresh of [120, 144, 165, 240]) {
+    assert.ok(drawn(refresh) >= 60 && drawn(refresh) <= 90, `${refresh}Hz draws ${drawn(refresh)}`);
+  }
   assert.match(universe, /!hasInteractiveMotion\(\) && time - lastDrawAt < ambientInterval - 1/);
   assert.match(universe, /frame = window\.requestAnimationFrame\(draw\)/);
   assert.match(universe, /if \(reducedMotion && !urgent\) return/);

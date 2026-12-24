@@ -3462,9 +3462,7 @@ fn audit_d1_batch_variables_are_case_insensitive_and_checked_before_writing() {
             confirm_token: None,
         };
         let before = sha(&fixture.claude());
-        let err = add_servers(&fixture.ctx, request("beta-value"))
-            .err()
-            .expect("reject conflict");
+        let err = add_servers(&fixture.ctx, request("beta-value")).expect_err("reject conflict");
         assert_eq!(err.code, "batch-env-conflict");
         let output = serde_json::to_string(&err).unwrap();
         for name in ["alpha", "beta", "team_token"] {

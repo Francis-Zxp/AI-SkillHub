@@ -665,7 +665,7 @@ pub(crate) fn plan_zip_refresh_checked(repo: &Path) -> (Option<ZipRefresh>, bool
                 let _ = fs::remove_dir_all(&staged);
                 expected.insert(package.to_lowercase());
                 settled = false;
-            refresh.manifest.push(unsettled);
+                refresh.manifest.push(unsettled);
             }
         }
     }

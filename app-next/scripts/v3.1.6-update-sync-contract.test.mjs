@@ -108,7 +108,7 @@ test("full sync publishes once while local mutations still generate parents befo
   assert.ok(rebuild > scope, "a changed scope rebuilds routers, catalog and SQLite");
   // v3.3.2: the script only updates; one rebuild at the end, and none when nothing moved.
   assert.match(backend, /\("AI_SKILLHUB_UPDATE_ONLY", "1"\.to_string\(\)\)/);
-  assert.match(fullSync, /let nothing_moved = !scope_report\.changed_files\(\)/);
+  assert.match(fullSync, /let nothing_moved = migration_changes\.is_empty\(\)\s*&& !scope_report\.changed_files\(\)/);
   assert.match(fullSync, /&& gate\.applied == 0/, "a moved branch also rebuilds the index");
   assert.match(fullSync, /&& !snapshot_changed/, "a refreshed snapshot rebuilds the index");
   assert.match(fullSync, /&& !index_lags_source_folders\(&root, &connection\)\?/, "a new or removed folder rebuilds the index");
