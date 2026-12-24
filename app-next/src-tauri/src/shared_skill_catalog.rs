@@ -371,7 +371,7 @@ fn paths_equal(left: &Path, right: &Path) -> bool {
     normalize(left) == normalize(right)
 }
 
-fn managed_link(path: &Path, managed_source_root: &Path) -> bool {
+pub(super) fn managed_link(path: &Path, managed_source_root: &Path) -> bool {
     if !is_link(path).unwrap_or(false) {
         return false;
     }

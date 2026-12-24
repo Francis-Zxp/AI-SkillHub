@@ -915,6 +915,35 @@ fn tail(bytes: &[u8]) -> String {
         .collect()
 }
 
+const THREAD_DEFAULTS: &str = "\
+# AI SkillHub managed Origin runtime defaults
+import os
+
+for _name in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'NUMEXPR_NUM_THREADS'):
+    os.environ.setdefault(_name, '1')
+";
+
+pub(crate) fn install_thread_defaults(runtime: &Path) -> std::io::Result<()> {
+    let packages = runtime.join("venv/Lib/site-packages");
+    let data = runtime
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| std::io::Error::other("Missing runtime parent"))?;
+    super::housekeeping::plain_path(data, &packages)?;
+    let path = packages.join("sitecustomize.py");
+    let mut file = match fs::File::create_new(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if let Err(error) = file.write_all(THREAD_DEFAULTS.as_bytes()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Creates the isolated runtime, installs the pinned package and stages the
 /// Origin Apps. A runtime created by this call is removed again on failure.
 pub(crate) fn install(context: &RecipeContext, base_python: &Path) -> Result<RecipeStatus, String> {
@@ -952,6 +981,7 @@ pub(crate) fn install(context: &RecipeContext, base_python: &Path) -> Result<Rec
             )));
         }
     }
+    install_thread_defaults(&context.runtime_dir).map_err(|error| cleanup(error.to_string()))?;
     let python = context.runtime_python();
     let output = run(
         Command::new(&python).args([
@@ -1183,6 +1213,33 @@ pub(crate) fn verify(context: &RecipeContext) -> RecipeStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn origin_thread_defaults_only_create_the_missing_hook() {
+        let data = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let runtime = data.join("mcp-runtimes/origin-mcp");
+        let packages = runtime.join("venv/Lib/site-packages");
+        assert!(install_thread_defaults(&runtime).is_err());
+        assert!(!runtime.exists());
+        fs::create_dir_all(&packages).unwrap();
+        let file = packages.join("sitecustomize.py");
+        install_thread_defaults(&runtime).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.starts_with("# AI SkillHub"));
+        assert!(text.contains("os.environ.setdefault(_name, '1')"));
+        for name in [
+            "OPENBLAS_NUM_THREADS",
+            "OMP_NUM_THREADS",
+            "MKL_NUM_THREADS",
+            "NUMEXPR_NUM_THREADS",
+        ] {
+            assert!(text.contains(name));
+        }
+        fs::write(&file, "# personal settings").unwrap();
+        install_thread_defaults(&runtime).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "# personal settings");
+        fs::remove_dir_all(data).unwrap();
+    }
 
     #[test]
     fn launcher_keeps_python_paths_containing_spaces() {

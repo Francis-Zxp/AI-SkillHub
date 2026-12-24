@@ -608,7 +608,7 @@ pub(crate) struct SkillSourceProbe {
 pub(crate) struct ProbeRecord {
     pub probe: SkillSourceProbe,
     pub import_kind: String,
-    pub staged_path: Option<PathBuf>,
+    pub stage: Option<std::sync::Arc<super::housekeeping::Stage>>,
     /// Root inside the staged tree that the listed skill paths are relative to.
     pub scope_root: String,
     pub created: Instant,
@@ -622,28 +622,12 @@ fn probes() -> &'static Mutex<HashMap<String, ProbeRecord>> {
 
 /// Drops expired probes and their staging copies.
 pub(crate) fn prune_expired_probes() {
-    let expired = probes()
-        .lock()
-        .map(|mut map| {
-            let ids = map
-                .iter()
-                .filter(|(_, record)| record.created.elapsed() >= PROBE_TTL)
-                .map(|(id, _)| id.clone())
-                .collect::<Vec<_>>();
-            ids.into_iter()
-                .filter_map(|id| map.remove(&id))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    for record in expired {
-        remove_staging(&record);
-    }
-}
-
-fn remove_staging(record: &ProbeRecord) {
-    if let Some(path) = &record.staged_path {
-        let _ = fs::remove_dir_all(path);
-    }
+    let mut map = probes().lock().unwrap_or_else(|e| e.into_inner());
+    let expired: Vec<_> = map
+        .extract_if(|_, record| record.created.elapsed() >= PROBE_TTL)
+        .collect();
+    drop(map);
+    drop(expired);
 }
 
 pub(crate) fn store_probe(record: ProbeRecord) {
@@ -669,13 +653,7 @@ pub(crate) fn peek_probe(probe_id: &str) -> Option<ProbeRecord> {
 }
 
 pub(crate) fn discard_probe(probe_id: &str) -> bool {
-    match take_probe(probe_id) {
-        Some(record) => {
-            remove_staging(&record);
-            true
-        }
-        None => false,
-    }
+    take_probe(probe_id).is_some()
 }
 
 pub(crate) fn probe_expiry_label() -> String {
@@ -1109,8 +1087,9 @@ pub(crate) fn read_probe_file(
             .iter()
             .any(|doc| doc.relative_path == relative_path);
     let staged = record
-        .staged_path
+        .stage
         .as_ref()
+        .map(|s| &s.path)
         .ok_or_else(|| SkillHubError::code("PATH_NOT_FOUND"))?;
     let scope = if record.scope_root.is_empty() {
         staged.clone()

@@ -10,6 +10,7 @@ mod codex_plugin_doctor;
 mod delivery_queue;
 mod external_skills;
 mod git_files;
+mod housekeeping;
 mod identity_migration;
 mod legacy_cleanup;
 mod mcp_center;
@@ -983,6 +984,8 @@ struct SourceImportPlanCard {
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct SourceImportExecutionCard {
+    #[serde(skip)]
+    lease: Option<Arc<housekeeping::Stage>>,
     id: String,
     import_kind: String,
     input: String,
@@ -1929,6 +1932,9 @@ where
     }
 
     let connection = open_index_database(&root)?;
+    if !metadata::index_version_current(&connection)? {
+        return scan_fallback();
+    }
     let snapshot = read_indexed_snapshot(&root, &connection).or_else(|_| scan_fallback())?;
 
     if indexed_snapshot_needs_portable_source_refresh(&root, &snapshot) {
@@ -6975,13 +6981,23 @@ async fn stage_source_import_candidate(
     })
     .await
     .map_err(|_| "导入后台任务意外停止；正式技能库没有改变。".to_string());
-    if let Ok(mut cancellations) = SOURCE_IMPORT_CANCELLATIONS
+    let mut cancellations = SOURCE_IMPORT_CANCELLATIONS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
-    {
-        cancellations.remove(&operation_id);
+        .unwrap_or_else(|e| e.into_inner());
+    let cancelled = cancellations
+        .remove(&operation_id)
+        .is_some_and(|flag| flag.load(Ordering::SeqCst));
+    let execution = result??;
+    if cancelled {
+        return Err(SOURCE_IMPORT_CANCELLED_MESSAGE.into());
     }
-    result?
+    if let Some(lease) = &execution.lease {
+        if lease.path.is_dir() {
+            housekeeping::hold_legacy_preview(&operation_id, Arc::clone(lease));
+        }
+    }
+    Ok(execution)
 }
 
 #[tauri::command]
@@ -6992,7 +7008,7 @@ fn cancel_source_import(operation_id: String) -> Result<bool, String> {
         .lock()
         .map_err(|_| "暂时无法取消导入任务，请重试。".to_string())?;
     let Some(cancellation) = cancellations.get(&operation_id) else {
-        return Ok(false);
+        return Ok(housekeeping::cancel_legacy_preview(&operation_id));
     };
     cancellation.store(true, Ordering::SeqCst);
     Ok(true)
@@ -7236,6 +7252,7 @@ async fn promote_staged_source_import(
         let _write_guard = acquire_background_write_guard("来源导入")?;
         let root = resolve_legacy_root()?;
         let connection = open_index_database(&root)?;
+        let _preview = housekeeping::legacy_preview(Path::new(&staged_path));
         let mut promotion = promote_staged_source_import_in_connection(
             &root,
             &connection,
@@ -7245,6 +7262,9 @@ async fn promote_staged_source_import(
             security_review_confirmed,
         )?;
         if promotion.status == "promoted" || promotion.status == "already-managed" {
+            let release_preview = |_: &SourceImportPromotionCard| {
+                housekeeping::finish_legacy_preview(Path::new(&staged_path))
+            };
             let reviewed_local_only =
                 promotion.security_review_confirmed && promotion.security_status != "passed";
             if reviewed_local_only {
@@ -7280,7 +7300,8 @@ async fn promote_staged_source_import(
                     &connection,
                     promotion,
                     &unix_timestamp_string(),
-                );
+                )
+                .inspect(release_preview);
             }
             // v3.3: the index is rebuilt now so the new pack is visible at once;
             // delivery to the AI tools runs in the queue (I-4), never inline.
@@ -7315,7 +7336,8 @@ async fn promote_staged_source_import(
                 &connection,
                 promotion,
                 &unix_timestamp_string(),
-            );
+            )
+            .inspect(release_preview);
         }
         Ok(promotion)
     })
@@ -10813,6 +10835,7 @@ fn persist_snapshot(root: &Path, snapshot: &LegacySnapshot) -> Result<IndexRepor
         )
         .map_err(|error| format!("Cannot write v2 snapshot record: {}", error))?;
 
+    metadata::record_index_version(&transaction, &indexed_at)?;
     seed_rollback_plan(&transaction, snapshot, &snapshot_id, &indexed_at)?;
 
     transaction
@@ -12076,7 +12099,7 @@ fn cleanup_cancelled_source_import(staged_path: &Path) -> Result<(), String> {
     if !staged_path.exists() {
         return Ok(());
     }
-    fs::remove_dir_all(staged_path)
+    housekeeping::remove_checked_tree(staged_path)
         .map_err(|_| "导入已取消，但临时隔离目录未能自动清理；请在维护工具中重试清理。".to_string())
 }
 
@@ -12201,6 +12224,8 @@ fn stage_source_import_candidate_in_connection_with_control(
     let plan = build_source_import_plan(root, connection, import_kind, input)?;
     let timestamp = unix_timestamp_string();
     let staging_root = source_import_staging_root(root);
+    housekeeping::check_if_present(&user_data_root(root), &staging_root)
+        .map_err(|e| e.to_string())?;
     fs::create_dir_all(&staging_root)
         .map_err(|error| format!("Cannot create source import staging folder: {}", error))?;
     let staged_path = staging_root.join(format!(
@@ -12209,13 +12234,13 @@ fn stage_source_import_candidate_in_connection_with_control(
         timestamp
     ));
     if let Err(error) = control.ensure_active() {
-        let _ = cleanup_cancelled_source_import(&staged_path);
         control.emit("inspect", "cancelled", &error, 0, 0);
         return Err(error);
     }
     control.emit("inspect", "completed", "来源检查完成。", 1, 1);
 
     let mut execution = SourceImportExecutionCard {
+        lease: None,
         id: format!("source-import-stage-{}-{}", plan.id, timestamp),
         import_kind: plan.import_kind.clone(),
         input: plan.input.clone(),
@@ -12248,6 +12273,10 @@ fn stage_source_import_candidate_in_connection_with_control(
         return write_source_import_execution_report(root, connection, execution, &timestamp);
     }
 
+    execution.lease = Some(housekeeping::Stage::create(
+        &user_data_root(root),
+        &staged_path,
+    )?);
     let stage_result = match plan.import_kind.as_str() {
         "github" => {
             stage_github_source_import_with_control(&plan, &staged_path, &mut execution, control)
@@ -13345,8 +13374,8 @@ fn stage_github_source_import_via_release_asset_with_control(
         );
     }
 
-    let archive_path =
-        staged_path.with_extension(format!("skillhub-release-{}.zip", unix_timestamp_string()));
+    let archive_path = staged_path
+        .with_added_extension(format!("skillhub-release-{}.zip", unix_timestamp_string()));
     if let Some(parent) = archive_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| format!("Cannot create release staging directory: {error}"))?;
@@ -15060,6 +15089,8 @@ fn promote_staged_source_import_in_connection(
     fs::create_dir_all(parent)
         .map_err(|error| format!("Cannot create managed sources root: {}", error))?;
     let preserve_git = normalized_kind == "github";
+    housekeeping::check_if_present(&user_data_root(root), &promotion_temp_root(root))
+        .map_err(|e| e.to_string())?;
     place_promoted_copy(
         &promotion_temp_root(root),
         &format!("{storage_name}-{timestamp}"),
@@ -15126,21 +15157,14 @@ fn place_promoted_copy<F>(
 where
     F: FnOnce(&Path) -> Result<(), String>,
 {
-    // Promotions run under the write guard, so anything still here was left
-    // by an interrupted one. Only this SkillHub-owned folder is cleared.
-    if let Ok(entries) = fs::read_dir(temp_root) {
-        for entry in entries.flatten() {
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                let _ = fs::remove_dir_all(entry.path());
-            }
-        }
-    }
     fs::create_dir_all(temp_root)
         .map_err(|error| format!("Cannot create promotion scratch folder: {error}"))?;
     let temp = temp_root.join(sanitize_source_folder_name(temp_name));
-    if temp.exists() {
-        fs::remove_dir_all(&temp)
-            .map_err(|error| format!("Cannot clear promotion scratch folder: {error}"))?;
+    if fs::symlink_metadata(&temp).is_ok() {
+        return Err(format!(
+            "Promotion scratch folder already exists: {}",
+            temp.display()
+        ));
     }
     if let Err(error) = copy(&temp) {
         let _ = fs::remove_dir_all(&temp);
@@ -20198,6 +20222,7 @@ fn scan_skills(
             .map(|item| item.description.clone())
             .filter(|value| !value.is_empty())
             .map(|value| metadata::concise_skill_summary(&value))
+            .filter(|value| !value.is_empty())
             .unwrap_or_else(|| inferred.summary.clone());
 
         let name = diagnostic
@@ -22396,6 +22421,9 @@ fn run_delivery_job_steps(
         let _ = scan_legacy_snapshot_under_write_guard()?;
     }
     let mut connection = open_index_database(root)?;
+    if batch.reasons.contains("startup") {
+        housekeeping::on_startup(root, &mut connection);
+    }
     ensure_v33_delivery_migration(root, &mut connection)?;
     run_first_scans(&connection)?;
     skill_delivery::materialize_defaults(&connection)?;
@@ -23661,7 +23689,7 @@ fn finish_probe(
     parsed: skill_source::ParsedSkillSource,
     operation_id: &str,
     import_kind: &str,
-    staged_path: Option<PathBuf>,
+    stage: Option<Arc<housekeeping::Stage>>,
     scope_root: String,
     display_name: String,
     owner: String,
@@ -23672,6 +23700,7 @@ fn finish_probe(
     warnings: Vec<String>,
 ) -> Result<skill_source::SkillSourceProbe, SkillHubError> {
     let library = skill_source::library_skill_hashes(root, connection);
+    let staged_path = stage.as_ref().map(|stage| stage.path.clone());
     let scope = staged_path
         .as_ref()
         .map(|path| {
@@ -23699,9 +23728,6 @@ fn finish_probe(
         Vec::new()
     };
     if skill_count == 0 && prompt_docs.is_empty() && mcp_configs.is_empty() && duplicate.is_none() {
-        if let Some(path) = &staged_path {
-            let _ = fs::remove_dir_all(path);
-        }
         return Err(SkillHubError::code("NO_SKILLS_FOUND"));
     }
     let evidence = delivery_evidence(connection, false)?;
@@ -23735,7 +23761,7 @@ fn finish_probe(
     skill_source::store_probe(skill_source::ProbeRecord {
         probe: probe.clone(),
         import_kind: import_kind.to_string(),
-        staged_path,
+        stage,
         scope_root,
         created: Instant::now(),
     });
@@ -23897,7 +23923,6 @@ fn probe_skill_source_blocking(
     if !subpath.is_empty() {
         let scoped = staged.join(&subpath);
         if !scoped.is_dir() || !skill_source::path_is_inside(&scoped, &staged) {
-            let _ = fs::remove_dir_all(&staged);
             return Err(SkillHubError::code("GITHUB_SUBPATH_NOT_FOUND").with_detail(subpath));
         }
     }
@@ -23946,7 +23971,7 @@ fn probe_skill_source_blocking(
         parsed,
         &control.operation_id,
         import_kind,
-        Some(staged),
+        execution.lease,
         subpath,
         display_name,
         owner,
@@ -24413,8 +24438,9 @@ fn install_skill_source_blocking(
     }
 
     let staged = record
-        .staged_path
-        .clone()
+        .stage
+        .as_ref()
+        .map(|s| &s.path)
         .ok_or_else(|| SkillHubError::code("PROBE_EXPIRED"))?;
     if !staged.is_dir() {
         return Err(SkillHubError::code("PROBE_EXPIRED"));
@@ -24847,7 +24873,6 @@ fn adopt_one_skill(
         &execution.blocking_checks,
     );
     if security.status == "blocked" {
-        let _ = fs::remove_dir_all(&staged);
         return Err(SkillHubError::code("SECURITY_BLOCKED").with_detail(security.plain_summary));
     }
     let reviewed = !skill_source::may_reach_tools(&security.status);
@@ -24860,7 +24885,6 @@ fn adopt_one_skill(
         &name,
         reviewed,
     );
-    let _ = fs::remove_dir_all(&staged);
     let promotion = promotion?;
     match promotion.status.as_str() {
         "promoted" => Ok((promotion.target_path, reviewed)),
@@ -30604,6 +30628,7 @@ mod tests {
         .expect("ppt-master plan should build");
         let staged_path = source_import_staging_root(&root).join("ppt-master-sparse");
         let mut execution = SourceImportExecutionCard {
+            lease: None,
             id: "ppt-master-sparse".to_string(),
             import_kind: "github".to_string(),
             input: plan.input.clone(),
@@ -30947,6 +30972,7 @@ mod tests {
         .expect("figure plan should build");
         let figure_stage = source_import_staging_root(&root).join("figures4papers-fallback");
         let mut figure_execution = SourceImportExecutionCard {
+            lease: None,
             id: "figure-no-git".to_string(),
             import_kind: "github".to_string(),
             input: figure_plan.input.clone(),
@@ -30999,6 +31025,7 @@ mod tests {
         .expect("prompt plan should build");
         let prompt_stage = source_import_staging_root(&root).join("research-writing-fallback");
         let mut prompt_execution = SourceImportExecutionCard {
+            lease: None,
             id: "prompt-no-git".to_string(),
             import_kind: "github".to_string(),
             input: prompt_plan.input.clone(),
@@ -31060,6 +31087,7 @@ mod tests {
         .expect("academic research plan should build");
         let staged_path = source_import_staging_root(&root).join("academic-research-codeload");
         let mut execution = SourceImportExecutionCard {
+            lease: None,
             id: "academic-research-no-git".to_string(),
             import_kind: "github".to_string(),
             input: plan.input.clone(),
@@ -31159,6 +31187,7 @@ mod tests {
         .expect("academic research plan should build");
         let staged_path = source_import_staging_root(&root).join("academic-research-git");
         let mut execution = SourceImportExecutionCard {
+            lease: None,
             id: "academic-research-git".to_string(),
             import_kind: "github".to_string(),
             input: plan.input.clone(),
@@ -31232,6 +31261,7 @@ mod tests {
         .expect("paper-pilot plan should build");
         let staged_path = source_import_staging_root(&root).join("paper-pilot-git");
         let mut execution = SourceImportExecutionCard {
+            lease: None,
             id: "paper-pilot-git".to_string(),
             import_kind: "github".to_string(),
             input: plan.input.clone(),
@@ -31336,6 +31366,7 @@ mod tests {
             cancel_signal.store(true, Ordering::SeqCst);
         });
         let mut execution = SourceImportExecutionCard {
+            lease: None,
             id: "cancel-running-git".to_string(),
             import_kind: "github".to_string(),
             input: plan.input.clone(),
@@ -33457,7 +33488,7 @@ mod tests {
             skill_source::store_probe(skill_source::ProbeRecord {
                 probe: probe.clone(),
                 import_kind: "github".to_string(),
-                staged_path: None,
+                stage: None,
                 scope_root: String::new(),
                 created: Instant::now(),
             })
@@ -33533,7 +33564,7 @@ mod tests {
                 warnings: Vec::new(),
             },
             import_kind: import_kind.to_string(),
-            staged_path: None,
+            stage: None,
             scope_root: scope_root.to_string(),
             created: Instant::now(),
         }
@@ -33806,7 +33837,8 @@ mod tests {
         });
         assert!(failed.is_err());
         assert!(!target.exists());
-        assert_eq!(fs::read_dir(&temp_root).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&temp_root).unwrap().count(), 1);
+        assert!(temp_root.join("old-1/.git").is_dir());
 
         place_promoted_copy(&temp_root, "pack--owner-2", &target, |destination| {
             write_skill(&destination.join("full"), "---\nname: full\n---\n");
@@ -33814,7 +33846,8 @@ mod tests {
         })
         .unwrap();
         assert!(target.join("full").join("SKILL.md").is_file());
-        assert_eq!(fs::read_dir(&temp_root).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&temp_root).unwrap().count(), 1);
+        assert!(temp_root.join("old-1/.git").is_dir());
         // An existing pack is never overwritten.
         assert!(
             place_promoted_copy(&temp_root, "pack--owner-3", &target, |destination| {
@@ -34096,10 +34129,13 @@ mod tests {
 
     #[test]
     fn probe_file_preview_reads_only_listed_files_within_the_budget() {
-        let staged = std::env::temp_dir().join(format!(
+        let data = std::env::temp_dir().join(format!(
             "skillhub-probe-file-{}",
             uuid::Uuid::new_v4().simple()
         ));
+        let staged = data.join("state/staging/source-imports/example-1234567890123456789");
+        fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        let stage = housekeeping::Stage::create(&data, &staged).unwrap();
         fs::create_dir_all(staged.join("docs")).unwrap();
         fs::write(staged.join("docs/big.md"), "a".repeat(200 * 1024)).unwrap();
         fs::write(staged.join("secret.txt"), "not listed").unwrap();
@@ -34127,7 +34163,7 @@ mod tests {
                 warnings: Vec::new(),
             },
             import_kind: "local".to_string(),
-            staged_path: Some(staged.clone()),
+            stage: Some(stage),
             scope_root: String::new(),
             created: Instant::now(),
         });
@@ -34140,6 +34176,7 @@ mod tests {
         assert_eq!(escaped.code, "PATH_NOT_FOUND");
         assert!(skill_source::discard_probe(&probe_id));
         assert!(!staged.exists());
+        fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
