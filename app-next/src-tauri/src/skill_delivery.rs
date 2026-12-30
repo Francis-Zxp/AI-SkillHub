@@ -2339,46 +2339,50 @@ pub(crate) fn read_back_at(
             );
         }
     }
-    let mut updated = 0;
-    for ((unit, agent), pair) in &pairs {
-        let (target_path, hash, code, error) = match &pair.disk {
-            DiskState::Ours { hash, target, .. } => {
-                (target.display().to_string(), hash.clone(), "", "")
-            }
-            DiskState::Conflict { path, .. } => (
-                path.display().to_string(),
-                String::new(),
-                "TARGET_CONFLICT",
-                "AI 工具里已有同名的个人技能，SkillHub 没有覆盖它。",
-            ),
-            DiskState::Absent => (String::new(), String::new(), "", ""),
-        };
-        let mode = if pair.disk.is_ours() {
-            pair.mode
-        } else {
-            "none"
-        };
-        updated += connection
-            .execute(
-                "UPDATE agent_skill_targets SET
+    // One commit for all of them: each on its own wrote to the disk 350 times per launch.
+    let updated = super::source_governance::atomically(connection, || {
+        let mut updated = 0;
+        for ((unit, agent), pair) in &pairs {
+            let (target_path, hash, code, error) = match &pair.disk {
+                DiskState::Ours { hash, target, .. } => {
+                    (target.display().to_string(), hash.clone(), "", "")
+                }
+                DiskState::Conflict { path, .. } => (
+                    path.display().to_string(),
+                    String::new(),
+                    "TARGET_CONFLICT",
+                    "AI 工具里已有同名的个人技能，SkillHub 没有覆盖它。",
+                ),
+                DiskState::Absent => (String::new(), String::new(), "", ""),
+            };
+            let mode = if pair.disk.is_ours() {
+                pair.mode
+            } else {
+                "none"
+            };
+            updated += connection
+                .execute(
+                    "UPDATE agent_skill_targets SET
                     status = ?3, mode = ?4, entry_name = ?5, target_path = ?6,
                     content_hash = ?7, error_code = ?8, last_error = ?9, verified_at = ?10
                  WHERE source_id = ?1 AND agent_id = ?2",
-                params![
-                    unit,
-                    agent,
-                    pair.disk.label(),
-                    mode,
-                    pair.entry_name,
-                    target_path,
-                    hash,
-                    code,
-                    error,
-                    now
-                ],
-            )
-            .map_err(|error| format!("Cannot store read-back: {error}"))?;
-    }
+                    params![
+                        unit,
+                        agent,
+                        pair.disk.label(),
+                        mode,
+                        pair.entry_name,
+                        target_path,
+                        hash,
+                        code,
+                        error,
+                        now
+                    ],
+                )
+                .map_err(|error| format!("Cannot store read-back: {error}"))?;
+        }
+        Ok(updated)
+    })?;
     // A unit that disappeared and has nothing left on disk loses its rows.
     let unit_ids = units
         .iter()

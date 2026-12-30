@@ -546,8 +546,12 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
       let outcome = await onSubmit(buildRequest());
       if (outcome.status === "failed" && outcome.error.code === "paste-expired" && pasteActive) {
         // The paste vault forgets values after 15 minutes: parse again silently and retry once.
-        const fresh = await mcpApi.parsePaste(pasteText);
-        if (seq !== parseSeq.current || fresh.candidates.length === 0) return;
+        const fresh = looksLikeGithub(pasteText) ? await mcpApi.importGithub(pasteText.trim()) : await mcpApi.parsePaste(pasteText);
+        if (seq !== parseSeq.current) return;
+        if (fresh.candidates.length === 0) {
+          setSubmitError(errorText(outcome.error, t, clients));
+          return;
+        }
         const byName = new Map(fresh.candidates.map(item => [item.name.toLowerCase(), item]));
         const request = buildRequest();
         request.pasteHandle = fresh.pasteHandle ?? undefined;

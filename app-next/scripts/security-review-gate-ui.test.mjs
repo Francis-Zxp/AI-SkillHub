@@ -65,7 +65,8 @@ test("the review page shows what was found and never offers to confirm a refused
   assert.ok(page.includes('{item.status === "review" || item.status === "noted" ? ('));
   assert.ok(page.includes('held: items.filter(item => !item.pendingUpdate && item.status === "review" && !item.inGrace)'));
   assert.ok(page.includes('refused: items.filter(item => item.status !== "review" && item.status !== "noted")'));
-  assert.ok(page.includes('const confirmable = [...groups.updates, ...groups.rollbacks, ...groups.held, ...groups.working];'));
+  // "Confirm all" never rolls a pack back: that also pins the old version.
+  assert.ok(page.includes('const confirmable = [...groups.updates, ...groups.held, ...groups.working];'));
   assert.ok(page.includes("updates: items.filter(item => item.pendingUpdate && item.pendingKind !== \"rollback\")"));
   assert.ok(page.includes("[item.sourceId, item.reviewToken]"));
   // Every confirmation names the report it is about, and a refused one shows the current report.

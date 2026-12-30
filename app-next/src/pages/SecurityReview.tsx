@@ -153,7 +153,8 @@ export function SecurityReviewCenter({
     }),
     [items]
   );
-  const confirmable = [...groups.updates, ...groups.rollbacks, ...groups.held, ...groups.working];
+  // A rollback also pins the old version, so it keeps its own button.
+  const confirmable = [...groups.updates, ...groups.held, ...groups.working];
 
   function update(next: SecurityReviewItem[]) {
     setItems(next);
