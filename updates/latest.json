@@ -1,11 +1,11 @@
 {
-  "version": "3.3.2",
-  "notes": "更新不再让技能包失效、确认过的不再反复问、误报大幅减少；更新更快，内存和磁盘占用更低；提示词搜索与调用、MCP 与说明文字修复。",
-  "pub_date": "2026-12-24T16:59:21Z",
+  "version": "3.3.3",
+  "notes": "后台干活时给你让路：更新和扫描改为低优先级，少写硬盘、少开进程，更新更快；修复 3.3.2 审查出的问题。",
+  "pub_date": "2026-12-30T16:51:12Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUV1ZJUVZYMGlCcVdOdS84cEZqY3YxMkN3Z0ZrSDdpMlVPQi96aVdsMFJHUFhzREpXMzh4MmcrbzA2Y3o2MW9kY3hxN1IvcDJFeXFPOFoveDRZaUlxd2JkUmN5NnBFZ2drPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTMxNTYwCWZpbGU6QUkgU2tpbGxIdWJfMy4zLjJfeDY0LXNldHVwLmV4ZQpxL0ZTMC9mVDJGOWgwRGtjcW9mTVlwWGk1b3hONHQ5eHlicVRYQnhkVGFvckZybmh6UWZleXRUa1BVaVhpTE1ibUs3L08rMkVrT2xFNExONW41dkxBdz09Cg==",
-      "url": "https://github.com/Francis-Zxp/AI-SkillHub/releases/download/v3.3.2/AI-SkillHub-3.3.2-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUV1ZJUVZYMGlCcVpaWWNLWXdqUGdHcEp1RTQvWldzT0puTmM3VU8wNWVaWjZwSktpOEJOWVR1Mi9WWFpyaDV2LzA4Y1BIMHJ1K0x4aW5VbE1hTlIxc0VYRkFPcGFwNVFBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NjQ5NDcwCWZpbGU6QUkgU2tpbGxIdWJfMy4zLjNfeDY0LXNldHVwLmV4ZQpyNjlIRU5YSHRjVGdYVUkzc1FUNVp1dXViMVJKUFhGUFpMUjVmZ0cyeG5PaHpGMVphWmhGS21nWFIxZU1TQWIySktCcGNYQ2FDTG5rMXJLNjFmZlFCUT09Cg==",
+      "url": "https://github.com/Francis-Zxp/AI-SkillHub/releases/download/v3.3.3/AI-SkillHub-3.3.3-setup.exe"
     }
   }
 }

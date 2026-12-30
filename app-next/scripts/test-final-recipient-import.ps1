@@ -13,6 +13,7 @@ $ReportsRoot = Join-Path $V2Root 'reports\final-recipient-test'
 $SandboxRoot = Join-Path $ReportsRoot 'AI SkillHub fresh recipient path'
 $DataRoot = Join-Path $ReportsRoot 'AI SkillHub recipient user data'
 $UpgradeRoot = Join-Path $ReportsRoot 'AI SkillHub upgraded program path'
+$ProfileRoot = Join-Path $ReportsRoot 'AI SkillHub recipient profile'
 $Result = $null
 $Passed = $false
 
@@ -62,6 +63,7 @@ Assert-PathInsideRoot $UpgradeRoot $ReportsRoot 'recipient upgrade sandbox'
 Remove-Sandbox $SandboxRoot
 Remove-Sandbox $DataRoot
 Remove-Sandbox $UpgradeRoot
+Remove-Sandbox $ProfileRoot
 New-Item -ItemType Directory -Force -Path $SandboxRoot | Out-Null
 
 try {
@@ -70,6 +72,15 @@ try {
   $SourcesRoot = Join-Path $DataRoot 'sources'
   $RuntimeScript = Join-Path $RuntimeRoot 'SkillHub.ps1'
   $WindowsPowerShell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+  # The app links Skills into every AI tool it finds. Without its own profile it writes into the real one.
+  $env:USERPROFILE = $env:HOME = $ProfileRoot
+  $env:LOCALAPPDATA = Join-Path $ProfileRoot 'AppData\Local'
+  $env:APPDATA = Join-Path $ProfileRoot 'AppData\Roaming'
+  $env:CLAUDE_CONFIG_DIR = Join-Path $ProfileRoot '.claude'
+  $env:CODEX_HOME = Join-Path $ProfileRoot '.codex'
+  New-Item -ItemType Directory -Force -Path $env:LOCALAPPDATA, $env:APPDATA | Out-Null
+  $SeenHome = (& $WindowsPowerShell -NoProfile -Command '[Console]::Write($HOME)')
+  if ($SeenHome -ne $ProfileRoot) { throw "The test profile is not isolated: $SeenHome" }
   $env:AI_SKILLHUB_DATA_ROOT = $DataRoot
   $env:AI_SKILLHUB_CONFIG_PATH = Join-Path $DataRoot 'skillhub.config.json'
   $env:AI_SKILLHUB_ACTIVE_SKILLS = Join-Path $DataRoot 'skills'
@@ -195,6 +206,7 @@ try {
     Remove-Sandbox $SandboxRoot
     Remove-Sandbox $DataRoot
     Remove-Sandbox $UpgradeRoot
+    Remove-Sandbox $ProfileRoot
   }
 }
 
