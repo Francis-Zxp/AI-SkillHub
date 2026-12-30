@@ -32451,6 +32451,12 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn a_command_is_found_on_path_without_starting_anything() {
+        assert!(command_exists("git"));
+        assert!(!command_exists("skillhub-no-such-command"));
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_helper_that_keeps_the_pipe_does_not_hold_the_command() {
