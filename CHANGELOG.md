@@ -2,6 +2,17 @@
 
 All notable changes to AI SkillHub are documented here.
 
+## 3.3.3 — Out of your way while it works (2026-12-31)
+
+- Background work gives way to what you are doing: Git, PowerShell and the scanning threads run below normal priority.
+- Fewer disk writes: reading the state back at each launch and after each sync is one commit instead of about 350. Finding installed AI tools starts no process.
+- Faster updates: new versions land side by side, and backups and version checks need fewer Git calls. The same 21 changed packs on a copy of a real library: 47 seconds instead of 67.
+- A command that was only a comment when you confirmed a pack asks again if it becomes a real one. Findings that need a look come first and are never cut off by the page limit.
+- "Confirm all" no longer carries out a waiting rollback; a rollback keeps its own button.
+- A helper left running by Git can no longer hold up a whole update. A clean-up cut short by closing the app starts again at the next launch.
+- A renamed pack keeps its waiting update. If an update cannot be undone after a failed check, the pack leaves your tools until it has been scanned.
+- MCP: the connection test accepts servers that keep their event stream open, and adding from GitHub after the key expired says what happened.
+
 ## 3.3.2 — Updates that keep your packs working, and a lighter app (2026-12-25)
 
 - An update that needs a look no longer takes the pack away. The version in use stays in every AI tool, and the new one waits on the security page under 有新版本, until you press 更新到新版本.

@@ -325,6 +325,7 @@ const SOURCE_KEYED_TABLES: &[&str] = &[
     // source id, so only real packs move.
     "agent_skill_targets",
     "source_overrides",
+    "source_pending_updates",
     "source_folder_memberships",
     "source_governance",
     "source_popularity_cache",

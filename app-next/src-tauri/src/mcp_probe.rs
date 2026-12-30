@@ -746,13 +746,20 @@ fn run_http_probe(
             };
             let invalid =
                 || ProbeOutcome::failure("failed", "invalid-response", "服务的回应不是 MCP 格式。");
-            let mut text = String::new();
-            response
-                .into_reader()
-                .take(1024 * 1024)
-                .read_to_string(&mut text)
-                .map_err(|_| invalid())?;
-            let reply = parse_rpc_body(&text, id).ok_or_else(invalid)?;
+            let events = response.content_type() == "text/event-stream";
+            let mut reader = std::io::BufReader::new(response.into_reader().take(1024 * 1024));
+            let reply = if events {
+                // The server may keep the stream open after its answer.
+                reader
+                    .lines()
+                    .map_while(Result::ok)
+                    .find_map(|line| parse_rpc_body(&line, id).filter(|v| v["id"] == id))
+            } else {
+                let mut text = String::new();
+                reader.read_to_string(&mut text).map_err(|_| invalid())?;
+                parse_rpc_body(&text, id)
+            }
+            .ok_or_else(invalid)?;
             let result = rpc_result(reply, id, body["method"].as_str().unwrap_or_default())
                 .map_err(|message| ProbeOutcome::failure("failed", "invalid-response", message))?;
             Ok((result, session_id))
@@ -1002,6 +1009,28 @@ mod tests {
         };
         let rpc = |id, result| json!({"jsonrpc":"2.0","id":id,"result":result});
         let init = json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}});
+        // An event stream that stays open after its answer is still an answer.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let event = format!(
+            "data: {}\n\n",
+            rpc(1, json!({"protocolVersion":"2025-06-18","capabilities":{}}))
+        );
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let _ = stream.read(&mut [0; 4096]);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n{event}"
+                );
+                let _ = stream.flush();
+                open.push(stream);
+            }
+        });
+        let answered = run_http_probe(&url, &[], Duration::from_secs(5), "test", &|_| {});
+        assert_eq!(answered.status, "ok", "{}", answered.message);
         for bad in [
             json!({}),
             rpc(9, init.clone()),

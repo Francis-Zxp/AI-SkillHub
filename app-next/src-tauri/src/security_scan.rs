@@ -506,7 +506,7 @@ impl ScanTally {
             .collect();
         for rule in RULES {
             let mut matches = Vec::new();
-            let mut first_actionable = None;
+            let mut acting = Vec::new();
             for (index, (line, original)) in visible.lines().zip(text.lines()).enumerate() {
                 if !rule_matches(line, rule) {
                     continue;
@@ -515,17 +515,19 @@ impl ScanTally {
                     && ((documentation && quoted_mentions(line, true))
                         || (agent_file && quoted_mentions(line, false))))
                     || (execution_rule(rule) && comment_lines[index]);
-                if !contextual && first_actionable.is_none() {
-                    first_actionable = Some((index + 1, original));
+                if !contextual {
+                    acting.push((index + 1, original));
                 }
                 matches.push((index + 1, original));
             }
             if let Some(&(first, original)) = matches.first() {
-                let (line, evidence) = first_actionable.unwrap_or((first, original));
+                let (line, evidence) = acting.first().copied().unwrap_or((first, original));
+                // Only what acts is evidence: a commented line shown beside it was never approved.
+                let evidence_lines = if acting.is_empty() { &matches } else { &acting };
                 let (match_digest, line_digests) = if rule.id == "dynamic-eval" {
                     Default::default()
                 } else {
-                    match_evidence(matches.iter().map(|(_, line)| *line))
+                    match_evidence(evidence_lines.iter().map(|(_, line)| *line))
                 };
                 let review_only_example = rule.severity == "high"
                     && (is_review_only_non_runtime_context(relative_path)
@@ -534,7 +536,7 @@ impl ScanTally {
                 self.findings.push(SourceSecurityFinding {
                     id: format!("{}-{}", rule.id, self.findings.len() + 1),
                     rule_id: rule.id.to_string(),
-                    severity: if first_actionable.is_none() { "context".to_string() } else if review_only_example {
+                    severity: if acting.is_empty() { "context".to_string() } else if review_only_example {
                         "medium".to_string()
                     } else {
                         rule.severity.to_string()
@@ -573,17 +575,18 @@ impl ScanTally {
         ] {
             let body = text.strip_prefix('\u{FEFF}').unwrap_or(text);
             let hits: Vec<_> = body.lines().enumerate().filter(|(_, line)| line.contains(wanted)).collect();
-            let actionable = hits.iter().find(|(_, line)| line.char_indices().any(|(i,c)| wanted(c)
-                && !(is_bidi(c) && character_definition(line, i, c))));
-            let Some(&(index, evidence)) = actionable.or_else(|| hits.first()) else {
+            let acting: Vec<_> = hits.iter().copied().filter(|(_, line)| line.char_indices().any(|(i,c)| wanted(c)
+                && !(is_bidi(c) && character_definition(line, i, c)))).collect();
+            let evidence_lines = if acting.is_empty() { &hits } else { &acting };
+            let Some(&(index, evidence)) = evidence_lines.first() else {
                 continue;
             };
-            let (match_digest, line_digests) = match_evidence(hits.iter().map(|(_, line)| *line));
+            let (match_digest, line_digests) = match_evidence(evidence_lines.iter().map(|(_, line)| *line));
             let character = evidence.chars().find(|c| wanted(*c)).unwrap();
             self.findings.push(SourceSecurityFinding {
                 id: format!("{rule_id}-{}", self.findings.len() + 1),
                 rule_id: rule_id.to_string(),
-                severity: if actionable.is_some() { "medium" } else { "context" }.to_string(),
+                severity: if acting.is_empty() { "context" } else { "medium" }.to_string(),
                 category: "obfuscation".to_string(),
                 relative_path: relative_path.to_string(),
                 line: index + 1,

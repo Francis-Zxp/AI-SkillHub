@@ -65,7 +65,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicU8, Ordering},
-    Arc, Mutex, OnceLock,
+    mpsc, Arc, Mutex, OnceLock,
 };
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -77,6 +77,7 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
 const SOURCE_POPULARITY_FRESH_TTL_NANOS: u128 = 6 * 60 * 60 * NANOS_PER_SECOND;
@@ -2783,10 +2784,12 @@ fn refresh_zip_packages(root: &Path, connection: &Connection) -> Result<(), Stri
             continue;
         }
         let repo = entry.path();
-        if active_catalog::has_native_skill(&repo) {
-            continue;
-        }
-        let (refresh, settled) = active_catalog::plan_zip_refresh_checked(&repo);
+        let native = active_catalog::has_native_skill(&repo);
+        let (refresh, settled) = if native {
+            (None, true)
+        } else {
+            active_catalog::plan_zip_refresh_checked(&repo)
+        };
         if !pending_zips.is_empty()
             && settled
             && refresh.as_ref().is_none_or(|plan| !plan.brings_content())
@@ -3240,6 +3243,23 @@ fn land_git_candidate(
     Ok(None)
 }
 
+fn save_pending_git(
+    connection: &Connection,
+    id: &str,
+    item: &update_gate::PendingFastForward,
+    report: &security_scan::SourceSecurityReport,
+) -> Result<(), String> {
+    source_governance::save_pending(
+        connection,
+        id,
+        "git",
+        &item.from,
+        &item.to,
+        item.rewritten,
+        report,
+    )
+}
+
 fn gate_pending_fast_forwards(
     root: &Path,
     connection: &Connection,
@@ -3258,13 +3278,15 @@ fn gate_pending_fast_forwards(
     });
     stage_timing::mark("scan-delta");
     let scope_deadline = Instant::now() + SPARSE_SCOPE_BUDGET;
+    // The database is asked and told in order, on this thread. Only Git runs side by side.
+    let mut decided = Vec::new();
     for (item, policy, scan) in scans {
         let id = source_id_for_path(connection, &item.path)?;
         let blocked = scan
             .as_ref()
             .is_ok_and(|(r, _)| r.delivery_status() == "blocked");
-        let apply = || -> Result<bool, String> {
-            let (mut report, needs_scope) = scan?;
+        let decide = || -> Result<Option<_>, String> {
+            let (report, needs_scope) = scan?;
             if report.delivery_status() == "blocked" {
                 return Err("新内容含有链接或超过安全检查上限。".into());
             }
@@ -3274,57 +3296,60 @@ fn gate_pending_fast_forwards(
                 already_held = held.contains(id);
                 approved = source_governance::delivery_evidence(connection, id)?;
             }
-            if !already_held && !reviewed_report(&report, &approved) {
+            if already_held || reviewed_report(&report, &approved) {
+                return Ok(Some((report, needs_scope, approved, already_held)));
+            }
+            let id = id.as_ref().ok_or("找不到对应的技能包。")?;
+            save_pending_git(connection, id, item, &report)?;
+            Ok(None)
+        };
+        let decision = decide();
+        decided.push((item, policy, id, blocked, decision));
+    }
+    let landed = parallel_map_limited(decided, 4, |(item, policy, id, blocked, decision)| {
+        let result = decision.map(|candidate| {
+            candidate.map(|(report, needs_scope, approved, already_held)| {
+                let mut extra = None;
+                let landed = if needs_scope {
+                    land_git_candidate(
+                        item,
+                        &policy,
+                        &approved,
+                        already_held,
+                        scope_deadline,
+                        &mut extra,
+                    )
+                } else {
+                    move_revision(&item.path, &item.from, &item.to, item.rewritten).map(|_| None)
+                };
+                (report, extra, landed)
+            })
+        });
+        (item, id, blocked, result)
+    });
+    for (item, id, blocked, result) in landed {
+        let settle = || -> Result<bool, String> {
+            let Some((mut report, extra, landed)) = result? else {
+                return Ok(false);
+            };
+            if let Some(other) = extra.filter(|_| update_gate::is_at(&item.path, &item.from)) {
+                report.combine(other);
+                if report.delivery_status() == "blocked" {
+                    return Err("新增范围超过安全检查上限。".into());
+                }
                 let id = id.as_ref().ok_or("找不到对应的技能包。")?;
-                source_governance::save_pending(
-                    connection,
-                    id,
-                    "git",
-                    &item.from,
-                    &item.to,
-                    item.rewritten,
-                    &report,
-                )?;
+                save_pending_git(connection, id, item, &report)?;
                 return Ok(false);
             }
-            if needs_scope {
-                let mut extra = None;
-                let landed = land_git_candidate(
-                    item,
-                    &policy,
-                    &approved,
-                    already_held,
-                    scope_deadline,
-                    &mut extra,
-                );
-                if let Some(other) = extra.filter(|_| update_gate::is_at(&item.path, &item.from)) {
-                    report.combine(other);
-                    if report.delivery_status() == "blocked" {
-                        return Err("新增范围超过安全检查上限。".into());
-                    }
-                    source_governance::save_pending(
-                        connection,
-                        id.as_ref().ok_or("找不到对应的技能包。")?,
-                        "git",
-                        &item.from,
-                        &item.to,
-                        item.rewritten,
-                        &report,
-                    )?;
-                    return Ok(false);
-                }
-                if let Some(scope) = landed? {
-                    outcome.scopes.push(scope);
-                }
-            } else {
-                move_revision(&item.path, &item.from, &item.to, item.rewritten)?;
+            if let Some(scope) = landed? {
+                outcome.scopes.push(scope);
             }
             if let Some(id) = &id {
                 source_governance::clear_pending(connection, id)?;
             }
             Ok(true)
         };
-        match apply() {
+        match settle() {
             Ok(true) => outcome.applied += 1,
             Ok(false) => outcome.not_applied.push(GateNotApplied {
                 name: item.name.clone(),
@@ -5182,20 +5207,8 @@ fn command_output_with_input_timeout_and_cancel(
         })),
         _ => None,
     };
-    let stdout_reader = child.stdout.take().map(|mut stream| {
-        thread::spawn(move || {
-            let mut buffer = Vec::new();
-            let _ = stream.read_to_end(&mut buffer);
-            buffer
-        })
-    });
-    let stderr_reader = child.stderr.take().map(|mut stream| {
-        thread::spawn(move || {
-            let mut buffer = Vec::new();
-            let _ = stream.read_to_end(&mut buffer);
-            buffer
-        })
-    });
+    let stdout_reader = child.stdout.take().map(read_in_background);
+    let stderr_reader = child.stderr.take().map(read_in_background);
     let started = Instant::now();
 
     let mut poll = Duration::ZERO;
@@ -5208,14 +5221,10 @@ fn command_output_with_input_timeout_and_cancel(
                     .unwrap_or(false)
                 {
                     terminate_child_process_tree(&mut child);
-                    let _ = join_output_reader(stdout_reader);
-                    let _ = join_output_reader(stderr_reader);
                     return Err(SOURCE_IMPORT_CANCELLED_MESSAGE.to_string());
                 }
                 if started.elapsed() >= timeout {
                     terminate_child_process_tree(&mut child);
-                    let _ = join_output_reader(stdout_reader);
-                    let _ = join_output_reader(stderr_reader);
                     return Err(timeout_message.to_string());
                 }
                 poll = next_command_poll(poll);
@@ -5223,15 +5232,23 @@ fn command_output_with_input_timeout_and_cancel(
             }
             Err(error) => {
                 terminate_child_process_tree(&mut child);
-                let _ = join_output_reader(stdout_reader);
-                let _ = join_output_reader(stderr_reader);
                 return Err(format!("无法检查后台命令状态：{error}"));
             }
         }
     };
 
-    let stdout = join_output_reader(stdout_reader);
-    let stderr = join_output_reader(stderr_reader);
+    // A helper the command left running can hold these pipes open for as long as it lives.
+    let rest = timeout
+        .saturating_sub(started.elapsed())
+        .max(Duration::from_secs(5));
+    let output = |reader: Option<mpsc::Receiver<Vec<u8>>>| match reader {
+        Some(reader) => reader
+            .recv_timeout(rest)
+            .map_err(|_| timeout_message.to_string()),
+        None => Ok(Vec::new()),
+    };
+    let stdout = output(stdout_reader)?;
+    let stderr = output(stderr_reader)?;
     if let Some(writer) = stdin_writer {
         // The child has exited, so its stdin pipe is closed and the writer
         // thread cannot block here.
@@ -5263,15 +5280,20 @@ fn terminate_child_process_tree(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-fn join_output_reader(reader: Option<thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
-    reader
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default()
+fn read_in_background(mut stream: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = stream.read_to_end(&mut buffer);
+        let _ = sender.send(buffer);
+    });
+    receiver
 }
 
 #[cfg(target_os = "windows")]
 fn configure_background_command(command: &mut Command) {
-    command.creation_flags(CREATE_NO_WINDOW);
+    // Git and PowerShell give way to whatever the user is doing; what they start inherits it.
+    command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -5641,52 +5663,6 @@ fn update_source_folder_membership(
         )
         .map_err(|error| format!("Cannot clear legacy child folder assignments: {}", error))?;
     Ok(changed)
-}
-
-#[tauri::command]
-fn move_skill_folder(folder_id: String, direction: String) -> Result<Vec<SkillFolderCard>, String> {
-    let folder_id = compact_note(&folder_id);
-    let direction = direction.trim();
-    if direction != "up" && direction != "down" {
-        return Err("Unsupported Skill folder direction.".to_string());
-    }
-    let root = resolve_legacy_root()?;
-    let mut connection = open_index_database(&root)?;
-    let folders = read_indexed_skill_folders(&connection)?;
-    let current = folders
-        .iter()
-        .position(|folder| folder.id == folder_id)
-        .ok_or_else(|| "找不到要排序的 Skill 文件夹。".to_string())?;
-    let neighbor = if direction == "up" {
-        current.checked_sub(1)
-    } else if current + 1 < folders.len() {
-        Some(current + 1)
-    } else {
-        None
-    };
-    let Some(neighbor) = neighbor else {
-        return Ok(folders);
-    };
-    let transaction = connection
-        .transaction()
-        .map_err(|error| format!("Cannot start Skill folder reorder: {}", error))?;
-    let timestamp = unix_timestamp_string();
-    transaction
-        .execute(
-            "UPDATE skill_folders SET sort_order = ?1, updated_at = ?2 WHERE id = ?3",
-            params![folders[neighbor].sort_order, timestamp, folders[current].id],
-        )
-        .map_err(|error| format!("Cannot reorder Skill folder: {}", error))?;
-    transaction
-        .execute(
-            "UPDATE skill_folders SET sort_order = ?1, updated_at = ?2 WHERE id = ?3",
-            params![folders[current].sort_order, timestamp, folders[neighbor].id],
-        )
-        .map_err(|error| format!("Cannot reorder Skill folder: {}", error))?;
-    transaction
-        .commit()
-        .map_err(|error| format!("Cannot commit Skill folder reorder: {}", error))?;
-    read_indexed_skill_folders(&connection)
 }
 
 fn save_source_metadata_blocking(
@@ -17133,31 +17109,18 @@ fn read_indexed_agents(connection: &Connection) -> Result<Vec<AgentCard>, String
     collect_rows(rows, "agent")
 }
 
+/// What `where.exe` would find on PATH, without starting it.
 fn command_exists(command: &str) -> bool {
-    let probe = if cfg!(windows) { "where.exe" } else { "which" };
-    let mut probe_command = Command::new(probe);
-    probe_command
-        .arg(command)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    configure_background_command(&mut probe_command);
-    let Ok(mut child) = probe_command.spawn() else {
-        return false;
-    };
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if started.elapsed() < Duration::from_millis(750) => {
-                thread::sleep(Duration::from_millis(15));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-        }
-    }
+    let extensions = std::env::var("PATHEXT").unwrap_or_default();
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|folder| {
+        std::iter::once("")
+            .chain(extensions.split(';'))
+            .any(|extension| {
+                // Not followed: a Store app's alias in WindowsApps cannot be opened, only seen.
+                fs::symlink_metadata(folder.join(format!("{command}{extension}")))
+                    .is_ok_and(|found| !found.is_dir())
+            })
+    })
 }
 
 fn read_indexed_agent_adapters(connection: &Connection) -> Result<Vec<AgentAdapterCard>, String> {
@@ -20348,6 +20311,15 @@ fn parse_configured_sources(config: Option<&Value>) -> HashMap<String, SourceCon
 }
 
 /// `work` over every item on a few threads, in no particular order.
+/// This thread's work gives way to whatever the user is doing.
+fn yield_to_the_user() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::*;
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
 fn parallel_map<T: Send, R: Send>(items: Vec<T>, work: impl Fn(T) -> R + Sync) -> Vec<R> {
     parallel_map_limited(items, 8, work)
 }
@@ -20365,19 +20337,22 @@ fn parallel_map_limited<T: Send, R: Send>(
     let results = Mutex::new(Vec::new());
     thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| loop {
-                let next = queue
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .next();
-                let Some((index, item)) = next else {
-                    break;
-                };
-                let result = work(item);
-                results
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push((index, result));
+            scope.spawn(|| {
+                yield_to_the_user();
+                loop {
+                    let next = queue
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .next();
+                    let Some((index, item)) = next else {
+                        break;
+                    };
+                    let result = work(item);
+                    results
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push((index, result));
+                }
             });
         }
     });
@@ -23570,19 +23545,24 @@ fn apply_reviewed_update(
         record_landed_report(db, id, &scan, &approved)
     });
     if let Err(error) = recorded {
-        if p.kind == "git" {
-            update_gate::follow_rewritten_history(&repo, &p.to, &p.from)?;
-        }
-        if let Some(patterns) = old_cone {
-            let restored = sparse_scope::set_cone_patterns(
-                "git",
-                &repo,
-                &patterns,
-                &SourceImportControl::detached("restore-reviewed"),
-            )?;
-            if !restored.status.success() {
-                return Err(format!("{error}；恢复旧范围失败。"));
+        let restored = (|| {
+            if p.kind == "git" {
+                update_gate::follow_rewritten_history(&repo, &p.to, &p.from)?;
             }
+            if let Some(patterns) = old_cone {
+                let control = SourceImportControl::detached("restore-reviewed");
+                let output = sparse_scope::set_cone_patterns("git", &repo, &patterns, &control)?;
+                if !output.status.success() {
+                    return Err("恢复旧范围失败。".to_string());
+                }
+            }
+            Ok(())
+        })();
+        if let Err(reason) = restored {
+            // The new files stayed: out of every tool until a scan has read what is there.
+            source_governance::clear_pending(db, id)?;
+            source_governance::record_failed_scan(db, id)?;
+            return Err(format!("{error}；{reason}"));
         }
         if let Some(scan) = unseen {
             if scan.delivery_status() == "blocked" {
@@ -25507,7 +25487,6 @@ pub fn run() {
             delete_skill_folder,
             move_skill_to_folder,
             move_source_skills_to_folder,
-            move_skill_folder,
             save_source_metadata,
             set_skill_tags,
             set_source_tags,
@@ -32470,6 +32449,24 @@ mod tests {
         assert_eq!(refresh_result.summary.missing, 0);
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_command_is_found_on_path_without_starting_anything() {
+        assert!(command_exists("git"));
+        assert!(!command_exists("skillhub-no-such-command"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_helper_that_keeps_the_pipe_does_not_hold_the_command() {
+        let started = Instant::now();
+        let mut command = Command::new("cmd.exe");
+        // `start /b` leaves ping running with the inherited output pipe.
+        command.args(["/c", "start /b ping -n 30 127.0.0.1"]);
+        let result = command_output_with_timeout(&mut command, Duration::from_secs(1), "late");
+        assert_eq!(result.unwrap_err(), "late");
+        assert!(started.elapsed() < Duration::from_secs(15));
     }
 
     #[test]

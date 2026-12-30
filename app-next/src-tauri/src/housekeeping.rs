@@ -1,5 +1,5 @@
 //! Retention for SkillHub's private data. The startup caller holds the background write lock.
-use rusqlite::{params, Connection};
+use rusqlite::Connection;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
@@ -456,12 +456,24 @@ fn trim_history(db: &mut Connection) {
     })());
 }
 
-fn claim_day(db: &Connection, now: SystemTime) -> Result<bool> {
-    let seconds = now.duration_since(UNIX_EPOCH)?.as_secs() as i64;
-    Ok(db.execute("INSERT INTO operator_preferences (key,value,updated_at) VALUES ('housekeeping_last_run',?1,?1)
-        ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
-        WHERE CAST(operator_preferences.value AS INTEGER) <= ?2",
-        params![seconds, seconds-DAY.as_secs() as i64])? != 0)
+fn due(db: &Connection, now: SystemTime) -> Result<bool> {
+    let before = (now.duration_since(UNIX_EPOCH)? - DAY).as_secs() as i64;
+    Ok(!db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operator_preferences WHERE key='housekeeping_last_run'
+            AND CAST(value AS INTEGER) > ?1)",
+        [before],
+        |row| row.get::<_, bool>(0),
+    )?)
+}
+
+/// Written last: a run cut short by closing the app starts again at the next launch.
+fn mark_done(db: &Connection, now: SystemTime) -> Result<()> {
+    db.execute(
+        "INSERT OR REPLACE INTO operator_preferences (key,value,updated_at)
+            VALUES ('housekeeping_last_run',?1,?1)",
+        [now.duration_since(UNIX_EPOCH)?.as_secs() as i64],
+    )?;
+    Ok(())
 }
 
 pub(super) fn on_startup(root: &Path, db: &mut Connection) {
@@ -473,7 +485,7 @@ pub(super) fn on_startup(root: &Path, db: &mut Connection) {
         logged(super::mcp_recipes::install_thread_defaults(&runtime));
     }
     let now = SystemTime::now();
-    match claim_day(db, now) {
+    match due(db, now) {
         Ok(true) => {}
         Ok(false) => return,
         Err(e) => {
@@ -502,6 +514,7 @@ pub(super) fn on_startup(root: &Path, db: &mut Connection) {
     logged(prune_security(&data, db));
     logged(prune_backups(&data, db));
     trim_history(db);
+    logged(mark_done(db, now));
 }
 
 #[derive(Debug)]
@@ -728,6 +741,7 @@ fn prune_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::params;
 
     fn temp() -> PathBuf {
         let path =
@@ -846,9 +860,12 @@ mod tests {
         let root = temp();
         let mut db = super::super::open_index_database(&root).unwrap();
         let now = SystemTime::now();
-        assert!(claim_day(&db, now).unwrap());
-        assert!(!claim_day(&db, now + DAY - Duration::from_secs(1)).unwrap());
-        assert!(claim_day(&db, now + DAY).unwrap());
+        assert!(due(&db, now).unwrap());
+        // Not finished yet, so still due.
+        assert!(due(&db, now).unwrap());
+        mark_done(&db, now).unwrap();
+        assert!(!due(&db, now + DAY - Duration::from_secs(1)).unwrap());
+        assert!(due(&db, now + DAY).unwrap());
         db.execute_batch("INSERT INTO sources(id,name,source_type,created_at,updated_at) VALUES ('live','live','skill','1','1');
             INSERT INTO source_security_state(source_id) VALUES ('live'),('gone');
             INSERT INTO source_security_findings(source_id,ordinal) VALUES ('live',0),('gone',0);
@@ -913,7 +930,7 @@ mod tests {
         fs::create_dir(runtime.join("Scripts")).unwrap();
         fs::write(runtime.join("Scripts/python.exe"), "fixture").unwrap();
         let mut db = super::super::open_index_database(&root).unwrap();
-        assert!(claim_day(&db, SystemTime::now()).unwrap());
+        assert!(due(&db, SystemTime::now()).unwrap());
         on_startup(&root, &mut db);
         assert_eq!(
             paths(&packages).unwrap(),

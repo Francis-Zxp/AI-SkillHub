@@ -274,15 +274,13 @@ function Invoke-SourceUpdate([string]$RepoPath, [string]$Label, [int]$TimeoutMil
     $fetch = Invoke-GitCommandWithTimeout @('-C', $RepoPath, 'fetch', '--quiet') $Label $TimeoutMilliseconds
     if ($fetch.ExitCode -ne 0) { return $fetch }
   }
-  $head = Invoke-GatedGitStep @('-C', $RepoPath, 'rev-parse', '--verify', 'HEAD') $Label $ReservedAfterSeconds
-  if ($head.TimedOut) { return $head }
-  $upstream = Invoke-GatedGitStep @('-C', $RepoPath, 'rev-parse', '--verify', '@{upstream}') $Label $ReservedAfterSeconds
-  if ($upstream.TimedOut) { return $upstream }
-  if ($head.ExitCode -ne 0 -or $upstream.ExitCode -ne 0) {
+  $both = Invoke-GatedGitStep @('-C', $RepoPath, 'rev-parse', 'HEAD', '@{upstream}') $Label $ReservedAfterSeconds
+  if ($both.TimedOut) { return $both }
+  $revisions = @($both.Stdout -split '\s+' | Where-Object { $_ -match '^[0-9a-f]{40,64}$' })
+  if ($both.ExitCode -ne 0 -or $revisions.Count -ne 2) {
     return New-GitResult 1 '' 'No upstream branch to update from.'
   }
-  $from = $head.Stdout.Trim()
-  $to = $upstream.Stdout.Trim()
+  $from, $to = $revisions
   if ($from -eq $to) { return New-GitResult 0 'Already up to date.' '' }
   $range = $from.Substring(0, [Math]::Min(8, $from.Length)) + '..' + $to.Substring(0, [Math]::Min(8, $to.Length))
   $ancestor = Invoke-GatedGitStep @('-C', $RepoPath, 'merge-base', '--is-ancestor', $from, $to) $Label $ReservedAfterSeconds
