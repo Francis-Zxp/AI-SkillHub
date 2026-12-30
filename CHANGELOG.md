@@ -6,7 +6,7 @@ All notable changes to AI SkillHub are documented here.
 
 - Background work gives way to what you are doing: Git, PowerShell and the scanning threads run below normal priority.
 - Fewer disk writes: reading the state back at each launch and after each sync is one commit instead of about 350. Finding installed AI tools starts no process.
-- Faster updates: new versions land side by side, and backups and version checks need fewer Git calls. The same 21 changed packs on a copy of a real library: 47 seconds instead of 67.
+- Faster updates: new versions land side by side, and backups and version checks need fewer Git calls. The same 21 changed packs on a copy of a real library: 47 and 54 seconds in two runs, instead of 67.
 - A command that was only a comment when you confirmed a pack asks again if it becomes a real one. Findings that need a look come first and are never cut off by the page limit.
 - "Confirm all" no longer carries out a waiting rollback; a rollback keeps its own button.
 - A helper left running by Git can no longer hold up a whole update. A clean-up cut short by closing the app starts again at the next launch.
