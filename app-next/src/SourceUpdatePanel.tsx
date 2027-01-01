@@ -1,5 +1,6 @@
 import { useId, useMemo, useState } from "react";
 import "./SourceUpdatePanel.css";
+import { backendText, joinNames } from "./agentText";
 import { Icon } from "./icons";
 import {
   SOURCE_UPDATE_OUTCOMES,
@@ -87,16 +88,19 @@ export function SourceUpdatePanel({ run, busy, onContinue, compact = false, init
         </div>
       </header>
 
-      <div className="source-run-meter" role="img" aria-label={rt("run.progress", { checked: summary.checked, total: summary.total })}>
-        {SOURCE_UPDATE_OUTCOMES.filter(outcome => summary.counts[outcome] > 0).map(outcome => (
-          <i
-            className={`outcome-${outcome}`}
-            key={outcome}
-            style={{ flexGrow: summary.counts[outcome] }}
-            title={`${rt(`outcome.${outcome}`)} ${summary.counts[outcome]}`}
-          />
-        ))}
-      </div>
+      {/* Only while it runs: afterwards "13 of 72 updated" looked like a run stuck at 18%. */}
+      {summary.checked < summary.total && (
+        <div className="source-run-meter" role="img" aria-label={rt("run.progress", { checked: summary.checked, total: summary.total })}>
+          {SOURCE_UPDATE_OUTCOMES.filter(outcome => summary.counts[outcome] > 0).map(outcome => (
+            <i
+              className={`outcome-${outcome}`}
+              key={outcome}
+              style={{ flexGrow: summary.counts[outcome] }}
+              title={`${rt(`outcome.${outcome}`)} ${summary.counts[outcome]}`}
+            />
+          ))}
+        </div>
+      )}
 
       <div id={detailsId} hidden={!expanded}>
       {!compact && (
@@ -142,8 +146,7 @@ export function SourceUpdatePanel({ run, busy, onContinue, compact = false, init
 function SourceRunRow({ entry }: { entry: SourceUpdateRunEntry }) {
   const outcome = normalizeOutcome(entry.outcome);
   const label = sourceFolderLabel(entry.folder, entry.identity);
-  const hintKey = `hint.${outcome}`;
-  const hint = entry.detail || (["local-changes", "deferred", "not-git", "pinned"].includes(outcome) ? rt(hintKey) : "");
+  const hint = backendText(entry.detail, ["failed", "local-changes", "deferred", "not-git", "pinned"].includes(outcome) ? rt(`hint.${outcome}`) : "");
   return (
     <li className={`source-run-row outcome-${outcome}`}>
       <span className="source-run-status">
@@ -156,14 +159,14 @@ function SourceRunRow({ entry }: { entry: SourceUpdateRunEntry }) {
         {entry.tracking && <small className="source-run-branch">{rt("run.tracking", { branch: entry.tracking })}</small>}
         {entry.addedSkills.length > 0 && (
           <p className="source-run-added">
-            {rt("run.addedSkills", { names: entry.addedSkills.map(skillPathLeaf).join("、") })}
+            {rt("run.addedSkills", { names: joinNames(entry.addedSkills.map(skillPathLeaf)) })}
           </p>
         )}
         {entry.discoveredSkills.length > 0 && (
           <p title={entry.discoveredSkills.join("\n")}>{rt("run.discovered", { n: entry.discoveredSkills.length })}</p>
         )}
         {entry.addedDependencies.length > 0 && (
-          <p className="source-run-muted">{rt("run.dependencies", { names: entry.addedDependencies.join("、") })}</p>
+          <p className="source-run-muted">{rt("run.dependencies", { names: joinNames(entry.addedDependencies) })}</p>
         )}
         {entry.keptLocalPaths.length > 0 && (
           <p title={entry.keptLocalPaths.join("\n")}>{rt("run.keptLocal", { n: entry.keptLocalPaths.length })}</p>

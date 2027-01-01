@@ -18,7 +18,7 @@
 
 Skills、Prompts 和 MCP 配置散在 GitHub 仓库、本机文件夹和不同的 AI 工具里，找起来费时。AI SkillHub 是一款 Windows 桌面应用，把这些内容收进可搜索的本地技能库，方便你更新来源、按工具同步技能。
 
-[**最新正式版 v3.3.0**](CHANGELOG.md) · 支持按工具同步技能，新增 MCP 矩阵和群岛天气，优化窄窗口布局。 [反馈问题](https://github.com/Francis-Zxp/AI-SkillHub/issues)
+[**最新正式版 v3.4.0**](CHANGELOG.md) · 按 AI 工具查看技能，用关键词找技能，看得到常用和没用过的；更新中断能自动恢复。 [反馈问题](https://github.com/Francis-Zxp/AI-SkillHub/issues)
 
 ## 四种看法
 
@@ -95,7 +95,7 @@ AI SkillHub 会检测 Claude Code、Codex、Antigravity 等工具。选择目标
 界面支持中文、英文和韩文。可调整主题、文字大小、图标大小、动画和省电模式。
 
 > [!NOTE]
-> [v3.3.0 安装包](docs/release-notes/v3.3.0.md)没有 Windows 发布者签名。应用内更新会验证 Tauri 签名。
+> [v3.4.0 安装包](docs/release-notes/v3.4.0.md)没有 Windows 发布者签名。应用内更新会验证 Tauri 签名。
 
 ## Skills、Prompts 与 MCP
 

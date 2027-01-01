@@ -39,6 +39,7 @@ export function McpTestDialog({
             {preview.runner?.found && preview.runner.pathDisplay && (
               <p className="mcp-muted small">{t("mcp.test.runnerAt", { runner: preview.runner.name, path: preview.runner.pathDisplay })}</p>
             )}
+            {preview.cwd && <p className="mcp-muted small">{t("mcp.test.inFolder", { path: preview.cwd })}</p>}
             <p>{t("mcp.test.processExplain", { seconds: preview.timeoutSeconds })}</p>
           </>
         ) : (

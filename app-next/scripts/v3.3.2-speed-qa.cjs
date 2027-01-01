@@ -327,7 +327,7 @@ async function main() {
       for (const enabled of [false, true, false, true]) {
         const before = timingLines().length;
         const started = Date.now();
-        const result = await invoke("set_source_library_enabled", { sourceId: source.id, enabled, securityReviewConfirmed: false });
+        const result = await invoke("set_source_library_enabled", { sourceId: source.id, enabled, reviewToken: "" });
         const returned = Date.now() - started;
         (await waitForNewTiming(before, /delivery-/)).forEach(show);
         console.log(`toggle enabled=${enabled}: command returned in ${returned}ms, job ${result.jobId}, wall ${((Date.now() - started) / 1000).toFixed(2)}s`);

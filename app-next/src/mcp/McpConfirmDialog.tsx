@@ -82,14 +82,19 @@ export function ItemLine({ item, clients }: { item: McpConfirmationItem; clients
 export function McpConfirmDialog({
   confirmation,
   clients,
+  again = false,
   onAnswer
 }: {
   confirmation: McpConfirmation;
   clients: readonly McpClient[];
+  /** The entry changed while the previous question was open, so it is asked once more. */
+  again?: boolean;
   onAnswer: (answer: ConfirmAnswer | null) => void;
 }) {
   const kind = primaryKind(confirmation);
   const values = vars(confirmation, clients);
+  const written = (confirmation.envVars ?? []).filter(item => item.action === "set");
+  const shared = kind === "overwrite-env-var" && written.some(item => item.usedBy?.length);
   const deletable = (confirmation.envVars ?? []).filter(item => item.action === "delete" && item.createdBySkillHub);
   const [deleteEnv, setDeleteEnv] = useState<string[]>([]);
   const cancelRef = useRef<HTMLButtonElement>(null);
@@ -101,7 +106,8 @@ export function McpConfirmDialog({
           <Glyph name={danger ? "warn" : kind === "rollback" ? "undo" : "flag"} />
         </div>
         <h2>{t(`mcp.confirm.${kind}.title`, values)}</h2>
-        <p>{t(`mcp.confirm.${kind}.body`, values)}</p>
+        {again && <p className="mcp-confirm-note warn" role="alert">{t("mcp.confirm.again")}</p>}
+        <p>{t(shared ? "mcp.confirm.overwrite-env-var.shared" : `mcp.confirm.${kind}.body`, values)}</p>
         {confirmation.steps && confirmation.steps.length > 1 && (
           <ol>{confirmation.steps.map((step, index) => <li key={index}>{historyLabel(step, t, clients)}</li>)}</ol>
         )}
@@ -112,8 +118,12 @@ export function McpConfirmDialog({
             ))}
           </ul>
         )}
-        {(confirmation.envVars ?? []).filter(item => item.action === "set").map(item => (
-          <p className="mcp-confirm-note" key={item.name}>{t("mcp.confirm.envExists", { name: item.name })}</p>
+        {written.map(item => (
+          <p className="mcp-confirm-note" key={item.name}>
+            {item.usedBy?.length
+              ? t("mcp.confirm.envShared", { name: item.name, servers: joinNames(item.usedBy, t) })
+              : t("mcp.confirm.envExists", { name: item.name })}
+          </p>
         ))}
         {deletable.length > 0 && (
           <fieldset className="mcp-confirm-env">

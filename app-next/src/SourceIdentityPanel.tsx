@@ -4,7 +4,7 @@ import { getLang } from "./i18n";
 import type { Lang } from "./i18n";
 import { Icon } from "./icons";
 import type { LegacySnapshot } from "./types";
-import { normalizeSkillHubError } from "./skillErrors";
+import { messageFromError } from "./appShared";
 import "./SourceIdentityPanel.css";
 
 export type IdentityPlanEntry = {
@@ -54,7 +54,7 @@ export function SourceIdentityPanel({ runtimeAvailable, disabled, onApplied, onE
       setPlan(next);
       setSelected(new Set(next.entries.filter(entry => entry.action === "rename").map(entry => entry.sourceId)));
     } catch (error) {
-      onError(normalizeSkillHubError(error).message);
+      onError(messageFromError(error));
     } finally {
       setLoading(false);
     }
@@ -82,7 +82,7 @@ export function SourceIdentityPanel({ runtimeAvailable, disabled, onApplied, onE
       setConfirming(false);
       await refresh();
     } catch (error) {
-      onError(normalizeSkillHubError(error).message);
+      onError(messageFromError(error));
       await refresh();
     } finally {
       setApplying(false);

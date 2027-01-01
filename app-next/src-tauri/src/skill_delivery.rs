@@ -51,6 +51,9 @@ pub(crate) struct AgentSpec {
 }
 
 const UNSUPPORTED: &str = "还不支持同步技能";
+/// Reads `~/.agents/skills` by itself, the folder of Codex and 扣子.
+const READS_SHARED_FOLDER: &str =
+    "跟着 Codex 和扣子的共享文件夹走：它们有的技能，它也能用，不能单独关";
 
 pub(crate) const AGENT_SPECS: &[AgentSpec] = &[
     AgentSpec {
@@ -59,7 +62,7 @@ pub(crate) const AGENT_SPECS: &[AgentSpec] = &[
         vendor: "Anthropic",
         deliverable: true,
         experimental: false,
-        after_sync_hint: "新开一个 Claude Code 会话后生效",
+        after_sync_hint: "几秒后自动生效；没出现就新开一个 Claude Code 会话",
         unsupported_reason: "",
     },
     AgentSpec {
@@ -68,7 +71,7 @@ pub(crate) const AGENT_SPECS: &[AgentSpec] = &[
         vendor: "OpenAI",
         deliverable: true,
         experimental: false,
-        after_sync_hint: "重新打开 Codex 后生效",
+        after_sync_hint: "约 10 秒后自动生效；没出现就重新打开 Codex",
         unsupported_reason: "",
     },
     AgentSpec {
@@ -77,7 +80,7 @@ pub(crate) const AGENT_SPECS: &[AgentSpec] = &[
         vendor: "ByteDance",
         deliverable: true,
         experimental: false,
-        after_sync_hint: "在扣子里重新加载技能后生效",
+        after_sync_hint: "新技能要在扣子的技能页里手动添加一次才能用",
         unsupported_reason: "",
     },
     AgentSpec {
@@ -95,7 +98,7 @@ pub(crate) const AGENT_SPECS: &[AgentSpec] = &[
         vendor: "Tencent",
         deliverable: true,
         experimental: false,
-        after_sync_hint: "重新打开 WorkBuddy 后生效",
+        after_sync_hint: "新开一个 WorkBuddy 会话后生效",
         unsupported_reason: "",
     },
     AgentSpec {
@@ -123,7 +126,7 @@ pub(crate) const AGENT_SPECS: &[AgentSpec] = &[
         deliverable: false,
         experimental: false,
         after_sync_hint: "",
-        unsupported_reason: UNSUPPORTED,
+        unsupported_reason: READS_SHARED_FOLDER,
     },
     AgentSpec {
         id: "github-copilot",
@@ -132,7 +135,7 @@ pub(crate) const AGENT_SPECS: &[AgentSpec] = &[
         deliverable: false,
         experimental: false,
         after_sync_hint: "",
-        unsupported_reason: UNSUPPORTED,
+        unsupported_reason: READS_SHARED_FOLDER,
     },
     AgentSpec {
         id: "windsurf",
@@ -141,7 +144,7 @@ pub(crate) const AGENT_SPECS: &[AgentSpec] = &[
         deliverable: false,
         experimental: false,
         after_sync_hint: "",
-        unsupported_reason: UNSUPPORTED,
+        unsupported_reason: READS_SHARED_FOLDER,
     },
     AgentSpec {
         id: "kiro",
@@ -150,7 +153,7 @@ pub(crate) const AGENT_SPECS: &[AgentSpec] = &[
         deliverable: false,
         experimental: false,
         after_sync_hint: "",
-        unsupported_reason: UNSUPPORTED,
+        unsupported_reason: READS_SHARED_FOLDER,
     },
     AgentSpec {
         id: "hermes",
@@ -168,7 +171,7 @@ pub(crate) const AGENT_SPECS: &[AgentSpec] = &[
         deliverable: false,
         experimental: false,
         after_sync_hint: "",
-        unsupported_reason: UNSUPPORTED,
+        unsupported_reason: READS_SHARED_FOLDER,
     },
     AgentSpec {
         id: "amp",
@@ -177,7 +180,7 @@ pub(crate) const AGENT_SPECS: &[AgentSpec] = &[
         deliverable: false,
         experimental: false,
         after_sync_hint: "",
-        unsupported_reason: UNSUPPORTED,
+        unsupported_reason: READS_SHARED_FOLDER,
     },
 ];
 

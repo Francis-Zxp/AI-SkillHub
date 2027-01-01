@@ -1130,7 +1130,7 @@ function createFixtureSnapshot(): LegacySnapshot {
     ],
     diagnostics: {
       available: false,
-      appVersion: "3.3.3 preview",
+      appVersion: "3.4.0 preview",
       generatedAt: new Date().toISOString(),
       overallStatus: "preview",
       ok: 6,

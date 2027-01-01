@@ -57,7 +57,7 @@ test("DUPLICATE_SOURCE and INPUT_TOO_LONG show the backend's explanation, cleane
 
   // The sheet renders it under the generic err.<CODE> line.
   const notice = importSheet.slice(importSheet.indexOf('data-testid="import-error"'), importSheet.indexOf("</section>", importSheet.indexOf('data-testid="import-error"')));
-  assert.match(notice, /\{skillHubErrorText\(phase\.error, t\)\}\s*\{explainedErrorDetail\(phase\.error\) && \(\s*<small className="import-notice-detail" data-testid="import-error-detail">\{explainedErrorDetail\(phase\.error\)\}<\/small>/);
+  assert.match(notice, /\{skillHubErrorText\(phase\.error, t\)\}\s*\{backendText\(explainedErrorDetail\(phase\.error\), ""\) && \(\s*<small className="import-notice-detail" data-testid="import-error-detail">\{explainedErrorDetail\(phase\.error\)\}<\/small>/);
 });
 
 test("a pack that was already in the library says it was updated, not added", () => {

@@ -236,7 +236,7 @@ async function shot(page, name) {
       await dialog.waitFor();
       assert.match(await dialog.innerText(), /npx -y @modelcontextprotocol\/server-memory/);
       await dialog.getByRole("button", { name: "运行测试" }).click();
-      await page.locator(".mcp-toast", { hasText: /memory：可用 · \d+ 个工具/ }).waitFor({ timeout: 8000 });
+      await page.locator(".mcp-toast", { hasText: /memory：连接正常，发现 \d+ 个工具/ }).waitFor({ timeout: 8000 });
     });
 
     await check("10 editing github keeps 远程地址 after saving", async () => {

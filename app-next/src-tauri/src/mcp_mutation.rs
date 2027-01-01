@@ -44,8 +44,10 @@ pub const HOST_CLAUDE_CODE: &str = "host-claude-code";
 pub const HOST_CLAUDE_DESKTOP: &str = "host-claude-desktop";
 pub const HOST_CURSOR: &str = "host-cursor";
 
-/// MSIX package folder of Claude Desktop (same package path as lib.rs).
-const CLAUDE_DESKTOP_PACKAGE_ROAMING: &str = "Packages/Claude_pzs8sxrjxfjjc/LocalCache/Roaming";
+/// Where Claude Desktop keeps its data under `%LOCALAPPDATA%` today.
+pub(crate) const CLAUDE_DESKTOP_DATA: &str = "Claude-Data/claude_pzs8sxrjxfjjc";
+/// The MSIX copy that earlier versions used (same package path as lib.rs).
+const CLAUDE_DESKTOP_PACKAGE: &str = "Packages/Claude_pzs8sxrjxfjjc/LocalCache/Roaming/Claude";
 
 /// Trusted paths supplied by the Rust command wrapper, never by the webview.
 #[derive(Debug, Clone)]
@@ -131,17 +133,23 @@ impl McpMutationContext {
         }
     }
 
-    /// The Claude Desktop config directory: the MSIX LocalCache copy when that
-    /// directory exists, otherwise `%APPDATA%\Claude`.
+    /// The Claude Desktop folder under `%LOCALAPPDATA%`, newest layout first;
+    /// empty for `%APPDATA%\Claude`.
+    pub(crate) fn claude_desktop_folder(&self) -> &'static str {
+        [CLAUDE_DESKTOP_DATA, CLAUDE_DESKTOP_PACKAGE]
+            .into_iter()
+            .find(|folder| {
+                fs::symlink_metadata(self.local_app_data().join(folder))
+                    .is_ok_and(|meta| meta.is_dir())
+            })
+            .unwrap_or_default()
+    }
+
+    /// The Claude Desktop config directory.
     pub(crate) fn claude_desktop_dir(&self) -> PathBuf {
-        let packaged = self
-            .local_app_data()
-            .join(CLAUDE_DESKTOP_PACKAGE_ROAMING)
-            .join("Claude");
-        if fs::symlink_metadata(&packaged).is_ok_and(|meta| meta.is_dir()) {
-            packaged
-        } else {
-            self.app_data().join("Claude")
+        match self.claude_desktop_folder() {
+            "" => self.app_data().join("Claude"),
+            folder => self.local_app_data().join(folder),
         }
     }
 }
@@ -1532,6 +1540,7 @@ pub(crate) fn validate_command(value: &str) -> Result<(), String> {
         || value.contains("$(")
         || value.contains("${")
         || has_common_secret_prefix(value)
+        || crate::mcp_secrets::carries_credentials(value)
     {
         return Err("MCP command 包含高风险内容；请只填写直接可执行文件。".to_string());
     }
@@ -1556,6 +1565,14 @@ pub(crate) fn validate_command(value: &str) -> Result<(), String> {
         return Err("MCP 命令不能是 shell 或脚本解释器。".to_string());
     }
     Ok(())
+}
+
+/// `claude mcp add …` / `codex mcp add …` adds a server to that tool. It is
+/// never a server's own start command: every start would add it again.
+pub(crate) fn is_client_add_command(command: &str, args: &[String]) -> bool {
+    matches!(command_stem(command).as_str(), "claude" | "codex")
+        && args.first().is_some_and(|arg| arg == "mcp")
+        && args.get(1).is_some_and(|arg| arg.starts_with("add"))
 }
 
 /// The lowercase file stem of a command with `.exe`, `.cmd`, `.bat` and
@@ -1633,9 +1650,26 @@ pub(crate) fn validate_arguments(arguments: &[String]) -> Result<(), String> {
             index += 2;
             continue;
         }
+        // `--header Authorization:${NAME}` or `--api-key ${NAME}`: the value
+        // only names a variable, so no credential sits in the arguments.
+        if (is_sensitive_argument_key(argument) || argument.trim() == "-H")
+            && !argument.contains('=')
+            && arguments
+                .get(index + 1)
+                .is_some_and(|value| is_variable_reference(value))
+        {
+            validate_plain_field(&arguments[index + 1], 512, "argument")?;
+            index += 2;
+            continue;
+        }
+        if is_variable_reference(argument) {
+            index += 1;
+            continue;
+        }
         if has_common_secret_prefix(argument)
             || is_sensitive_argument_key(argument)
             || is_sensitive_assignment(argument)
+            || crate::mcp_secrets::carries_credentials(argument)
             || argument.trim() == "-H"
         {
             return Err("MCP 参数疑似包含凭据；请改用环境变量引用。".to_string());
@@ -1643,6 +1677,27 @@ pub(crate) fn validate_arguments(arguments: &[String]) -> Result<(), String> {
         index += 1;
     }
     Ok(())
+}
+
+/// An argument whose value is nothing but a variable reference: `${NAME}`,
+/// `--api-key=${NAME}`, `Authorization:${NAME}`, `X-Key: Bearer ${NAME}`.
+pub(crate) fn is_variable_reference(argument: &str) -> bool {
+    let mut rest = argument.trim();
+    for separator in ['=', ':'] {
+        if let Some((name, value)) = rest.split_once(separator) {
+            let name = name.trim().trim_start_matches('-');
+            if validate_header_name(name).is_ok() && !has_common_secret_prefix(name) {
+                rest = value.trim();
+            }
+        }
+    }
+    rest.strip_prefix("Bearer ")
+        .unwrap_or(rest)
+        .trim()
+        .strip_prefix("${")
+        .and_then(|name| name.strip_suffix('}'))
+        .map(|name| name.strip_prefix("env:").unwrap_or(name))
+        .is_some_and(|name| validate_env_name(name).is_ok())
 }
 
 pub(crate) fn is_sensitive_assignment(value: &str) -> bool {
@@ -1759,7 +1814,7 @@ pub(crate) fn validate_header_name(value: &str) -> Result<(), String> {
         && value.len() <= 128
         && value
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
     if valid {
         Ok(())
     } else {
@@ -1801,7 +1856,7 @@ fn paths_equal(left: &Path, right: &Path) -> bool {
     }
 }
 
-fn target_path_binding(path: &Path) -> Result<String, String> {
+pub(crate) fn target_path_binding(path: &Path) -> Result<String, String> {
     let parent = path
         .parent()
         .ok_or_else(|| "MCP 配置父目录无效。".to_string())?;
@@ -2831,6 +2886,8 @@ pub(crate) struct EntryDryRun {
     pub changed: bool,
     original: Option<ConfigFile>,
     final_text: String,
+    /// The changes under the names the file uses (see [`entry_key`]).
+    changes: Vec<EntryChange>,
 }
 
 /// Result of [`apply_entry_changes_now`].
@@ -2880,11 +2937,37 @@ impl TargetRead {
     }
 
     pub(crate) fn entry(&self, name: &str) -> Option<&Node> {
+        let key = entry_key(&self.entries, name)?;
+        self.exact_entry(key)
+    }
+
+    fn exact_entry(&self, key: &str) -> Option<&Node> {
         self.entries
             .iter()
-            .find(|(existing, _)| existing == name)
+            .find(|(existing, _)| existing == key)
             .map(|(_, node)| node)
     }
+
+    /// Whether SkillHub keeps this entry read-only (structured `env_vars`).
+    pub(crate) fn is_structured_env(&self, name: &str) -> bool {
+        entry_key(&self.entries, name)
+            .is_some_and(|key| self.structured_env.iter().any(|existing| existing == key))
+    }
+}
+
+/// The name a file uses for a server: the same spelling, else one that
+/// differs only in case. The library keeps one record for both spellings
+/// (`figma` in Codex, `Figma` in Cursor).
+fn entry_key<'a>(entries: &'a [(String, Node)], name: &str) -> Option<&'a str> {
+    entries
+        .iter()
+        .find(|(existing, _)| existing == name)
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|(existing, _)| existing.eq_ignore_ascii_case(name))
+        })
+        .map(|(existing, _)| existing.as_str())
 }
 
 /// Reads the entries of a target container without writing anything. Never
@@ -3251,11 +3334,7 @@ fn apply_entry_changes_to_text(
     }
 }
 
-fn entries_of(
-    target: &ResolvedTarget,
-    text: &str,
-    names: &[&str],
-) -> Result<Vec<(String, Option<Node>)>, String> {
+fn readable_entries(target: &ResolvedTarget, text: &str) -> Result<TargetRead, String> {
     let read = if target.host_id == HOST_CODEX {
         read_codex_entries(text)
     } else {
@@ -3267,10 +3346,7 @@ fn entries_of(
     if !matches!(read.status, TargetReadStatus::Ok) {
         return Err("MCP 配置无法解析。".to_string());
     }
-    Ok(names
-        .iter()
-        .map(|name| (name.to_string(), read.entry(name).cloned()))
-        .collect())
+    Ok(read)
 }
 
 /// Semantic read-back verification of entry changes (managed keys equal the
@@ -3281,13 +3357,9 @@ fn verify_entry_changes(
     changes: &[EntryChange],
 ) -> Result<(), String> {
     validate_host_document(target, text)?;
-    let names = changes
-        .iter()
-        .map(|change| change.server_name.as_str())
-        .collect::<Vec<_>>();
-    let entries = entries_of(target, text, &names)?;
-    for (change, (_, entry)) in changes.iter().zip(entries) {
-        match (&change.op, entry) {
+    let read = readable_entries(target, text)?;
+    for change in changes {
+        match (&change.op, read.exact_entry(&change.server_name)) {
             (EntryOp::Remove, None) => {}
             (EntryOp::Remove, Some(_)) => {
                 return Err("MCP 写后验证发现已删除的配置仍存在。".to_string())
@@ -3317,7 +3389,7 @@ fn verify_entry_changes(
                 }
             }
             (EntryOp::Restore(expected), Some(entry)) => {
-                if !nodes_equivalent(Some(&entry), Some(expected)) {
+                if !nodes_equivalent(Some(entry), Some(expected)) {
                     return Err("MCP 撤销后配置内容不匹配。".to_string());
                 }
             }
@@ -3379,17 +3451,36 @@ pub(crate) fn dry_run_entry_changes(
         .map(|file| file.text.clone())
         .unwrap_or_else(|| empty_config(&target).to_string());
     validate_host_document(&target, &original_text)?;
-    let names = changes
+    let read_before = readable_entries(&target, &original_text)?;
+    let file_changes = changes
         .iter()
-        .map(|change| change.server_name.as_str())
+        .map(|change| EntryChange {
+            server_name: entry_key(&read_before.entries, &change.server_name)
+                .unwrap_or(&change.server_name)
+                .to_string(),
+            ..change.clone()
+        })
         .collect::<Vec<_>>();
-    let before = entries_of(&target, &original_text, &names)?;
-    let final_text = apply_entry_changes_to_text(&target, &original_text, changes)?;
+    // Reported under the names the caller used.
+    let entries = |read: &TargetRead| {
+        changes
+            .iter()
+            .zip(&file_changes)
+            .map(|(change, in_file)| {
+                (
+                    change.server_name.clone(),
+                    read.exact_entry(&in_file.server_name).cloned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = entries(&read_before);
+    let final_text = apply_entry_changes_to_text(&target, &original_text, &file_changes)?;
     if final_text.len() as u64 > MAX_CONFIG_BYTES {
         return Err("MCP 配置变更后超过 2 MB，已停止。".to_string());
     }
-    verify_entry_changes(&target, &final_text, changes)?;
-    let after = entries_of(&target, &final_text, &names)?;
+    verify_entry_changes(&target, &final_text, &file_changes)?;
+    let after = entries(&readable_entries(&target, &final_text)?);
     let changed = match &original {
         Some(file) => file.text != final_text,
         // A missing file is created only when an entry is actually added.
@@ -3406,6 +3497,7 @@ pub(crate) fn dry_run_entry_changes(
         original,
         final_text,
         target,
+        changes: file_changes,
     })
 }
 
@@ -3465,7 +3557,7 @@ pub(crate) fn apply_entry_changes_now(
     let mut prepared = vec![PreparedWrite {
         target: dry_run.target,
         path_binding_sha256,
-        verification: WriteVerification::Entries(changes),
+        verification: WriteVerification::Entries(dry_run.changes),
         original: dry_run.original,
         final_bytes,
         backup_path: None,
@@ -4093,6 +4185,40 @@ fn atomic_replace_file(
         attempt += 1;
         std::thread::sleep(std::time::Duration::from_millis(attempt * 25));
     }
+}
+
+/// Whether `write_atomic` would get through now. Its new file goes into the
+/// same folder first, and Windows refuses to replace a read-only file, or one
+/// that any program holds open: opening it for ourselves alone finds that out.
+#[cfg(windows)]
+pub(crate) fn can_replace(target: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x0001_0000;
+    let id = Uuid::new_v4().simple().to_string();
+    let folder_is_open = sibling_artifact_path(target, "check", &id).is_ok_and(|probe| {
+        let made = File::create_new(&probe).is_ok();
+        made && fs::remove_file(&probe).is_ok()
+    });
+    folder_is_open
+        && (0..5).any(|attempt| {
+            std::thread::sleep(std::time::Duration::from_millis(attempt * 25));
+            match fs::metadata(target) {
+                Ok(metadata) => {
+                    !metadata.permissions().readonly()
+                        && OpenOptions::new()
+                            .access_mode(DELETE)
+                            .share_mode(0)
+                            .open(target)
+                            .is_ok()
+                }
+                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            }
+        })
+}
+
+#[cfg(not(windows))]
+pub(crate) fn can_replace(_target: &Path) -> bool {
+    true
 }
 
 #[cfg(not(windows))]
@@ -4749,6 +4875,33 @@ mod tests {
 
     fn request(changes: Vec<McpBindingChange>) -> McpMutationBatchRequest {
         McpMutationBatchRequest { changes }
+    }
+
+    /// `${NAME}` in an argument is the safe way to pass a key; the key
+    /// itself is still refused.
+    #[test]
+    fn arguments_may_name_a_variable_but_never_hold_a_key() {
+        let check = |args: &[&str]| {
+            validate_arguments(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>())
+        };
+        for fine in [
+            &["--header", "Authorization:${AUTH_HEADER}"][..],
+            &["--header", "X-Key: Bearer ${env:KEY}"],
+            &["--api-key", "${KEY}"],
+            &["--api-key=${KEY}"],
+        ] {
+            assert!(check(fine).is_ok(), "{fine:?}");
+        }
+        for refused in [
+            &["--api-key", "abcdef123456"][..],
+            &["--api-key=abcdef123456"],
+            &["--api-key", "${KEY}abcdef"],
+            &["--header", "Authorization: Bearer abcdef123456"],
+        ] {
+            assert!(check(refused).is_err(), "{refused:?}");
+        }
+        assert!(validate_header_name("X_API_KEY").is_ok());
+        assert!(validate_header_name("X KEY").is_err());
     }
 
     #[test]

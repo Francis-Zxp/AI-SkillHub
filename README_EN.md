@@ -18,7 +18,7 @@
 
 Skills, Prompts, and MCP settings can be hard to find across GitHub repos, local folders, and AI tools. The AI SkillHub desktop app for Windows brings them into one searchable local library where you can update sources and sync Skills by tool.
 
-[**Latest release v3.3.0**](CHANGELOG.md) · Per-tool Skill sync, MCP matrix, island weather and narrow-window fixes. [Report an issue](https://github.com/Francis-Zxp/AI-SkillHub/issues)
+[**Latest release v3.4.0**](CHANGELOG.md) · View skills per AI tool, find them by keyword, see what you use; interrupted updates recover by themselves. [Report an issue](https://github.com/Francis-Zxp/AI-SkillHub/issues)
 
 ## Four ways to explore
 
@@ -95,7 +95,7 @@ Inspect supported host configurations, preview changes, apply bindings, and rest
 The interface is available in English, Chinese, and Korean. You can adjust the theme, text and icon sizes, animations, and power-saving mode.
 
 > [!NOTE]
-> The [v3.3.0 installer](docs/release-notes/v3.3.0.md) has no Windows publisher signature. The in-app updater verifies the Tauri signature.
+> The [v3.4.0 installer](docs/release-notes/v3.4.0.md) has no Windows publisher signature. The in-app updater verifies the Tauri signature.
 
 ## Skills, Prompts, and MCP
 

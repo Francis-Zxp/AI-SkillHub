@@ -18,8 +18,9 @@ const grandchild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"]
 });
 note(`pid ${grandchild.pid}`);
 
-// A non-JSON banner line must be ignored by the client.
+// A banner line and a JSON log line must be ignored by the client.
 process.stdout.write("fake MCP server ready\n");
+process.stdout.write('{"level":"info","msg":"starting"}\n');
 
 const reply = (id, result) => {
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);

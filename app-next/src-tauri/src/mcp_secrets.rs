@@ -99,6 +99,26 @@ pub(crate) fn resolve_env_value(store: &dyn EnvStore, name: &str) -> Option<Stri
     store.machine_get(name).filter(|value| !value.is_empty())
 }
 
+/// A credential inside longer text: `scheme://user:password@host`, or a
+/// `Bearer …` token in a JSON or header value. Such a value is hidden on
+/// screen and in copies, and is refused as an argument or plain variable.
+pub(crate) fn carries_credentials(value: &str) -> bool {
+    let is_value = |text: &str| !text.is_empty() && !text.starts_with("${");
+    let in_account = value.split("://").skip(1).any(|rest| {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        authority
+            .rsplit_once('@')
+            .and_then(|(account, _)| account.split_once(':'))
+            .is_some_and(|(_, password)| is_value(password))
+    });
+    let token = value.split_once("Bearer ").map(|(_, rest)| {
+        rest.split(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '\\'))
+            .next()
+            .unwrap_or_default()
+    });
+    in_account || token.is_some_and(|token| token.len() >= 8 && is_value(token))
+}
+
 /// A value that starts like a well-known API key or token (OpenAI, GitHub,
 /// GitLab, Slack, AWS, JWT). Shared by the inventory, the library and the
 /// write engine so all of them treat the same values as secrets.

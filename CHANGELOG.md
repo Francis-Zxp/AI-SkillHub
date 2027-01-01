@@ -2,6 +2,25 @@
 
 All notable changes to AI SkillHub are documented here.
 
+## 3.4.0 — Easier to find, safer to change (2027-01-01)
+
+- The library can be shown for one AI tool: 查看 → Codex lists what that tool has, lacks or has trouble with. Each card on the AI 工具 page links to what is not synced there.
+- Add a skill by keyword: the add window searches skills.sh when you ask it to, and only the skill you pick starts ticked. Pasted commands such as `npx skills add owner/repo@skill` and `git clone -b …` are understood.
+- Search puts the closest match first and understands mixed Chinese, English and Korean. A result opens the skill itself, with its instructions.
+- Packs say what they are for in plain words: 70 well-known packs and about 1,000 of their skills have a written summary in Chinese and Korean, 40 packs in English. The rest keep their author's own words.
+- See what you use: how often Claude Code called each skill, sorting by use, newest or rating, and a 没用过 filter. Other AI tools do not report this.
+- One number for 问题 everywhere, with the reason on each row (同名冲突, 同步失败, 有残留 …) and a button that settles it. Packs waiting for a safety check count too.
+- Batch work: move several packs to a folder, select all shown, and see what was skipped and why. What failed stays selected.
+- The safety page confirms one group at a time, each button saying what it does. Confirming checks the installed files again, and is refused when they are not what the page showed.
+- One switch covers every copy of a skill in a pack, after updates and rollbacks too. Deleting a pack no longer hands its settings to another one.
+- An update or rollback cut short by a crash or power cut is put right at the next launch.
+- The safety check also reads .bash, .zsh, .psm1, .cjs, .vbs and long SKILL.md files. Packs already in use stay in use and are listed once for a look.
+- MCP: Claude Desktop's new settings folder; keys are shared, replaced and undone without loss; an entry changed outside asks before it is overwritten; 保存并测试; a failed test says why and what to do; `claude mcp add` and `codex mcp add` can be pasted; connection tests use your proxy; login pages are recognised.
+- Errors stay on screen and say what to do, in the language of the app. First run brings in only what you ticked.
+- A pack’s details show its GitHub address under the name. Click it to open the repository in your browser.
+- Small windows with large text: the switches in a pack’s details stay inside the window, and the circles of the 归纳 scene no longer cover each other.
+- Removed: the strip at the bottom of the home page that covered content, and hidden panels nobody could see.
+
 ## 3.3.3 — Out of your way while it works (2026-12-31)
 
 - Background work gives way to what you are doing: Git, PowerShell and the scanning threads run below normal priority.

@@ -26,6 +26,7 @@ pub(crate) enum PasteFormat {
     CodexJson,
     Vscode,
     Opencode,
+    AddCommand,
     Readme,
 }
 
@@ -39,6 +40,7 @@ impl PasteFormat {
             PasteFormat::CodexJson => "codex-json",
             PasteFormat::Vscode => "vscode",
             PasteFormat::Opencode => "opencode",
+            PasteFormat::AddCommand => "add-command",
             PasteFormat::Readme => "readme",
         }
     }
@@ -96,33 +98,223 @@ pub(crate) fn parse(text: &str) -> Result<ParseOutcome, &'static str> {
     if text.len() > MAX_PASTE_BYTES {
         return Err("paste-too-large");
     }
-    let body = strip_fence(text.trim_start_matches('\u{feff}'));
-    if body.trim().is_empty() {
-        return Ok(ParseOutcome::default());
-    }
-    if body
-        .lines()
-        .any(|line| line.trim_start().starts_with("[mcp_servers."))
-    {
-        return Ok(parse_codex_toml(body));
-    }
-    let Some(root) = parse_json_lenient(body) else {
-        return Ok(ParseOutcome::default());
-    };
-    Ok(parse_json_root(&root))
-}
-
-/// Strips one surrounding Markdown code fence (any language).
-fn strip_fence(text: &str) -> &str {
-    let trimmed = text.trim();
-    for marker in ["```", "~~~"] {
-        if let Some(rest) = trimmed.strip_prefix(marker) {
-            let after_info = rest.split_once('\n').map(|(_, body)| body).unwrap_or("");
-            let body = after_info.trim_end();
-            return body.strip_suffix(marker).unwrap_or(body);
+    let text = text.trim_start_matches('\u{feff}');
+    // A complete config first: a comment in it may show an install command.
+    for body in config_texts(text) {
+        if let Some(root) = parse_json_lenient(body).filter(|root| root.as_object().is_some()) {
+            let outcome = parse_json_root(&root);
+            if outcome.format.is_some() || body == text.trim() {
+                return Ok(outcome);
+            }
+        }
+        if body
+            .lines()
+            .any(|line| line.trim_start().starts_with("[mcp_servers."))
+        {
+            let outcome = parse_codex_toml(body);
+            if outcome.format.is_some() {
+                return Ok(outcome);
+            }
         }
     }
-    trimmed
+    Ok(parse_add_commands(text).unwrap_or_default())
+}
+
+/// The text itself, then the inside of each Markdown code block in it. The
+/// page (`looksLikeMcpConfig`) looks at the first block.
+fn config_texts(text: &str) -> Vec<&str> {
+    let mut texts = vec![text.trim()];
+    for marker in ["```", "~~~"] {
+        // Every second part is between an opening and a closing marker.
+        let blocks = text.split(marker).skip(1).step_by(2);
+        texts.extend(
+            blocks
+                .filter_map(|block| block.split_once('\n'))
+                .map(|(_language, body)| body.trim()),
+        );
+    }
+    texts
+}
+
+/// `claude mcp add …` and `codex mcp add …` lines as READMEs print them.
+/// The text is only read, never run. `None` when there is no such line.
+fn parse_add_commands(text: &str) -> Option<ParseOutcome> {
+    // The backticks of a code fence are no line continuation.
+    let mut joined = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("```"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for continuation in ["\\\n", "^\n", "`\n"] {
+        joined = joined.replace(continuation, " ");
+    }
+    let mut outcome = ParseOutcome::default();
+    for line in joined.lines() {
+        let words = split_words(line.trim().trim_start_matches(['$', '>']));
+        let is_add = words.len() > 2
+            && mcp_mutation::is_client_add_command(&words[0], &words[1..])
+            && matches!(words[2].as_str(), "add" | "add-json");
+        if !is_add {
+            continue;
+        }
+        outcome.format = Some(PasteFormat::AddCommand);
+        if outcome.servers.len() >= MAX_CANDIDATES {
+            outcome.skipped.push((String::new(), "too-many-args"));
+            continue;
+        }
+        match parse_add_command(&words[2], &words[3..]) {
+            Ok(server) => outcome.servers.push(server),
+            Err((name, reason)) => outcome.skipped.push((name, reason)),
+        }
+    }
+    outcome.format.is_some().then_some(outcome)
+}
+
+/// Shell words with `'…'` and `"…"` quotes. A backslash stays as it is
+/// (Windows paths), except before a double quote inside double quotes.
+fn split_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(open) if ch == open => quote = None,
+            Some('"') if ch == '\\' && chars.peek() == Some(&'"') => {
+                word.get_or_insert_default().extend(chars.next());
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                word.get_or_insert_default();
+            }
+            None if ch.is_whitespace() => words.extend(word.take()),
+            _ => word.get_or_insert_default().push(ch),
+        }
+    }
+    words.extend(word);
+    words
+}
+
+/// The words after `mcp add` / `mcp add-json`, checked like a pasted JSON
+/// entry of the same content. An option this does not know, or one without
+/// its value, refuses the command: what it means is never guessed.
+fn parse_add_command(verb: &str, words: &[String]) -> Result<ParsedServer, (String, &'static str)> {
+    const BAD_OPTION: &str = "command-option";
+    let mut name = String::new();
+    let mut target: Option<String> = None;
+    let mut args = Vec::new();
+    let mut transport = None;
+    let mut env = ObjectMap::new();
+    let mut headers = ObjectMap::new();
+    let mut bearer_env = None;
+    let is_url = |word: &str| word.starts_with("https://") || word.starts_with("http://");
+    let mut rest = words.iter().peekable();
+    while let Some(word) = rest.next() {
+        if word == "--" {
+            target = rest.next().cloned();
+            args.extend(rest.by_ref().cloned());
+            break;
+        }
+        if word.starts_with('-') {
+            let (flag, inline) = match word.split_once('=') {
+                Some((flag, value)) => (flag, Some(value.to_string())),
+                None => (word.as_str(), None),
+            };
+            let mut value = || {
+                inline
+                    .clone()
+                    .or_else(|| rest.next_if(|next| !next.starts_with('-')).cloned())
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| (name.clone(), BAD_OPTION))
+            };
+            match flag {
+                "-t" | "--transport" => transport = Some(value()?),
+                "--url" => {
+                    let url = value()?;
+                    if !is_url(&url) {
+                        return Err((name, "invalid-url"));
+                    }
+                    target = Some(url);
+                }
+                "--bearer-token-env-var" => bearer_env = Some(value()?),
+                "-s" | "--scope" | "--client-id" | "--callback-port" => drop(value()?),
+                "--client-secret" => {} // Asks for the value itself.
+                "-H" | "--header" => {
+                    let header = value()?;
+                    let (header, text) = header
+                        .split_once(':')
+                        .ok_or_else(|| (name.clone(), BAD_OPTION))?;
+                    headers.insert(header.trim(), Node::string(text.trim()));
+                }
+                "-e" | "--env" => {
+                    let first = value()?;
+                    if !first.contains('=') {
+                        return Err((name, BAD_OPTION));
+                    }
+                    let mut pair = Some(first);
+                    // One flag may be followed by several NAME=value words.
+                    while let Some((key, text)) =
+                        pair.as_deref().and_then(|text| text.split_once('='))
+                    {
+                        env.insert(key.trim(), Node::string(text));
+                        pair = rest
+                            .next_if(|next| {
+                                next.split_once('=').is_some_and(|(key, _)| {
+                                    crate::mcp_secrets::validate_env_name(key).is_ok()
+                                })
+                            })
+                            .cloned();
+                    }
+                }
+                _ => return Err((name, BAD_OPTION)),
+            }
+        } else if name.is_empty() {
+            name = word.clone();
+        } else if target.is_none() {
+            target = Some(word.clone());
+            if verb == "add" && !is_url(word) {
+                // Everything after the program belongs to it.
+                args.extend(rest.by_ref().cloned());
+                break;
+            }
+        }
+    }
+    let fail = |reason| (name.clone(), reason);
+    let Some((normalized, suggested)) = normalize_name(&name) else {
+        return Err(fail("invalid-name"));
+    };
+    let target = target.ok_or_else(|| fail("unknown-type"))?;
+    match transport.as_deref() {
+        Some("http" | "sse" | "streamable-http") if !is_url(&target) => {
+            return Err(fail("invalid-url"))
+        }
+        None | Some("stdio" | "http" | "sse" | "streamable-http") => {}
+        Some(_) => return Err(fail("unsupported-transport")),
+    }
+    let object = if verb == "add-json" {
+        match parse_json_lenient(&target) {
+            Some(Node::Object(object)) => object,
+            _ => return Err(fail("unknown-type")),
+        }
+    } else {
+        let mut object = ObjectMap::new();
+        if is_url(&target) {
+            let kind = transport.filter(|kind| kind == "sse");
+            object.insert("type", Node::string(kind.as_deref().unwrap_or("http")));
+            object.insert("url", Node::string(target));
+            object.insert("headers", Node::Object(headers));
+        } else {
+            object.insert("command", Node::string(target));
+            object.insert("args", Node::string_array(args));
+            object.insert("env", Node::Object(env));
+        }
+        object
+    };
+    let mut server = parse_json_entry(&name, &object, PasteFormat::AddCommand).map_err(fail)?;
+    server.name = normalized;
+    server.name_suggested = suggested;
+    server.bearer_env = bearer_env;
+    Ok(server)
 }
 
 /// Strict JSON, then JSONC (comments, trailing commas), then a bare
@@ -561,11 +753,12 @@ fn package_label(command: &str, args: &[String]) -> String {
 }
 
 /// The display subject of a stdio command (§1.3): the package for runners,
-/// `python -m X`, the file of `node <file>`, the image of `docker run`.
+/// `python -m X`, the file of `node <file>`, the image of `docker run`. Never
+/// an argument that holds a key or a password.
 pub(crate) fn subject_of(command: &str, args: &[String]) -> Option<String> {
     let runner = mcp_mutation::command_stem(command);
     let first_positional =
-        |items: &[String]| items.iter().find(|item| !item.starts_with('-')).cloned();
+        |from: usize| (from..args.len()).find(|index| !args[*index].starts_with('-'));
     let file_name = |value: &str| {
         value
             .rsplit(['/', '\\'])
@@ -573,30 +766,38 @@ pub(crate) fn subject_of(command: &str, args: &[String]) -> Option<String> {
             .unwrap_or(value)
             .to_string()
     };
-    match runner.as_str() {
-        "npx" | "pnpx" | "bunx" | "uvx" => first_positional(args),
+    let (index, is_file) = match runner.as_str() {
+        "npx" | "pnpx" | "bunx" | "uvx" => (first_positional(0), false),
         "npm" | "pnpm" | "yarn"
             if args
                 .first()
                 .is_some_and(|first| first == "exec" || first == "dlx") =>
         {
-            first_positional(&args[1..])
+            (first_positional(1), false)
         }
-        "python" | "python3" | "py" => args
-            .windows(2)
-            .find(|pair| pair[0] == "-m")
-            .map(|pair| pair[1].clone())
-            .or_else(|| first_positional(args).map(|value| file_name(&value))),
-        "node" | "deno" | "bun" => first_positional(args).map(|value| file_name(&value)),
-        "docker" | "podman" => args
-            .iter()
-            .rev()
-            .find(|item| !item.starts_with('-'))
-            .cloned(),
-        _ => args.first().and_then(|first| {
-            (first.contains('/') || first.contains('\\')).then(|| file_name(first))
-        }),
-    }
+        "python" | "python3" | "py" => match args.windows(2).position(|pair| pair[0] == "-m") {
+            Some(index) => (Some(index + 1), false),
+            None => (first_positional(0), true),
+        },
+        "node" | "deno" | "bun" => (first_positional(0), true),
+        "docker" | "podman" => (args.iter().rposition(|item| !item.starts_with('-')), false),
+        _ => {
+            let path = args
+                .first()
+                .is_some_and(|first| first.contains(['/', '\\']));
+            (path.then_some(0), true)
+        }
+    };
+    // Checked as a whole: the "file name" of an address is its password part.
+    let index = index.filter(|index| !crate::mcp_library::looks_like_secret_arg(args, *index))?;
+    let subject = if is_file {
+        file_name(&args[index])
+    } else {
+        args[index].clone()
+    };
+    // The last part of an address can be a key of its own.
+    (!crate::mcp_library::looks_like_secret_arg(std::slice::from_ref(&subject), 0))
+        .then_some(subject)
 }
 
 /// How a pasted env/header value should be treated.
@@ -656,6 +857,25 @@ pub(crate) fn is_placeholder(value: &str) -> bool {
         || lower == "changeme"
 }
 
+/// The sample text a README puts where the key goes: `ntn_****`, `sk-...`,
+/// `fc-YOUR_API_KEY`, 您申请的key. Only asked about values that should be a
+/// key; a folder path may hold any of this.
+fn is_sample_key(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    !lower.is_ascii()
+        || lower.contains("***")
+        || lower.ends_with("...")
+        || lower
+            .split_once('<')
+            .is_some_and(|(_, rest)| rest.contains('>'))
+        || lower.contains(":password@")
+        || lower.contains(":pass@")
+        || (lower.contains("your")
+            && ["key", "token", "secret", "password"]
+                .iter()
+                .any(|word| lower.contains(word)))
+}
+
 /// Secret heuristic on a variable / header name (§3.6).
 pub(crate) fn name_looks_secret(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
@@ -684,12 +904,15 @@ pub(crate) fn name_looks_secret(name: &str) -> bool {
 }
 
 pub(crate) fn classify_env_value(name: &str, value: &str) -> ValueKind {
-    if is_placeholder(value) {
+    let secret = name_looks_secret(name)
+        || mcp_mutation::has_common_secret_prefix(value)
+        || crate::mcp_secrets::carries_credentials(value);
+    if is_placeholder(value) || (secret && is_sample_key(value)) {
         return ValueKind::Placeholder {
             env_var: placeholder_variable(value),
         };
     }
-    if name_looks_secret(name) || mcp_mutation::has_common_secret_prefix(value) {
+    if secret {
         ValueKind::Secret(value.to_string())
     } else {
         ValueKind::Literal(value.to_string())
@@ -707,7 +930,7 @@ pub(crate) fn classify_header_value(value: &str) -> (bool, ValueKind) {
         Some(rest) => (true, rest.trim()),
         None => (false, trimmed),
     };
-    if is_placeholder(rest) {
+    if is_placeholder(rest) || is_sample_key(rest) {
         return (
             bearer,
             ValueKind::Placeholder {
@@ -798,6 +1021,91 @@ mod tests {
             .iter()
             .map(|server| server.name.clone())
             .collect()
+    }
+
+    /// The install commands of Claude Code and Codex become an entry; they
+    /// are only read.
+    #[test]
+    fn pasted_add_commands_become_entries() {
+        let text = "Run this:\n\n$ claude mcp add brave -s user -e BRAVE_API_KEY=abc -e MODE=\"a b\" -- npx -y brave-mcp --port 1\nclaude mcp add --transport http notion https://mcp.notion.com/mcp \\\n  --header \"Authorization: Bearer tok\"\ncodex mcp add docs --env DOCS_TOKEN=x -- uvx docs-mcp\ncodex mcp add remote --url https://remote.example.test/mcp --bearer-token-env-var REMOTE_TOKEN\nclaude mcp add-json extra '{\"command\":\"node\",\"args\":[\"C:\\\\x\\\\s.js\"]}'\nclaude mcp list\n";
+        let outcome = parse(text).unwrap();
+        assert_eq!(outcome.format, Some(PasteFormat::AddCommand));
+        assert_eq!(
+            names(&outcome),
+            ["brave", "notion", "docs", "remote", "extra"]
+        );
+        let [brave, notion, docs, remote, extra] = outcome.servers.as_slice() else {
+            panic!("five servers");
+        };
+        assert_eq!(brave.command.as_deref(), Some("npx"));
+        assert_eq!(brave.args, ["-y", "brave-mcp", "--port", "1"]);
+        assert_eq!(
+            brave.env,
+            [
+                ("BRAVE_API_KEY".to_string(), "abc".to_string()),
+                ("MODE".to_string(), "a b".to_string())
+            ]
+        );
+        assert_eq!(notion.transport, "http");
+        assert_eq!(notion.url.as_deref(), Some("https://mcp.notion.com/mcp"));
+        assert_eq!(
+            notion.headers,
+            [("Authorization".to_string(), "Bearer tok".to_string())]
+        );
+        assert_eq!(docs.args, ["docs-mcp"]);
+        assert_eq!(remote.bearer_env.as_deref(), Some("REMOTE_TOKEN"));
+        assert_eq!(extra.args, ["C:\\x\\s.js"]);
+    }
+
+    /// A complete config wins over a command in its comments, and a command
+    /// with an unclear option is refused instead of guessed.
+    #[test]
+    fn a_config_wins_over_commands_and_unclear_options_are_refused() {
+        let config = "{\n/*\nclaude mcp add example -- npx demo\n*/\n\"mcpServers\":{\"real\":{\"command\":\"npx\",\"args\":[\"real-mcp\"]}}}";
+        let around = format!("Put this in the file:\n\n```jsonc\n{config}\n```\n\nThen restart.");
+        for text in [config, around.as_str()] {
+            let outcome = parse(text).unwrap();
+            assert_eq!(outcome.format, Some(PasteFormat::McpServers));
+            assert_eq!(names(&outcome), ["real"]);
+        }
+        for (command, reason) in [
+            (
+                "codex mcp add docs --url --bearer-token-env-var KEY",
+                "command-option",
+            ),
+            ("codex mcp add docs --url docs.example.test", "invalid-url"),
+            (
+                "codex mcp add docs --unknown yes -- npx docs",
+                "command-option",
+            ),
+            (
+                "claude mcp add docs -e API_KEY -- npx docs",
+                "command-option",
+            ),
+            ("claude mcp add docs -- npx docs --scope", ""),
+            (
+                "claude mcp add -t http docs docs.example.test/mcp",
+                "invalid-url",
+            ),
+            ("claude mcp add docs --scope", "command-option"),
+        ] {
+            let outcome = parse(command).unwrap();
+            let skipped = outcome.skipped.first().map_or("", |(_, reason)| *reason);
+            assert_eq!(skipped, reason, "{command}");
+            assert_eq!(outcome.servers.is_empty(), !reason.is_empty(), "{command}");
+        }
+    }
+
+    /// The fence of a plain code block is not part of its first command.
+    #[test]
+    fn commands_in_a_plain_code_block_are_read() {
+        for newline in ["\n", "\r\n"] {
+            let text = "Install:\n\n```\nclaude mcp add docs -- npx docs\ncodex mcp add notes `\n  --url https://notes.example.test/mcp\n```\n```\nclaude mcp add last -- uvx last\n```\n"
+                .replace('\n', newline);
+            let outcome = parse(&text).unwrap();
+            assert_eq!(names(&outcome), ["docs", "notes", "last"]);
+            assert!(outcome.skipped.is_empty());
+        }
     }
 
     /// P1: every documented format, fenced and JSONC.
@@ -947,6 +1255,10 @@ mod tests {
             subject_of("python", &["-m".into(), "origin_mcp".into()]).as_deref(),
             Some("origin_mcp")
         );
+        // A key as the last part of an address is not a name to show.
+        let address = "https://example.test/mcp/sk-abcdefghijklmnop";
+        assert_eq!(subject_of("mcp-remote", &[address.into()]), None);
+        assert_eq!(subject_of("docker", &["run".into(), address.into()]), None);
     }
 
     /// P2 (parser part): placeholders and secret classification.
@@ -983,6 +1295,36 @@ mod tests {
         assert!(matches!(
             classify_env_value("GITHUB_OAUTH_CALLBACK_PORT", "8085"),
             ValueKind::Literal(_)
+        ));
+        // The sample text of a README is not a key …
+        for sample in [
+            "ntn_****",
+            "sk-...",
+            "fc-YOUR_API_KEY",
+            "您申请的key",
+            "<token>-eu",
+        ] {
+            assert!(
+                matches!(
+                    classify_env_value("NOTION_TOKEN", sample),
+                    ValueKind::Placeholder { .. }
+                ),
+                "{sample}"
+            );
+            assert!(matches!(
+                classify_header_value(&format!("Bearer {sample}")).1,
+                ValueKind::Placeholder { .. }
+            ));
+        }
+        // … but a folder may be called anything.
+        assert_eq!(
+            classify_env_value("DATA_DIR", "D:/资料/your key"),
+            ValueKind::Literal("D:/资料/your key".to_string())
+        );
+        // A password inside an address is a key.
+        assert!(matches!(
+            classify_env_value("DATABASE_URL", "postgresql://u:hunter22@db.test/x"),
+            ValueKind::Secret(_)
         ));
         assert!(!name_looks_secret("PYTHONPATH"));
         assert!(name_looks_secret("BRAVE_API_KEY"));

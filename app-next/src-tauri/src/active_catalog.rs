@@ -44,6 +44,17 @@ const SKIPPED_DIRS: &[&str] = &[
     ".vscode",
 ];
 
+/// Where a repository keeps its own tests, at its top. What looks like a skill below one
+/// of these is a sample the author tests with.
+const TEST_DIRS: &[&str] = &["test", "tests", "__tests__", "fixtures"];
+
+fn is_test_dir(root: &Path, dir: &Path) -> bool {
+    dir.strip_prefix(root)
+        .ok()
+        .and_then(Path::to_str)
+        .is_some_and(|name| TEST_DIRS.iter().any(|test| name.eq_ignore_ascii_case(test)))
+}
+
 fn is_skipped_dir(name: &str, skip_extracted: bool) -> bool {
     (skip_extracted && name.eq_ignore_ascii_case(EXTRACTED))
         || SKIPPED_DIRS
@@ -69,6 +80,8 @@ fn walk_files(
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
+        // `test/SKILL.md` can be a skill named test; anything deeper is a sample.
+        let samples_below = is_test_dir(root, &dir);
         for entry in entries.flatten() {
             // Answered from the directory listing, so no extra call per entry. A
             // junction is neither a directory nor a file here.
@@ -78,7 +91,7 @@ fn walk_files(
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if kind.is_dir() {
-                if !is_skipped_dir(&name, skip_extracted) {
+                if !samples_below && !is_skipped_dir(&name, skip_extracted) {
                     pending.push(entry.path());
                 }
             } else if kind.is_file() && wanted(&name) && !visit(entry.path()) {
@@ -127,6 +140,16 @@ pub(crate) fn extracted_skill_files(repo: &Path) -> Vec<PathBuf> {
         true
     });
     files
+}
+
+/// The `SKILL.md` files a pack is made of: its own, or what its zips hold when it has none.
+pub(crate) fn pack_skill_files(repo: &Path) -> Vec<PathBuf> {
+    let native = native_skill_files(repo);
+    if native.is_empty() {
+        extracted_skill_files(repo)
+    } else {
+        native
+    }
 }
 
 fn has_file(repo: &Path, skip_extracted: bool, wanted: &dyn Fn(&str) -> bool) -> bool {
@@ -750,7 +773,7 @@ fn link_target(link: &Path) -> Option<PathBuf> {
     })
 }
 
-fn remove_link(link: &Path) -> io::Result<()> {
+pub(crate) fn remove_link(link: &Path) -> io::Result<()> {
     fs::remove_dir(link).or_else(|_| fs::remove_file(link))
 }
 
@@ -1275,6 +1298,7 @@ mod tests {
             "node_modules/pkg",
             ".git/x",
             ".skillhub-extracted/p",
+            "tests/fixtures/sample",
         ] {
             fs::create_dir_all(repo.join(folder)).unwrap();
             fs::write(repo.join(folder).join(SKILL_FILE), "x").unwrap();
@@ -1288,6 +1312,12 @@ mod tests {
         assert!(native[0].ends_with("skills/real/SKILL.md"), "{native:?}");
         assert!(has_native_skill(&repo));
         assert_eq!(extracted_skill_files(&repo).len(), 1);
+        // A skill can be named test; only what lies below the author's tests is a sample.
+        for folder in ["test", "skills/tests/unit"] {
+            fs::create_dir_all(repo.join(folder)).unwrap();
+            fs::write(repo.join(folder).join(SKILL_FILE), "x").unwrap();
+        }
+        assert_eq!(native_skill_files(&repo).len(), 3);
     }
 
     #[test]

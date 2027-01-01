@@ -675,7 +675,7 @@ pub(crate) fn redact_path(value: &str, home_dir: &str) -> String {
     redact_windows_user_segments(trimmed)
 }
 
-fn redact_windows_user_segments(value: &str) -> String {
+pub(crate) fn redact_windows_user_segments(value: &str) -> String {
     let mut output = value.replace('/', "\\");
     let marker = "\\users\\";
     let mut cursor = 0usize;

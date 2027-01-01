@@ -702,6 +702,7 @@ export type SourceImportExecutionCard = {
 
 export type SourceSecurityFindingCard = {
   id: string;
+  ruleId: string;
   severity: "low" | "medium" | "high" | string;
   category: string;
   relativePath: string;
@@ -877,6 +878,9 @@ export type AgentSkillCounts = {
   /** Unmanaged skills seen in the tool's folder at the last inventory; null = never scanned. */
   personal: number | null;
 };
+
+/** Claude Code's own counter by call name; no other AI tool keeps one. */
+export type SkillUsage = Record<string, { count: number; lastUsedAt: number }>;
 
 export type SkillAgent = {
   id: AgentId;
@@ -1079,10 +1083,10 @@ export type OnboardingState = {
   agents: OnboardingAgent[];
   /** null when the scan failed; the checkbox is then hidden. */
   existingSkills: {
-    importable: number;
     alreadyManaged: number;
     duplicates: number;
-    byAgent: Array<{ agentId: string; count: number }>;
+    /** For each skill that can be brought in, the tools that have it. */
+    foundIn: string[][];
   } | null;
 };
 export type OnboardingResult = {
@@ -1112,8 +1116,13 @@ export type ParsedSkillSource = {
   display: string;
   github: ParsedGithubSource | null;
   localPath: string;
+  /** The skills an install command or a skills.sh page names; empty means all of them. */
+  skills: string[];
   error: SkillHubError | null;
 };
+
+/** A hit of the public directory skills.sh. */
+export type PublicSkill = { name: string; source: string; installs: number };
 
 export type ProbeSkillNode = {
   /** Directory of SKILL.md, relative to the probed root, POSIX. */
@@ -1254,7 +1263,7 @@ export type AdoptReport = {
 };
 
 /* ---------- per-tool inventory, documents, report ---------- */
-export type AgentSkillEntryState = "managed" | "personal" | "stale" | "conflict" | "invalid";
+export type AgentSkillEntryState = "managed" | "personal" | "stale" | "conflict" | "invalid" | "dead-link";
 export type AgentSkillEntry = {
   name: string;
   description: string;

@@ -81,7 +81,8 @@ export function useFocusTrap(ref: RefObject<HTMLElement | null>, onEscape: () =>
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        escapeRef.current();
+        // Holding the key down counts once.
+        if (!event.repeat) escapeRef.current();
         return;
       }
       if (event.key !== "Tab") return;
@@ -110,6 +111,29 @@ export function useFocusTrap(ref: RefObject<HTMLElement | null>, onEscape: () =>
     // Mount-only: the trap follows the overlay's lifetime.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+}
+
+/**
+ * Esc, ✕ or a click outside with unsaved input asks first. Doing it again goes back to editing; only
+ * the 放弃 button discards.
+ */
+export function useDiscardQuestion(unsaved: boolean, onClose: () => void) {
+  const [asked, setAsked] = useState(false);
+  const from = useRef<HTMLElement | null>(null);
+  const asking = asked && unsaved;
+  function keepEditing() {
+    setAsked(false);
+    window.requestAnimationFrame(() => from.current?.focus());
+  }
+  function requestClose() {
+    if (!unsaved) onClose();
+    else if (asking) keepEditing();
+    else {
+      from.current = document.activeElement as HTMLElement | null;
+      setAsked(true);
+    }
+  }
+  return { asking, keepEditing, requestClose };
 }
 
 type OverlayProps = {

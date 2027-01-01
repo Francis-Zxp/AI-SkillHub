@@ -86,7 +86,7 @@ main.shell.v33.dashboard-immersive { grid-template-columns: 0 minmax(0, 1fr); }
   border-radius: var(--radius-pill);
   background: var(--warning-soft);
   color: var(--warning);
-  font-size: 10px;
+  font-size: calc(10px * var(--ui-text-scale, 1));
   font-style: normal;
   font-weight: 800;
   line-height: 15px;
@@ -104,7 +104,7 @@ main.shell.v33.dashboard-immersive { grid-template-columns: 0 minmax(0, 1fr); }
   background: var(--surface-elevated);
   box-shadow: var(--shadow-chrome);
   color: var(--text);
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-text-scale, 1));
   font-weight: 600;
   white-space: nowrap;
   opacity: 0;
@@ -123,7 +123,7 @@ main.shell.v33.dashboard-immersive { grid-template-columns: 0 minmax(0, 1fr); }
 /* ---------- top bar ---------- */
 .v33 .topbar { gap: 10px; }
 .v33 .topbar-actions { display: flex; flex-wrap: nowrap; align-items: center; gap: 8px; margin-left: auto; }
-.v33 .command-search kbd { padding: 2px 6px; font-size: 11px; white-space: nowrap; }
+.v33 .command-search kbd { padding: 2px 6px; font-size: calc(11px * var(--ui-text-scale, 1)); white-space: nowrap; }
 .ghost-pill {
   display: inline-flex;
   align-items: center;
@@ -139,7 +139,7 @@ main.shell.v33.dashboard-immersive { grid-template-columns: 0 minmax(0, 1fr); }
   white-space: nowrap;
 }
 .ghost-pill:hover:not(:disabled) { border-color: var(--border-strong); color: var(--text); }
-.pill-count { min-width: 18px; padding: 0 5px; border-radius: var(--radius-pill); background: var(--warning); color: #1d1404; font-size: 11px; font-style: normal; font-weight: 800; line-height: 18px; text-align: center; }
+.pill-count { min-width: 18px; padding: 0 5px; border-radius: var(--radius-pill); background: var(--warning); color: #1d1404; font-size: calc(11px * var(--ui-text-scale, 1)); font-style: normal; font-weight: 800; line-height: 18px; text-align: center; }
 .sync-anchor { position: relative; }
 .sync-indicator {
   display: inline-flex;
@@ -161,7 +161,7 @@ main.shell.v33.dashboard-immersive { grid-template-columns: 0 minmax(0, 1fr); }
 /* Busy: elapsed seconds and a strip that sweeps along the pill's bottom edge. The job
    reports per tool only when it ends, so the strip shows activity, not a fraction. */
 .sync-indicator { position: relative; overflow: hidden; }
-.sync-elapsed { flex: 0 0 auto; color: var(--text-muted); font-size: 11.5px; font-style: normal; font-variant-numeric: tabular-nums; }
+.sync-elapsed { flex: 0 0 auto; color: var(--text-muted); font-size: calc(11.5px * var(--ui-text-scale, 1)); font-style: normal; font-variant-numeric: tabular-nums; }
 .sync-strip { position: absolute; right: 10px; bottom: 3px; left: 10px; height: 2px; overflow: hidden; border-radius: 2px; background: color-mix(in srgb, var(--info) 18%, transparent); pointer-events: none; }
 .sync-strip::after { content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 38%; border-radius: inherit; background: var(--info); animation: sync-strip-sweep 1.3s cubic-bezier(.45, 0, .55, 1) infinite; }
 @keyframes sync-strip-sweep { from { transform: translateX(-100%); } to { transform: translateX(265%); } }
@@ -195,23 +195,27 @@ main.shell.v33.dashboard-immersive { grid-template-columns: 0 minmax(0, 1fr); }
 }
 .problems-popover:focus { outline: none; }
 .problems-popover header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-.problems-popover header span { color: var(--text-muted); font-size: 12px; }
+.problems-popover header span { color: var(--text-muted); font-size: calc(12px * var(--ui-text-scale, 1)); }
 .problems-popover ul { margin: 10px 0 0; padding: 0; list-style: none; }
 .problems-popover li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 10px 0; border-top: 1px solid var(--border); }
-.problems-popover li p { margin: 0; color: var(--text-soft); font-size: 13px; }
+.problems-popover li p { margin: 0; color: var(--text-soft); font-size: calc(13px * var(--ui-text-scale, 1)); }
 
 /* ---------- banner, search ---------- */
-.v33 .status-banner { align-items: center; }
+/* Stays under the top bar while the page scrolls; positioned, so it paints above the home scene too. */
+.v33 .status-banner { position: sticky; top: 88px; z-index: 43; align-items: center; }
+/* Opaque: it lies over whatever scrolls under it. */
+.v33 .status-banner.error { background: color-mix(in srgb, var(--danger) 12%, var(--surface-elevated)); }
 .v33 .status-banner > div { flex: 1 1 auto; min-width: 0; }
-.status-banner details { margin-top: 4px; font-size: 12px; }
+.status-banner details { margin-top: 4px; font-size: calc(12px * var(--ui-text-scale, 1)); }
 .status-banner details code { display: block; margin-top: 4px; white-space: pre-wrap; word-break: break-word; }
-/* Positioned so the panel paints above the home scene (styles.css z-index on a static box, bug #10). */
-.v33 .global-search-results { position: relative; z-index: 45; }
+/* Below the search field wherever the page is scrolled, and never longer than the window.
+   Positioned so the panel paints above the home scene (styles.css z-index on a static box, bug #10). */
+.v33 .global-search-results { position: sticky; top: 88px; z-index: 45; max-height: calc(100dvh - 116px); overflow: auto; overscroll-behavior: contain; }
 /* The topbar ⓘ (更新结果) panel, on every page and theme. */
 .update-results-popover { position: fixed; top: 92px; right: 24px; z-index: 80; width: min(720px, calc(100vw - 128px)); max-height: calc(100dvh - 220px); overflow: auto; padding: 16px; border: 1px solid var(--border); border-radius: 16px; background: var(--surface); }
-.update-results-popover > button { display: block; margin-left: auto; margin-bottom: 8px; }
+.update-results-actions { display: flex; justify-content: flex-end; gap: 8px; margin-bottom: 8px; }
 .global-search-results .search-empty { margin: 8px 0 0; color: var(--text-muted); }
-.v33 .search-column-title { display: flex; align-items: center; gap: 6px; padding: 4px 0 6px; color: var(--text-muted); font-size: 12px; font-weight: 700; }
+.v33 .search-column-title { display: flex; align-items: center; gap: 6px; padding: 4px 0 6px; color: var(--text-muted); font-size: calc(12px * var(--ui-text-scale, 1)); font-weight: 700; }
 
 /* ---------- AI tool monogram ---------- */
 .agent-glyph {
@@ -226,8 +230,8 @@ main.shell.v33.dashboard-immersive { grid-template-columns: 0 minmax(0, 1fr); }
   font: 700 10px/1 var(--ui-font);
   letter-spacing: -.02em;
 }
-.agent-glyph.size-sm { flex-basis: 20px; width: 20px; height: 20px; border-radius: 6px; font-size: 9.5px; }
-.agent-glyph.size-lg { flex-basis: 40px; width: 40px; height: 40px; border-radius: 12px; font-size: 15px; }
+.agent-glyph.size-sm { flex-basis: 20px; width: 20px; height: 20px; border-radius: 6px; font-size: calc(9.5px * var(--ui-text-scale, 1)); }
+.agent-glyph.size-lg { flex-basis: 40px; width: 40px; height: 40px; border-radius: 12px; font-size: calc(15px * var(--ui-text-scale, 1)); }
 
 /* ---------- shared primitives ---------- */
 .lib-avatar {
@@ -252,7 +256,7 @@ main.shell.v33.dashboard-immersive { grid-template-columns: 0 minmax(0, 1fr); }
   border-radius: var(--radius-pill);
   background: var(--surface-soft);
   color: var(--text-soft);
-  font-size: 11.5px;
+  font-size: calc(11.5px * var(--ui-text-scale, 1));
   font-style: normal;
   font-weight: 600;
   white-space: nowrap;
@@ -270,7 +274,7 @@ main.shell.v33.dashboard-immersive { grid-template-columns: 0 minmax(0, 1fr); }
 .rotate-90 { transform: rotate(90deg); }
 .rotate-180 { transform: rotate(180deg); }
 .switch.is-busy .switch-thumb { animation: ui-refresh-spin 900ms linear infinite; border: 2px solid var(--brand); border-right-color: transparent; }
-.field { display: grid; gap: 6px; font-size: 13px; }
+.field { display: grid; gap: 6px; font-size: calc(13px * var(--ui-text-scale, 1)); }
 .field > span { color: var(--text-soft); font-weight: 600; }
 .field input, .field select, .field textarea {
   padding: 8px 10px;
@@ -283,9 +287,9 @@ main.shell.v33.dashboard-immersive { grid-template-columns: 0 minmax(0, 1fr); }
 .field.check input { width: auto; }
 
 .star-rating { display: inline-flex; gap: 0; }
-.star-rating button { padding: 0 1px; color: var(--text-muted); font-size: 15px; line-height: 1; opacity: .5; }
+.star-rating button { padding: 0 1px; color: var(--text-muted); font-size: calc(15px * var(--ui-text-scale, 1)); line-height: 1; opacity: .5; }
 .star-rating button.on { color: #f2b544; opacity: 1; }
-.star-rating.compact button { font-size: 13px; }
+.star-rating.compact button { font-size: calc(13px * var(--ui-text-scale, 1)); }
 
 .dialog-layer { position: fixed; inset: 0; z-index: 120; display: grid; place-items: center; padding: 24px; }
 .dialog-layer .drawer-backdrop,
@@ -304,7 +308,7 @@ main.shell.v33.dashboard-immersive { grid-template-columns: 0 minmax(0, 1fr); }
   color: var(--text);
 }
 .dialog:focus { outline: none; }
-.dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 18px 8px; font-size: 16px; }
+.dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 18px 8px; font-size: calc(16px * var(--ui-text-scale, 1)); }
 .dialog-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 4px 18px 12px; overflow: auto; }
 .dialog-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 18px 16px; border-top: 1px solid var(--border); }
 /* A third, quieter choice (不再提示) sits at the start, apart from 取消 / the action. */
@@ -337,14 +341,14 @@ main.shell.v33.dashboard-immersive { grid-template-columns: 0 minmax(0, 1fr); }
   padding: 6px 10px;
   border-radius: 10px;
   color: var(--text);
-  font-size: 13px;
+  font-size: calc(13px * var(--ui-text-scale, 1));
   text-align: left;
   white-space: nowrap;
 }
 .more-list button:hover:not(:disabled) { background: var(--surface-soft); }
 .more-list button.danger { color: var(--danger); }
 .more-list .ui-icon { width: 16px; height: 16px; color: var(--text-muted); }
-.more-empty { padding: 8px 10px; color: var(--text-muted); font-size: 12px; }
+.more-empty { padding: 8px 10px; color: var(--text-muted); font-size: calc(12px * var(--ui-text-scale, 1)); }
 
 .drawer-tabs { display: flex; gap: 4px; padding: 0 0 10px; border-bottom: 1px solid var(--border); }
 .drawer-tabs button { padding: 7px 14px; border-radius: 10px; color: var(--text-soft); font-weight: 600; }
@@ -356,5 +360,3 @@ main.shell.v33.dashboard-immersive { grid-template-columns: 0 minmax(0, 1fr); }
 .v33 .command-search input:focus-visible { outline: none; box-shadow: none; }
 .ui-icon.rotate-90 { transform: rotate(90deg) scale(var(--ui-icon-scale, 1)); }
 .ui-icon.rotate-180 { transform: rotate(180deg) scale(var(--ui-icon-scale, 1)); }
-/* The footer tape starts after the rail, whatever width the rail has. */
-.v33.theme-family-atlas .atlas-event-tape { left: calc(var(--rail-w) + 12px); }

@@ -3,7 +3,7 @@
 // backend wording is the final copy and is shown as is; in en and ko the UI rebuilds the sentence
 // from the structured fields, so no Chinese leaks into the other two languages (zh/en/ko parity).
 import { getLang, t } from "./i18n";
-import { skillHubErrorText } from "./skillErrors";
+import { hasChinese, skillHubErrorText } from "./skillErrors";
 import type { DeliveryProblem, SkillAgent, SkillHubError } from "./types";
 
 type NamedAgent = Pick<SkillAgent, "id" | "name">;
@@ -19,6 +19,16 @@ export function displayPath(path: string) {
 
 function backendWordingFits(text: string | null | undefined): text is string {
   return getLang() === "zh" && Boolean(text?.trim());
+}
+
+/** A backend sentence where no field says the same: as is when it fits the UI language, else `own`. */
+export function backendText(text: string | null | undefined, own: string): string {
+  return text?.trim() && (getLang() === "zh" || !hasChinese(text)) ? text : own;
+}
+
+/** Several names in one sentence, with the separator the UI language uses. */
+export function joinNames(names: readonly string[]): string {
+  return names.join(getLang() === "zh" ? "、" : ", ");
 }
 
 function agentName(agentId: string | null | undefined, agents: readonly NamedAgent[]) {
@@ -46,11 +56,17 @@ export function agentExperimentalReason(agent: Pick<SkillAgent, "name" | "experi
 export function agentAfterSyncHint(agent: Pick<SkillAgent, "id" | "name" | "afterSyncHint">): string {
   if (!agent.afterSyncHint.trim()) return "";
   if (backendWordingFits(agent.afterSyncHint)) return agent.afterSyncHint;
-  return t(agent.id === "antigravity" ? "v33.afterSyncRestart" : "v33.afterSyncHint", { tool: agent.name });
+  return t(agent.id === "antigravity" ? "v33.afterSyncRestart" : agent.id === "coze" ? "v34.afterSyncCoze" : "v33.afterSyncHint", { tool: agent.name });
 }
 
 export function agentUnsupportedReason(reason: string | null | undefined): string {
+  if (followsSharedFolder(reason)) return t("v34.followsShared");
   return backendWordingFits(reason) ? reason : t("v33.notSupportedReason");
+}
+
+/** The tool isn't synced by SkillHub, but reads the folder that Codex and 扣子 share. */
+export function followsSharedFolder(reason: string | null | undefined): boolean {
+  return Boolean(reason?.includes("共享文件夹"));
 }
 
 /** Onboarding row reason: the backend's words in zh, a status-based plain reason elsewhere. */

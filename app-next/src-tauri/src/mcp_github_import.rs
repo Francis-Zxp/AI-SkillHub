@@ -337,6 +337,7 @@ fn parse_server(name: &str, value: &Value) -> Option<McpGithubImportCandidate> {
                     argument.chars().any(char::is_control)
                         || has_common_secret_prefix(argument)
                         || is_sensitive_assignment(argument)
+                        || crate::mcp_secrets::carries_credentials(argument)
                         || matches!(
                             argument.to_ascii_lowercase().as_str(),
                             "--token"
@@ -658,11 +659,13 @@ pub(crate) fn parse_github_source(source: &str) -> Result<GithubSource, McpError
             "请输入 owner/repo，或 https://github.com/ 开头的仓库地址。",
         )
     };
-    let trimmed = source.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_SOURCE_LENGTH {
+    if source.trim().len() > MAX_SOURCE_LENGTH {
         return Err(invalid());
     }
-    if trimmed.contains(['?', '#', '@', '\\']) || !trimmed.is_ascii() {
+    // The address bar adds `?tab=readme-ov-file` or `#readme`. Neither is
+    // part of the repository, and neither is ever requested.
+    let trimmed = source.split(['?', '#']).next().unwrap_or_default().trim();
+    if trimmed.is_empty() || trimmed.contains(['@', '\\']) || !trimmed.is_ascii() {
         return Err(invalid());
     }
     // A copied address often lacks the scheme or carries `www.`; any other
@@ -749,6 +752,7 @@ impl UreqFetch {
     pub(crate) fn new() -> Self {
         Self {
             agent: ureq::AgentBuilder::new()
+                .try_proxy_from_env(true)
                 .timeout_connect(Duration::from_secs(8))
                 .timeout_read(Duration::from_secs(12))
                 .timeout_write(Duration::from_secs(8))
@@ -1297,6 +1301,8 @@ mod v33_tests {
             "www.github.com/upstash/context7",
             "HTTPS://GitHub.com/upstash/context7/",
             "http://github.com/upstash/context7",
+            "https://github.com/upstash/context7?tab=readme-ov-file#installation",
+            "github.com/upstash/context7#readme",
         ] {
             let source = parse_github_source(copied).unwrap();
             assert_eq!(
@@ -1306,7 +1312,7 @@ mod v33_tests {
             );
         }
         for bad in [
-            "https://github.com/o/r?x=1",
+            "?tab=readme-ov-file",
             "https://github.com@evil.example/o/r",
             "https://gitlab.com/o/r",
             "github.com.evil.example/o/r",

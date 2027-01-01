@@ -7,7 +7,6 @@ import type {
   McpClient,
   McpClientId,
   McpClientResult,
-  McpConfirmation,
   McpError,
   McpHistoryEntry,
   McpIssue,
@@ -15,6 +14,7 @@ import type {
   McpOperationSummary,
   McpServerRow,
   McpTargetSummary,
+  McpTestResult,
   McpTestSummary,
   McpTransport,
   McpWriteOutcome
@@ -83,6 +83,14 @@ export function isRemoteTarget(text: string): boolean {
   return /^\s*https?:\/\//i.test(text);
 }
 
+const GITHUB_SOURCE = /^(?:(?:https?:\/\/)?(?:www\.)?github\.com\/)?[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\.git)?(?:\/(?:tree|blob)\/\S+)?\/?$/i;
+
+/** owner/repo or a github.com address, also with the "?tab=…" or "#readme" the address bar adds. */
+export function looksLikeGithub(text: string): boolean {
+  const value = text.trim().replace(/[?#]\S*$/, "");
+  return value.length > 2 && !/[{}\[\]=\n]/.test(value) && GITHUB_SOURCE.test(value);
+}
+
 // An unquoted Windows program path with spaces, e.g. C:\Program Files\nodejs\npx.cmd -y pkg:
 // everything up to the first ".exe/.cmd/.bat/.com" is the program, as Windows itself reads it.
 const UNQUOTED_WINDOWS_PROGRAM = /^([A-Za-z]:[\\/][^"'\r\n]*?\.(?:exe|cmd|bat|com))(?=\s|$)/i;
@@ -142,6 +150,7 @@ function fileStem(command: string): string {
 
 export type CommandCheck =
   | { kind: "ok"; command: string; args: string[]; unwrapped: boolean }
+  | { kind: "client-add" }
   | { kind: "shell" };
 
 /**
@@ -160,6 +169,8 @@ export function normalizeCommand(command: string, args: readonly string[]): Comm
     return { kind: "shell" };
   }
   if (SHELL_HOSTS.has(stem)) return { kind: "shell" };
+  // `claude mcp add …` adds a server to Claude; it is never the server's own start command.
+  if ((stem === "claude" || stem === "codex") && args[0] === "mcp" && args[1]?.startsWith("add")) return { kind: "client-add" };
   return { kind: "ok", command: command.trim(), args: [...args], unwrapped: false };
 }
 
@@ -167,11 +178,22 @@ const KEY_VALUE_SECRET = /(?:^|[\s,{])(?:--)?(?:[A-Za-z0-9_]*_)?(?:api[_-]?key|t
 const COMMON_TOKEN_PREFIX = /(?:^|[^A-Za-z0-9])(?:sk-(?:proj-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/i;
 const SECRET_FLAG = /^--?(?:api[-_]?key|token|secret|password|passwd|authorization)$/i;
 
+// An argument that only names a variable (is_variable_reference in mcp_mutation.rs):
+// ${NAME}, --api-key=${NAME}, Authorization:${NAME}, X-Key: Bearer ${NAME}.
+const VARIABLE_REFERENCE = /^(?:[A-Za-z0-9_-]+\s*[=:]\s*){0,2}(?:Bearer\s+)?\$\{(?:env:)?[A-Za-z_][A-Za-z0-9_]{0,127}\}$/;
+
+/** `scheme://user:password@host` or a `Bearer …` token inside a text (carries_credentials in mcp_secrets.rs). */
+function carriesCredentials(value: string): boolean {
+  return /:\/\/[^/?#:@]*:(?!\$\{)[^/?#]+@/.test(value) || /Bearer (?!\$\{)[^\s"'\\]{8,}/.test(value);
+}
+
 /** True when command arguments carry a credential; it belongs in the API Key field instead. */
 export function argsContainCredential(args: readonly string[]): boolean {
-  const joined = args.join("\n");
+  if (args.some(carriesCredentials)) return true;
+  const reference = (arg: string | undefined) => arg !== undefined && VARIABLE_REFERENCE.test(arg.trim());
+  const joined = args.filter(arg => !reference(arg)).join("\n");
   if (KEY_VALUE_SECRET.test(joined) || COMMON_TOKEN_PREFIX.test(joined)) return true;
-  return args.some((arg, index) => SECRET_FLAG.test(arg.trim()) && Boolean(args[index + 1]) && !args[index + 1].startsWith("-"));
+  return args.some((arg, index) => SECRET_FLAG.test(arg.trim()) && Boolean(args[index + 1]) && !args[index + 1].startsWith("-") && !reference(args[index + 1]));
 }
 
 export const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
@@ -190,6 +212,21 @@ export function validateEnvName(name: string): EnvNameProblem {
   const upper = value.toUpperCase();
   if (RESERVED_ENV_NAMES.has(upper) || upper.startsWith("AI_SKILLHUB")) return "reserved";
   return null;
+}
+
+/** A plain (non-key) variable: only its form is checked, because SystemRoot or PATH may be set for one server. */
+export function plainEnvNameProblem(name: string): boolean {
+  return Boolean(name.trim()) && !ENV_NAME_PATTERN.test(name.trim());
+}
+
+/** The value of a plain variable is stored readable, so a key or a password may not sit in it. */
+export function plainEnvValueProblem(value: string): boolean {
+  return carriesCredentials(value) || COMMON_TOKEN_PREFIX.test(value);
+}
+
+/** "Authorization" carries "Bearer <key>"; every other header holds the key as it is. */
+export function headerTemplateFor(headerName: string): "raw" | "bearer" {
+  return headerName.trim().toLowerCase() === "authorization" ? "bearer" : "raw";
 }
 
 /** "Authorization" → "AUTHORIZATION_TOKEN"; "X-Api-Key" → "X_API_KEY". Used as the default variable for a header. */
@@ -310,7 +347,7 @@ export type TestTone = "untested" | "ok" | "failed" | "warn";
 export function testTone(test: McpTestSummary | null, missingSecretCount = 0): TestTone {
   if (!test || test.stale) return missingSecretCount > 0 ? "warn" : "untested";
   if (test.status === "ok") return "ok";
-  if (test.status === "needs-secret") return "warn";
+  if (test.status === "needs-secret" || test.status === "needs-login") return "warn";
   if (test.status === "unsupported" || test.status === "stale-preview") return "untested";
   return "failed";
 }
@@ -325,8 +362,47 @@ export function testText(test: McpTestSummary | null, t: Translate, missingSecre
 
 export function testFailureText(messageCode: string, t: Translate, runner: string | null = null): string {
   if (messageCode === "runner-missing" && runner) return t("mcp.test.runnerMissingNamed", { runner });
-  const known = ["runner-missing", "needs-secret", "exit-early", "timeout", "http-401", "http-404", "invalid-response"];
+  const known = [
+    "runner-missing", "needs-secret", "exit-early", "timeout", "http-401", "http-404", "http-error", "http-redirect", "unreachable",
+    "server-error", "invalid-response"
+  ];
   return known.includes(messageCode) ? t(`mcp.test.msg.${messageCode}`) : t("mcp.test.status.failed");
+}
+
+// These fetch the MCP from the internet before its first start.
+const DOWNLOADING_RUNNERS = new Set(["npx", "pnpm", "bunx", "uvx", "uv", "docker"]);
+
+/** The line under a test result: what to do next, or what the program or server itself said. */
+export function testHint(result: Pick<McpTestResult, "status" | "detail">, t: Translate, runner: string | null = null): string | undefined {
+  if (result.status === "ok") return t("mcp.test.okHint");
+  if (result.status === "needs-login") return t("mcp.test.loginHint");
+  if (result.status === "timeout" && runner && DOWNLOADING_RUNNERS.has(fileStem(runner))) return t("mcp.test.downloadHint");
+  return result.detail ? t("mcp.test.detail", { detail: result.detail }) : undefined;
+}
+
+export type TestFix = "key" | "target" | "retry";
+
+/** What helps after a failed test: the key, the address or command, or simply another try. */
+export function testFixes(messageCode: string): TestFix[] {
+  switch (messageCode) {
+    case "needs-secret":
+    case "http-401":
+      return ["key"];
+    case "http-404":
+    case "http-redirect":
+      return ["target"];
+    case "unreachable":
+    case "exit-early":
+    case "invalid-response":
+      return ["target", "retry"];
+    case "runner-missing":
+    case "timeout":
+    case "http-error":
+    case "server-error":
+      return ["retry"];
+    default:
+      return [];
+  }
 }
 
 export function cellStateText(cell: McpCell, t: Translate, client: string): string {
@@ -334,8 +410,13 @@ export function cellStateText(cell: McpCell, t: Translate, client: string): stri
   if (cell.state === "off") return t("mcp.cell.off");
   if (cell.state === "error") return t("mcp.cell.error");
   if (cell.state === "blocked") return cell.reason === "missing-secret" ? t("mcp.reason.missing-secret", { client }) : t("mcp.cell.blocked");
-  if (cell.state === "changed-outside") return t("mcp.cell.changed");
+  if (cell.state === "changed-outside") return t(`mcp.cell.changed${changedVariant(cell.reason)}`, { client });
   return cell.reason ? cellReasonText(cell.reason, t, client) : t(`mcp.cell.${cell.state}`);
+}
+
+/** Which of the three outside changes it was; picks the matching wording ("" = edited). */
+export function changedVariant(reason?: McpCellReason): "" | ".removed" | ".added" {
+  return reason === "entry-removed-outside" ? ".removed" : reason === "entry-added-outside" ? ".added" : "";
 }
 
 export function cellReasonText(reason: McpCellReason, t: Translate, client: string): string {
@@ -473,21 +554,6 @@ export function outcomeToast(
   return { tone: skipped.length > 0 ? "warn" : "ok", text: text === key ? t("mcp.toast.done") : text, failed: [], skipped, restartClients };
 }
 
-/**
- * Two confirmations ask the same question when everything but the token is equal. The token binds
- * the request too, so a choice made inside the dialog (e.g. "also delete GITHUB_TOKEN") yields a
- * fresh token for the very same content; that one is accepted without asking twice.
- */
-export function sameConfirmation(a: McpConfirmation, b: McpConfirmation): boolean {
-  const strip = (value: McpConfirmation) => JSON.stringify({
-    kinds: [...value.kinds].sort(),
-    items: value.items,
-    steps: value.steps ?? [],
-    envVars: value.envVars ?? [],
-    undoable: value.undoable
-  });
-  return strip(a) === strip(b);
-}
 
 function uniqueClients(results: readonly McpClientResult[]): McpClientId[] {
   const seen: McpClientId[] = [];
@@ -575,15 +641,17 @@ export function issueText(issue: McpIssue, snapshot: McpLibrarySnapshot, t: Tran
     const cell = row ? cellFor(row, issue.clientId) : undefined;
     reason = cell ? cellErrorText(cell, t, snapshot.clients) : "";
   }
+  if (issue.kind === "changed-outside" && issue.serverId && issue.clientId) {
+    const row = snapshot.servers.find(item => item.id === issue.serverId);
+    const variant = changedVariant(row && cellFor(row, issue.clientId)?.reason);
+    if (variant) return t(`mcp.resolve.title${variant}`, { client, server });
+  }
   return t(`mcp.issue.${issue.kind}`, { client, server, n: issue.count ?? 0, reason: reason || t("mcp.issue.reasonUnknown") });
 }
 
 // ---------- test acknowledgement (contract §6.6) ----------
 
-export function testAckKey(serverId: string, specRevision: number): string {
-  return `${serverId}@${specRevision}`;
-}
-
+/** `key`: the preview token, which stands for exactly the command or address the user saw. */
 export function rememberAck(previous: readonly string[], key: string, limit = 200): string[] {
   const next = previous.filter(item => item !== key);
   next.push(key);

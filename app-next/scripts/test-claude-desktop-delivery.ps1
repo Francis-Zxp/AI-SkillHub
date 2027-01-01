@@ -68,6 +68,12 @@ description: Research drawing tools.
     if (Get-ClaudeDesktopCodeExecutable (Join-Path $recipientHome 'AppData\Roaming')) { throw 'Virtual Roaming path incorrectly contains runtime.' }
     if (-not (Get-ClaudeDesktopCodeExecutable (Join-Path $recipientHome 'AppData\Roaming') (Join-Path $recipientHome 'AppData\Local'))) { throw "Store embedded runtime missing from $filename" }
     if (Get-ClaudeDesktopCodeExecutable (Join-Path $testRoot 'empty-roaming')) { throw 'Missing runtime was detected.' }
+    # Current versions keep everything in Claude-Data.
+    $currentLocal = Join-Path $testRoot 'current-local'
+    $currentRuntime = Join-Path $currentLocal 'Claude-Data\claude_pzs8sxrjxfjjc\claude-code\2.2.0'
+    New-Item -ItemType Directory -Force -Path $currentRuntime | Out-Null
+    [IO.File]::WriteAllText((Join-Path $currentRuntime 'claude.exe'), 'Detection fixture only; never execute.')
+    if (-not (Get-ClaudeDesktopCodeExecutable (Join-Path $testRoot 'empty-roaming') $currentLocal)) { throw "Current Desktop runtime missing from $filename" }
   }
 
   # A custom profile must receive the Skill rather than default ~/.claude.

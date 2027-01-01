@@ -113,6 +113,15 @@ fn roots(home: &Path, project: Option<&Path>) -> Result<Vec<ScanRoot>, String> {
             ));
         }
     }
+    let claude_root = crate::claude_config_root(home);
+    if claude_root.is_absolute() && claude_root != home.join(".claude") {
+        result.push(root(
+            "claude-custom",
+            "Claude Code（自定义目录）",
+            "global",
+            claude_root.join("skills"),
+        ));
+    }
     if let Some(project) = project {
         if !project.is_absolute() || !project.is_dir() {
             return Err("项目路径必须是已存在的绝对文件夹路径。".into());

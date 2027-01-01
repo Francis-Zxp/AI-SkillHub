@@ -26,7 +26,7 @@ Scope for this round: S0-1 … S0-11, S1-8 (onboarding), S1-9 (error banner), S1
 | I-2 | **Only remove or replace what SkillHub created.** A personal folder, an external link or a non-folder with the same name as a SkillHub entry is reported as `conflict` and left untouched. SkillHub never moves it into a backup either. This replaces `Manage-AgentSkillLinks.ps1:494-498`, which today moves the personal folder into `AI_global接管前备份_*`. | B |
 | I-3 | **Icon state is read back from disk, never optimistic.** After a mutation the frontend shows only what the backend returns (`pending` or `removing`) until a `delivery-status` event with phase `done`, `failed` or `paused` arrives, followed by `get_skill_delivery_state()`. | F |
 | I-4 | **No command that touches deliveries runs PowerShell inline or holds the UI.** It writes SQLite, enqueues a delivery job and returns in under 300 ms. The only long commands are probe, install, adopt, update and the startup verify, and none of them uses the global `setLoading`. | B + F |
-| I-5 | **The security review keeps blocking.** A source flagged by the review (`review`, or `blocked` with findings) can only be added as **仅加入技能库（保持停用）**: library-enabled = false, no targets, nothing delivered. A structural block (size limit, path escape, link) cannot be added at all. Enabling a flagged source later requires `securityReviewConfirmed: true` on `set_source_library_enabled`. Nothing in this contract makes the scan non-blocking. | B |
+| I-5 | **The security review keeps blocking.** A source flagged by the review (`review`, or `blocked` with findings) can only be added as **仅加入技能库（保持停用）**: library-enabled = false, no targets, nothing delivered. A structural block (size limit, path escape, link) cannot be added at all. Enabling a flagged source later requires `reviewToken` on `set_source_library_enabled`: the token of the findings the user was shown, refused when the installed version has other findings by now (v3.4). Nothing in this contract makes the scan non-blocking. | B |
 | I-6 | **The default expansion of child Skills in the library does not change.** Search opens the detail drawer; it does not expand the tree. | F |
 | I-7 | **The delivery unit is one parent entry per skill pack per AI tool.** A child Skill switch stays global and affects only the router contents (DECISIONS.md:1260 "父 Skill 保持唯一入口"). | B |
 | I-8 | **The PowerShell 5.1 delivery contract is kept** (DECISIONS.md:1085). `Manage-AgentSkillLinks.ps1` still does every write to link-based clients. A non-empty policy that matches zero active entries still fails closed before anything is touched. | B |
@@ -392,7 +392,7 @@ Router generation (`plan_or_write_router_hubs`, lib.rs:18774; the `SkillHub.ps1`
 | 5 | `set_skill_target` | `unit_id: String, agent_id: String, enabled: bool` | `setSkillTarget(unitId, agentId, enabled)` | `TargetMutationResult` | async, under 300 ms, enqueues `links` | `delivery-status` | UNIT_NOT_FOUND, AGENT_UNKNOWN, AGENT_UNSUPPORTED, AGENT_NOT_TAKEN_OVER (action `takeover-agent`), SOURCE_LIBRARY_ONLY (enable only; action `review-security` when the reason is `security-review`) |
 | 6 | `set_skill_targets_batch` | `changes: Vec<TargetChangeInput>` (at most 2000) | `setSkillTargetsBatch(changes)` | `TargetMutationResult` (per-item `rejected`, never all-or-nothing) | async, one enqueue | `delivery-status` | same as #5, per item |
 | 7 | `set_child_skill_enabled` | `folder_name: String, enabled: bool` | `setChildSkillEnabled(folderName, enabled)` | `ChildSkillToggleResult` | async, under 300 ms, enqueues `full` | `delivery-status` | UNIT_NOT_FOUND, INDEX_FAILED |
-| 8 | `set_source_library_enabled` | `source_id: String, enabled: bool, security_review_confirmed: bool` | `setSourceLibraryEnabled(sourceId, enabled, securityReviewConfirmed)` | `SourceLibraryResult` | async, enqueues `full` | `delivery-status` | UNIT_NOT_FOUND, SECURITY_REVIEW_REQUIRED (enable a flagged pack without confirmation; `detail` = finding summary), SECURITY_BLOCKED |
+| 8 | `set_source_library_enabled` | `source_id: String, enabled: bool, review_token: Option<String>` | `setSourceLibraryEnabled(sourceId, enabled, reviewToken)` | `SourceLibraryResult` | async, enqueues `full` | `delivery-status` | UNIT_NOT_FOUND, SECURITY_REVIEW_REQUIRED (enable a flagged pack without the token of its current findings; `detail` = finding summary), SECURITY_BLOCKED |
 | 9 | `request_skill_delivery` | `reason: String, depth: String /*verify,links,full*/, refresh_detection: Option<bool>` | `requestSkillDelivery(reason, depth, refreshDetection?)` | `DeliveryJobTicket` | async, returns immediately | `delivery-status` | INTERNAL (bad depth) |
 | 10 | `get_onboarding_state` | — | `getOnboardingState()` | `OnboardingState` | async (runs the adopt-preview scan) | — | INDEX_FAILED |
 | 11 | `complete_onboarding` | `agent_ids: Vec<String>, adopt_existing_skills: bool` | `completeOnboarding(agentIds, adoptExistingSkills)` | `OnboardingResult` | async; adopt is long and cancellable through `cancel_source_import(operationId)` | `delivery-status`, `source-import-progress` (stage `adopt`) | AGENT_UNSUPPORTED, AGENT_NOT_INSTALLED |
@@ -408,6 +408,7 @@ Router generation (`plan_or_write_router_hubs`, lib.rs:18774; the `SkillHub.ps1`
 | 21 | `open_agent_skills_folder` | `agent_id: String` | `openAgentSkillsFolder(agentId)` | `()` | async (reuses `open_path_with_system`) | — | AGENT_UNKNOWN, PATH_NOT_FOUND |
 | 22 | `read_library_skill_document` | `skill_id: String` | `readLibrarySkillDocument(skillId)` | `LibrarySkillDocument` (`SKILL.md` and up to 200 file names, at most 256 KiB, managed roots only) | async | — | UNIT_NOT_FOUND |
 | 23 | `export_troubleshooting_report` | — | `exportTroubleshootingReport()` | `TroubleshootingReport` (runs the existing `diagnostics-export` runner, lib.rs:16610, then returns its folder) | async | — | SCRIPT_FAILED |
+| 24 (v3.4) | `remove_dead_agent_links` | `agent_id: String, paths: Vec<String>` | `removeDeadAgentLinks(agentId, paths)` | `AgentSkillInventory` after the removal (only links directly inside that tool's skills folder whose target is gone; each is checked again before it is removed, nothing else is touched) | async, waits for the write guard | — | AGENT_UNKNOWN, PATH_NOT_FOUND, WRITE_BUSY |
 
 Event names, defined as constants in `src/skillApi.ts` and as `const` values in Rust:
 
@@ -835,7 +836,7 @@ export type AdoptReport = {
 };
 
 /* ---------- per-tool inventory, documents, report ---------- */
-export type AgentSkillEntryState = "managed" | "personal" | "stale" | "conflict" | "invalid";
+export type AgentSkillEntryState = "managed" | "personal" | "stale" | "conflict" | "invalid" | "dead-link"; // dead-link (v3.4): a link whose folder is gone
 export type AgentSkillEntry = {
   name: string;
   description: string;

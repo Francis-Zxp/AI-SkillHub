@@ -176,12 +176,13 @@ pub(crate) fn classify_legacy_error(message: &str) -> SkillHubError {
     error
 }
 
+/// Git itself is not there. A failed download, login or branch also names Git and GitHub,
+/// and installing Git again would not help with any of those.
 fn git_missing(message: &str) -> bool {
-    message.contains("系统 Git")
-        || (message.to_ascii_lowercase().contains("git")
-            && (message.contains("not found")
-                || message.contains("找不到")
-                || message.contains("未安装")))
+    message.contains("系统 Git 不可用")
+        || message
+            .to_ascii_lowercase()
+            .contains("git executable not found")
 }
 
 pub(crate) fn default_action(code: &str) -> Option<&'static str> {
@@ -446,6 +447,11 @@ mod tests {
                 "git executable not found",
                 "GIT_MISSING",
                 Some("install-git"),
+            ),
+            (
+                "系统 Git 无法访问该仓库；请确认地址、仓库可见性和本机 Git 凭据。",
+                "INTERNAL",
+                Some("export-report"),
             ),
             ("something unexpected", "INTERNAL", Some("export-report")),
         ];

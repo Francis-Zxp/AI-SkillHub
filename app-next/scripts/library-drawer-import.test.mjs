@@ -57,8 +57,8 @@ test("复制调用名 copies the parent entry the AI tools list, on the row and 
   assert.match(drawer, /copyTextToClipboard\(callName, t\("v33\.invocationCopied"\)\)/);
   assert.doesNotMatch(drawer, /skillInvocationName\(entry\)/);
   // Searching for the name the AI tool shows finds the skill.
-  const search = appShared.slice(appShared.indexOf("export function skillMatchesSearch"), appShared.indexOf("export function sourceMatchesSearch"));
-  assert.match(search, /skill\.invocationName,/);
+  const search = appShared.slice(appShared.indexOf("export function skillSearchText"), appShared.indexOf("export function sourceSearchText"));
+  assert.match(search, /skill\.invocationName\]/);
 });
 
 test("an automatic summary is never shown as the user's own note", () => {
@@ -68,7 +68,7 @@ test("an automatic summary is never shown as the user's own note", () => {
   // Older snapshots without the flag keep the previous rule.
   assert.equal(counts.sourceManualNote({ note: " 旧备注 ", metadataOrigin: "manual+readme" }), "旧备注");
   assert.equal(counts.sourceManualNote({ note: "Automatic summary", metadataOrigin: "readme" }), "");
-  assert.match(library, /if \(row\.source\) return sourceManualNote\(row\.source\);/);
+  assert.match(appShared, /if \(row\.source\) return sourceManualNote\(row\.source\);/);
 });
 
 test("an install sends only the category the user picked, never a guess", () => {
@@ -104,7 +104,7 @@ test("the sheet closes by itself after an install unless touched afterwards", ()
 
 test("已停用 · 启用 turns a standalone skill back on through its own switch", () => {
   const onEnable = library.slice(library.indexOf("onEnable={() =>"), library.indexOf("onMove={() =>"));
-  assert.match(onEnable, /item\.row\.source\s*\? void onSetLibraryEnabled\(item\.row\.source, true, false\)/);
+  assert.match(onEnable, /item\.row\.source\s*\? void onSetLibraryEnabled\(item\.row\.source, true\)/);
   assert.match(onEnable, /item\.row\.skill \? void onSetChildEnabled\(item\.row\.skill, true\)/);
   assert.match(library, /t\(row\.source \? "v33\.packOffHint" : "v33\.skillOffHint"\)/);
   for (const block of ["export const v33en", "export const v33zh", "export const v33ko"]) {

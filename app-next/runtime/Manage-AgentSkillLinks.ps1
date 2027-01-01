@@ -272,10 +272,15 @@ function Test-ClaudeCodePresent {
 
 function Get-ClaudeDesktopCodeExecutable([string]$RoamingRoot, [string]$LocalRoot = '') {
   if ([string]::IsNullOrWhiteSpace($RoamingRoot)) { return '' }
-  $runtimeRoot = Join-Path $RoamingRoot 'Claude\claude-code'
+  $runtimeRoots = @(Join-Path $RoamingRoot 'Claude\claude-code')
+  if (-not [string]::IsNullOrWhiteSpace($LocalRoot)) {
+    # Where Desktop keeps its data now, and where Store versions kept it before.
+    $runtimeRoots = @(Join-Path $LocalRoot 'Claude-Data\claude_pzs8sxrjxfjjc\claude-code') + $runtimeRoots +
+      @(Join-Path $LocalRoot 'Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude\claude-code')
+  }
   # Desktop downloads its own engine; it need not install a global CLI. Inspect
   # only the two version/hash levels, never recursively walk the user profile.
-  foreach ($version in @(Get-ChildItem -LiteralPath $runtimeRoot -Directory -ErrorAction SilentlyContinue | Select-Object -First 128)) {
+  foreach ($version in @($runtimeRoots | ForEach-Object { Get-ChildItem -LiteralPath $_ -Directory -ErrorAction SilentlyContinue | Select-Object -First 128 })) {
     if ($version.Name -notmatch '^\d+\.\d+\.\d+' -or ($version.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
     $direct = Join-Path $version.FullName 'claude.exe'
     if (Test-Path -LiteralPath $direct -PathType Leaf) { return $direct }
@@ -284,10 +289,6 @@ function Get-ClaudeDesktopCodeExecutable([string]$RoamingRoot, [string]$LocalRoo
       $binary = Join-Path $build.FullName 'claude.exe'
       if (Test-Path -LiteralPath $binary -PathType Leaf) { return $binary }
     }
-  }
-  if (-not [string]::IsNullOrWhiteSpace($LocalRoot)) {
-    # Store MSIX redirects Desktop's Roaming data into its package cache.
-    return Get-ClaudeDesktopCodeExecutable (Join-Path $LocalRoot 'Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming')
   }
   return ''
 }

@@ -71,21 +71,12 @@ export function takePendingMcpPaste(): string | null {
 
 /** Same detection as skills contract §4.7 row "mcp-config", used for Ctrl+V outside inputs. */
 export function looksLikeMcpConfig(text: string): boolean {
-  const trimmed = text.trim();
-  if (!trimmed) return false;
-  if (/\[mcp_servers\./.test(trimmed)) return true;
-  if (!/^[[{]/.test(trimmed)) return false;
-  try {
-    const value = JSON.parse(trimmed) as unknown;
-    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-    const record = value as Record<string, unknown>;
-    if ("mcpServers" in record || "servers" in record) return true;
-    if ("command" in record || "url" in record) return true;
-    return Object.values(record).some(entry =>
-      Boolean(entry) && typeof entry === "object" && ("command" in (entry as object) || "url" in (entry as object)));
-  } catch {
-    return false;
-  }
+  if (/\[mcp_servers\.|"mcpServers"\s*:/.test(text)) return true;
+  // The inside of a ```json block, or the text itself. Read as text, not parsed: READMEs show JSON
+  // with comments, or only the `"name": { … }` part; the MCP page reads all of these.
+  const body = (/```\w*\r?\n([\s\S]*?)```/.exec(text)?.[1] ?? text).trim();
+  if (/^(?:\$\s+)?(?:claude|codex)\s+mcp\s+add/.test(body)) return true;
+  return /^(?:\{|"[^"\n]+"\s*:\s*\{|\/[/*])/.test(body) && /"(?:servers|command|url)"\s*:/.test(body);
 }
 
 /** "+ 添加" / Ctrl+V routing (§6.1): MCP configs go to the MCP add flow, everything else to the ImportSheet. */

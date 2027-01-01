@@ -16,6 +16,8 @@ import type {
 export type CountScope = {
   /** "all" | "unfiled" | folder id. Membership = skill.userFolderId || owner.userFolderId (as in skyIslandModel). */
   folderId?: string;
+  /** As this AI tool has it; empty or absent is all tools together. */
+  agentId?: string;
   /** Restrict to these unit ids. */
   unitIds?: ReadonlySet<string>;
 };
@@ -39,7 +41,7 @@ export type SkillCounts = {
   syncedRows: number;
   /** Deliverable rows with no synced target. */
   unsyncedRows: number;
-  /** Rows whose sourceGovernance.relation === "update-available". */
+  /** Rows with a newer version: not fetched yet, or fetched and waiting for the user's look. */
   updateRows: number;
   /** Rows matching rowFilterState(...).problem. */
   problemRows: number;
@@ -61,6 +63,8 @@ export type LibraryRow = {
   unit: DeliveryUnit | null;
   targets: SkillTarget[];
   governance: SourceGovernanceCard | null;
+  /** A version held back until the user looks at it: "" none, "rollback", or an update. */
+  heldVersion: string;
   /** Resolved folder of the row itself ("" = unfiled). */
   folderId: string;
   /** Resolved folders of the callable skills ("" = unfiled). */
@@ -68,7 +72,8 @@ export type LibraryRow = {
 };
 
 type SnapshotInput = Pick<LegacySnapshot, "skills" | "sources">
-  & Partial<Pick<LegacySnapshot, "skillDelivery" | "sourceGovernance" | "skillFolders">>;
+  & Partial<Pick<LegacySnapshot, "skillDelivery" | "sourceGovernance" | "skillFolders">>
+  & { /** Source id → kind of the version that waits for a look (from the security reviews). */ heldVersions?: ReadonlyMap<string, string> };
 
 function normalizeName(value: string): string {
   return value.trim().toLowerCase().replace(/[_\s]+/g, "-");
@@ -205,6 +210,7 @@ function deriveLibraryRows(snapshot: SnapshotInput): LibraryRow[] {
       unit: unitsById.get(source.id) ?? null,
       targets: targetsByUnit.get(source.id) ?? [],
       governance: governanceById.get(source.id) ?? null,
+      heldVersion: snapshot.heldVersions?.get(source.id) ?? "",
       folderId: sourceFolder,
       skillFolderIds: kind === "prompt" ? [] : callable.map(skill => resolveFolder(skill.userFolderId) || sourceFolder)
     });
@@ -223,6 +229,7 @@ function deriveLibraryRows(snapshot: SnapshotInput): LibraryRow[] {
       unit: unitsById.get(key) ?? null,
       targets: targetsByUnit.get(key) ?? [],
       governance: null,
+      heldVersion: "",
       folderId: folder,
       skillFolderIds: [folder]
     });
@@ -249,26 +256,29 @@ function governanceFailed(governance: SourceGovernanceCard | null): boolean {
   return /error|fail/.test(status);
 }
 
-/** Used by the library filter bar and by countSkills. */
-export function rowFilterState(row: {
-  unit: DeliveryUnit | null;
-  targets: readonly SkillTarget[];
-  source: SourceCard | null;
-  governance: SourceGovernanceCard | null;
-}): { synced: boolean; unsynced: boolean; update: boolean; problem: boolean } {
-  const synced = row.targets.some(target => target.status === "synced");
-  const deliverable = Boolean(row.unit) && row.unit?.libraryOnlyReason !== "prompt-only";
+type RowState = Pick<LibraryRow, "unit" | "targets" | "source" | "governance"> & { heldVersion?: string };
+
+/** What is wrong with a row, the thing to do something about first; "" when nothing is. */
+export function rowProblem(row: RowState, agentId = ""): "" | "conflict" | "error" | "review" | "manifest" | "source" | "orphan" {
+  const has = (status: SkillTarget["status"]) => row.targets.some(target => target.status === status && (!agentId || target.agentId === agentId));
   const reason = row.unit?.libraryOnlyReason ?? "";
-  const problem =
-    row.targets.some(target => target.status === "error" || target.status === "conflict" || target.status === "orphan") ||
-    row.source?.health === "error" ||
-    reason === "security-review" ||
-    reason === "invalid-manifest" ||
-    governanceFailed(row.governance);
+  if (has("conflict")) return "conflict";
+  if (has("error")) return "error";
+  if (reason === "security-review") return "review";
+  if (reason === "invalid-manifest") return "manifest";
+  if (row.source?.health === "error" || governanceFailed(row.governance)) return "source";
+  return has("orphan") ? "orphan" : "";
+}
+
+/** Used by the library filter bar and by countSkills. With `agentId`, as that AI tool sees it. */
+export function rowFilterState(row: RowState, agentId = ""): { synced: boolean; unsynced: boolean; update: boolean; problem: boolean } {
+  const synced = row.targets.some(target => target.status === "synced" && (!agentId || target.agentId === agentId));
+  const deliverable = Boolean(row.unit) && row.unit?.libraryOnlyReason !== "prompt-only";
+  const problem = rowProblem(row, agentId) !== "";
   return {
     synced,
     unsynced: deliverable && !synced,
-    update: row.governance?.relation === "update-available",
+    update: row.governance?.relation === "update-available" || Boolean(row.heldVersion && row.heldVersion !== "rollback"),
     problem
   };
 }
@@ -304,7 +314,7 @@ export function countSkills(snapshot: SnapshotInput | null | undefined, scope: C
     else if (row.kind === "standalone") counts.standaloneSkills += 1;
     else counts.emptyPacks += 1;
     counts.rows += 1;
-    const state = rowFilterState(row);
+    const state = rowFilterState(row, scope.agentId);
     if (state.synced) counts.syncedRows += 1;
     if (state.unsynced) counts.unsyncedRows += 1;
     if (state.update) counts.updateRows += 1;

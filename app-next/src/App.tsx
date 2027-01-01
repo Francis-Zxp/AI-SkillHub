@@ -5,7 +5,8 @@ import { check, type Update } from "@tauri-apps/plugin-updater";
 import { type CSSProperties, Suspense, lazy, startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "./icons";
 import { ParticleField, useCardGlow } from "./effects";
-import { type Lang, initialLang, setLang, t } from "./i18n";
+import { categoryIdOf, type Lang, initialLang, setLang, t } from "./i18n";
+import { loadSkillSummaries } from "./localizedDescriptions";
 import { rt, shouldAutoContinue, sourceUpdateFeedback, sourceUpdateToast, summarizeSourceUpdateRun } from "./sourceUpdateRun";
 import { UI_ICON_SCALES, UI_ICON_SCALE_STORAGE_KEY, restoredIconScale } from "./iconScale";
 import { initialUiMaterial, saveUiMaterial, type UiMaterial } from "./uiMaterial";
@@ -28,6 +29,7 @@ import type {
   SkillHubError,
   SecurityReviewItem,
   SkillTarget,
+  SkillUsage,
   SourceCard,
   SourcePopularityCard,
   TargetChange
@@ -55,10 +57,13 @@ import {
   messageFromError,
   parseTagInput,
   queryLooksLikeSkillCommand,
-  normalizeSearch,
-  compactSearch,
-  skillMatchesSearch,
-  sourceMatchesSearch,
+  libraryView,
+  skillInvocationName,
+  rowNote,
+  rowSummary,
+  searchRank,
+  skillSearchText,
+  sourceSearchText,
   skillBelongsToSource,
   stableSkillClientId,
   displayCategoryName,
@@ -79,9 +84,9 @@ import {
   type SearchPackResult,
   type SearchSkillResult
 } from "./components/shell";
-import { buildLibraryRows, countSkills, type LibraryRow } from "./skillCounts";
+import { buildLibraryRows, countSkills, rowFilterState, rowProblem, type LibraryRow } from "./skillCounts";
 import { availableAgents, targetIconView, topSyncIndicator } from "./deliveryView";
-import { normalizeSkillHubError } from "./skillErrors";
+import { normalizeSkillHubError, skillHubErrorText } from "./skillErrors";
 import * as skillApi from "./skillApi";
 import { classifyAddInput, getMcpSummary, importMcpFromClients, requestOpenMcpAdd } from "./mcpBridge";
 import { setTelemetryEnabled, telemetryEnabled } from "./telemetry";
@@ -105,11 +110,6 @@ const McpCenter = lazy(() => import("./McpCenter").then(module => ({ default: mo
 type SourceMutationResult = {
   source: SourceCard;
   snapshot?: LegacySnapshot | null;
-  deliveryReconciled: boolean;
-};
-type SourcePopularityRefreshResult = {
-  sourcePopularity: SourcePopularityCard[];
-  summary: SourcePopularitySummary;
 };
 
 function applySkillFolderCommandResult(
@@ -208,7 +208,7 @@ const UI_TEXT_SCALES: Record<UiScalePreset, number> = {
 const TERMINAL_PHASES = new Set(["done", "failed", "paused"]);
 const PERSON_MADE_CHANGES = new Set(["install", "target", "takeover", "library", "child-skill", "security-review", "prompt-entry"]);
 const SEARCH_PACK_LIMIT = 8;
-const SEARCH_SKILL_LIMIT = 12;
+const SEARCH_SKILL_LIMIT = 30;
 
 /* =============================================================
    Root App
@@ -249,7 +249,6 @@ export function App() {
   const [startupVerified, setStartupVerified] = useState(() => !hasTauriRuntime());
   const [runtimeHydrated, setRuntimeHydrated] = useState(() => !hasTauriRuntime());
   const [indexRefreshing, setIndexRefreshing] = useState(false);
-  const [popularityRefreshing, setPopularityRefreshing] = useState(false);
   const [agentsRefreshing, setAgentsRefreshing] = useState(false);
   const [importInFlight, setImportInFlight] = useState(false);
   const [busyAction, setBusyAction] = useState("");
@@ -260,11 +259,14 @@ export function App() {
   const [libraryFolderId, setLibraryFolderId] = useState("all");
   const [promptPaletteOpen, setPromptPaletteOpen] = useState(false);
   const [importSheet, setImportSheet] = useState<{ text: string; autoProbe: boolean; nonce: number } | null>(null);
-  const [detail, setDetail] = useState<{ key: string; tab: DrawerTab; nonce: number } | null>(null);
+  const [detail, setDetail] = useState<{ key: string; tab: DrawerTab; part?: string; nonce: number } | null>(null);
+  const [skillUsage, setSkillUsage] = useState<SkillUsage | null>(null);
   const [reviewSourceId, setReviewSourceId] = useState("");
   const [securityReviews, setSecurityReviews] = useState<SecurityReviewItem[]>([]);
-  const [reviewCenterOpen, setReviewCenterOpen] = useState(false);
+  /** The safety check results; `focusId` is the pack whose row opened them. */
+  const [reviewCenter, setReviewCenter] = useState<{ focusId: string } | null>(null);
   const [problemsOpen, setProblemsOpen] = useState(false);
+  const [libraryKey, setLibraryKey] = useState(0);
   const [settingsFocus, setSettingsFocus] = useState("");
   const [onboardingDeferred, setOnboardingDeferred] = useState(false);
   const [mcpCount, setMcpCount] = useState<number | null>(null);
@@ -294,7 +296,7 @@ export function App() {
   const runtimeMutationGenerationRef = useRef(0);
   const mutationBusyRef = useRef(true);
   const indexRefreshInFlightRef = useRef<Promise<LegacySnapshot | null> | null>(null);
-  const popularityRefreshInFlightRef = useRef<Promise<SourcePopularityRefreshResult | null> | null>(null);
+  const popularityRefreshInFlightRef = useRef(false);
   const syncInFlightRef = useRef<Promise<LegacySnapshot | null> | null>(null);
   const deliveryRefreshTimerRef = useRef<number | null>(null);
   const snapshotRef = useRef<LegacySnapshot | null>(null);
@@ -304,7 +306,7 @@ export function App() {
   const runtimeAvailable = hasTauriRuntime();
   // Delivery and target actions never use this (I-4): it only covers the initial load,
   // index/popularity refreshes, the 更新 run and an import that is downloading or installing.
-  const mutationBusy = loading || indexRefreshing || popularityRefreshing || Boolean(operation) || importInFlight;
+  const mutationBusy = loading || indexRefreshing || Boolean(operation) || importInFlight;
   mutationBusyRef.current = mutationBusy;
   const importInFlightRef = useRef(false);
   importInFlightRef.current = importInFlight;
@@ -315,13 +317,21 @@ export function App() {
     if (snapshot) runtimeMutationGenerationRef.current += 1;
   }, [snapshot]);
 
-  /** The library as every page sees it: the lean snapshot plus the one delivery state. */
-  const library = useMemo<LegacySnapshot | null>(
-    () => (snapshot ? { ...snapshot, skillDelivery: delivery ?? undefined } : null),
-    [snapshot, delivery]
+  /** The library as every page sees it: the lean snapshot, the one delivery state and the versions that wait for a look. */
+  const library = useMemo(
+    () => (snapshot ? {
+      ...snapshot,
+      skillDelivery: delivery ?? undefined,
+      heldVersions: new Map(securityReviews.filter(item => item.pendingUpdate).map(item => [item.sourceId, item.pendingKind]))
+    } : null),
+    [snapshot, delivery, securityReviews]
   );
   const rows = useMemo(() => buildLibraryRows(library), [library]);
   const counts = useMemo(() => countSkills(library), [library]);
+  // One number on every page: the packs the library lists under 有问题, and trouble a whole tool has.
+  const problemCount = counts.problemRows + (delivery?.problems ?? []).filter(problem => !problem.unitId).length;
+  // What the sync reports itself (conflict, error, orphan) has its own rows in the list of problems.
+  const attention = useMemo(() => rows.filter(row => ["review", "manifest", "source"].includes(rowProblem(row))).length, [rows]);
 
   const summary = useMemo<LegacySummary>(
     () => {
@@ -339,7 +349,8 @@ export function App() {
     [snapshot?.summary, counts]
   );
 
-  function changeLang(nextLang: Lang) {
+  async function changeLang(nextLang: Lang) {
+    await loadSkillSummaries(nextLang);
     setLang(nextLang);
     setLangState(nextLang);
     showUiToast(t("lang.toast"), "ok");
@@ -393,6 +404,8 @@ export function App() {
     const normalized = normalizeSkillHubError(error);
     if (normalized.code === "CANCELLED") return;
     setBanner({ error: normalized, scope });
+    // An open drawer, sheet or dialog covers the banner; the toast is above all of them.
+    toastMessage(skillHubErrorText(normalized, t), "error");
   }
 
   function clearBanner(scope: BannerScope) {
@@ -405,6 +418,8 @@ export function App() {
     if (key !== "settings") setSettingsFocus("");
     setActive(key);
     setProblemsOpen(false);
+    // 去恢复 in the drawer: the page it opens must not stay hidden behind the drawer.
+    setDetail(null);
   }
 
   function openSettings(section = "") {
@@ -412,7 +427,12 @@ export function App() {
     navigate("settings");
   }
 
-  function openLibrary(folderId = "all") {
+  /** `view`: the filter to start with; without it the list is as it was left. */
+  function openLibrary(folderId = "all", view?: Partial<typeof libraryView>) {
+    if (view) {
+      Object.assign(libraryView, view);
+      setLibraryKey(key => key + 1);
+    }
     setLibraryFolderId(folderId || "unfiled");
     navigate("library");
   }
@@ -425,12 +445,13 @@ export function App() {
     setImportSheet({ text, autoProbe, nonce: Date.now() });
   }
 
-  function openDetail(key: string, tab: DrawerTab = "overview") {
-    setDetail({ key, tab, nonce: Date.now() });
+  /** `part`: the folder name of the skill, or the id of the prompt, to show first. */
+  function openDetail(key: string, tab: DrawerTab = "overview", part?: string) {
+    setDetail({ key, tab, part, nonce: Date.now() });
   }
 
   function mutationBlockedBySync(notify = true, markMutation = true) {
-    if (!syncInFlightRef.current && !indexRefreshInFlightRef.current && !popularityRefreshInFlightRef.current && !importInFlight) {
+    if (!syncInFlightRef.current && !indexRefreshInFlightRef.current && !importInFlight) {
       if (markMutation) runtimeMutationGenerationRef.current += 1;
       return false;
     }
@@ -695,6 +716,8 @@ export function App() {
   function applySnapshot(nextSnapshot: LegacySnapshot, background = false) {
     const { skillDelivery, ...lean } = nextSnapshot;
     if (skillDelivery) setDelivery(skillDelivery);
+    for (const source of lean.sources) source.categoryId = categoryIdOf(source.categoryId);
+    for (const skill of lean.skills) skill.category = categoryIdOf(skill.category);
     if (background) startTransition(() => setSnapshot(lean as LegacySnapshot));
     else setSnapshot(lean as LegacySnapshot);
   }
@@ -767,7 +790,7 @@ export function App() {
       // go looking for it (the owner's decision of 2026-11-03); the entry stays on the page.
       if (items.some(item => item.inGrace && item.status === "review") && !firstScanListShown()) {
         rememberFirstScanListShown();
-        setReviewCenterOpen(true);
+        setReviewCenter({ focusId: "" });
       }
     } catch (error) {
       console.warn("Security reviews are unavailable.", messageFromError(error));
@@ -869,8 +892,10 @@ export function App() {
       const result = await skillApi.setSkillTargetsBatch(changes);
       mergeTargets(result.targets);
       if (result.rejected.length > 0) showError(result.rejected[0].error, "delivery");
-      else clearBanner("delivery");
-      toastMessage(t("v33.batchDone", { n: result.changed }), "ok");
+      else {
+        clearBanner("delivery");
+        toastMessage(t("v33.batchDone", { n: result.changed }), "ok");
+      }
       return result;
     } catch (error) {
       showError(error, "delivery");
@@ -980,9 +1005,9 @@ export function App() {
         : current);
       mergeUnit(result.unit);
       return true;
-    } catch {
-      // The switch reverts on its own (it shows only stored state); the toast offers the retry.
-      toastMessage(t("v33.childSaveFailed"), "error");
+    } catch (error) {
+      // The switch reverts on its own: it shows only stored state.
+      showError(error, "delivery");
       return false;
     } finally {
       setChildBusy(current => {
@@ -993,9 +1018,10 @@ export function App() {
     }
   }
 
-  async function setSourceLibraryEnabled(source: SourceCard, enabled: boolean, confirmed: boolean): Promise<boolean> {
+  /** `reviewToken` names the findings the user said yes to; without it a pack waiting for a look opens the dialog. */
+  async function setSourceLibraryEnabled(source: SourceCard, enabled: boolean, reviewToken = ""): Promise<boolean> {
     try {
-      const result = await skillApi.setSourceLibraryEnabled(source.id, enabled, confirmed);
+      const result = await skillApi.setSourceLibraryEnabled(source.id, enabled, reviewToken);
       setSnapshot(current => current
         ? { ...current, sources: current.sources.map(item => (item.id === result.source.id ? { ...item, ...result.source } : item)) }
         : current);
@@ -1052,7 +1078,7 @@ export function App() {
         });
         applySnapshot(tagged);
       } catch (error) {
-        toastMessage(t("v33.tagsNotSaved", { reason: normalizeSkillHubError(error).message }), "error");
+        toastMessage(t("v33.tagsNotSaved", { reason: messageFromError(error) }), "error");
         return "partial";
       }
       clearBanner("other");
@@ -1060,7 +1086,6 @@ export function App() {
       return "saved";
     } catch (error) {
       showError(error, "other");
-      toastMessage(t("toast.saveFailed"), "error");
       return "failed";
     } finally {
       setBusyAction("");
@@ -1097,7 +1122,6 @@ export function App() {
       return true;
     } catch (error) {
       showError(error, "other");
-      toastMessage(t("toast.skillRatingFailed"), "error");
       return false;
     }
   }
@@ -1126,7 +1150,6 @@ export function App() {
       return true;
     } catch (error) {
       showError(error, "other");
-      toastMessage(t("governance.toastFailed"), "error");
       return false;
     } finally {
       setBusyAction("");
@@ -1155,7 +1178,6 @@ export function App() {
       return true;
     } catch (error) {
       showError(error, "other");
-      toastMessage(t("governance.toastFailed"), "error");
       return false;
     } finally {
       setBusyAction("");
@@ -1200,7 +1222,6 @@ export function App() {
     } catch (error) {
       await refreshSecurityReviews();
       showError(error, "other");
-      toastMessage(t("governance.toastFailed"), "error");
       return false;
     } finally {
       setBusyAction("");
@@ -1230,7 +1251,6 @@ export function App() {
         sourceType: draft.sourceType,
         category: draft.category,
         note: draft.note,
-        enabled: source.enabled,
         tags: parseTagInput(draft.tags)
       });
       if (result.snapshot) applySnapshot(result.snapshot, true);
@@ -1248,7 +1268,6 @@ export function App() {
       return "saved";
     } catch (error) {
       showError(error, "other");
-      toastMessage(t("toast.sourceSaveFailed"), "error");
       return "failed";
     } finally {
       setBusyAction("");
@@ -1284,7 +1303,6 @@ export function App() {
       return "deleted";
     } catch (error) {
       showError(error, "other");
-      toastMessage(t("toast.sourceDeleteFailed"), "error");
       return "failed";
     } finally {
       setBusyAction("");
@@ -1306,7 +1324,6 @@ export function App() {
       toastMessage(t("adv.toastRunnerDone"), "ok");
     } catch (error) {
       showError(error, "other");
-      toastMessage(t("adv.toastRunnerFailed"), "error");
     } finally {
       setBusyAction("");
     }
@@ -1335,51 +1352,17 @@ export function App() {
     }
   }
 
-  async function refreshSourcePopularity(
-    options: { quiet?: boolean; background?: boolean } = {}
-  ): Promise<SourcePopularityRefreshResult | null> {
-    if (popularityRefreshInFlightRef.current) return popularityRefreshInFlightRef.current;
-    if (mutationBlockedBySync(!options.quiet, false)) return null;
-    const task = runSourcePopularityRefresh(options);
-    popularityRefreshInFlightRef.current = task;
-    setPopularityRefreshing(true);
+  /** Star counts are decoration: they refresh behind the user's back, so they lock nothing and report nothing. */
+  async function refreshSourcePopularity() {
+    if (!runtimeAvailable || popularityRefreshInFlightRef.current) return;
+    popularityRefreshInFlightRef.current = true;
     try {
-      return await task;
-    } finally {
-      if (popularityRefreshInFlightRef.current === task) popularityRefreshInFlightRef.current = null;
-      setPopularityRefreshing(false);
-    }
-  }
-
-  async function runSourcePopularityRefresh(
-    options: { quiet?: boolean; background?: boolean }
-  ): Promise<SourcePopularityRefreshResult | null> {
-    if (!runtimeAvailable) {
-      const previewSnapshot = snapshotRef.current;
-      if (!options.quiet) toastMessage(t("pop.previewToast"), "info");
-      return previewSnapshot
-        ? { sourcePopularity: previewSnapshot.sourcePopularity, summary: summarizeSourcePopularity(previewSnapshot) }
-        : null;
-    }
-    try {
-      const result = await invoke<SourcePopularityRefreshResult>("refresh_source_popularity");
-      const applyPopularity = () => setSnapshot(current => current
-        ? { ...current, sourcePopularity: result.sourcePopularity }
-        : current);
-      if (options.background) startTransition(applyPopularity);
-      else applyPopularity();
-      clearBanner("index");
-      if (!options.quiet) {
-        const summaryText = sourcePopularityRefreshMessage(result.summary);
-        toastMessage(summaryText, "ok");
-      }
-      return result;
+      const result = await invoke<{ sourcePopularity: SourcePopularityCard[] }>("refresh_source_popularity");
+      startTransition(() => setSnapshot(current => current ? { ...current, sourcePopularity: result.sourcePopularity } : current));
     } catch (error) {
-      if (!options.quiet) {
-        showError(error, "index");
-        toastMessage(t("pop.toastFailed"), "error");
-      }
-      return null;
+      console.warn("Star counts were not refreshed.", messageFromError(error));
+    } finally {
+      popularityRefreshInFlightRef.current = false;
     }
   }
 
@@ -1405,7 +1388,6 @@ export function App() {
       return result;
     } catch (error) {
       showError(error, "index");
-      toastMessage(t("metadata.failedToast"), "error");
       return null;
     } finally {
       setMetadataAnalyzing(false);
@@ -1465,7 +1447,7 @@ export function App() {
     } finally {
       if (syncInFlightRef.current === task) syncInFlightRef.current = null;
       if (refreshed && runtimeAvailable && options.refreshPopularity !== false) {
-        void refreshSourcePopularity({ background: true });
+        void refreshSourcePopularity();
       }
     }
   }
@@ -1478,7 +1460,6 @@ export function App() {
       let refreshed = await loadSnapshot("refresh", { background: true, quiet: true, continueRun });
       if (!refreshed) {
         setSourceCheckFailed(true);
-        toastMessage(t("toast.syncFailed"), "error");
         return null;
       }
       if (!runtimeAvailable) return refreshed;
@@ -1584,7 +1565,6 @@ export function App() {
       return true;
     } catch (error) {
       showError(error, "other");
-      toastMessage(t("toast.sourceRatingFailed"), "error");
       return false;
     }
   }
@@ -1639,6 +1619,10 @@ export function App() {
       if (ok) void getMcpSummary().then(value => setMcpCount(value?.servers ?? null));
     }
     if (result.adopt?.snapshotStale) void reloadLibraryQuietly();
+    if (result.adopt) {
+      const { adopted, failed, libraryOnly } = result.adopt;
+      toastMessage(t("v33.adoptResult", { a: adopted, b: libraryOnly, c: failed }), failed > 0 ? "warn" : "ok");
+    }
     scheduleDeliveryRefresh(80);
     navigate("dashboard");
   }
@@ -1850,6 +1834,7 @@ export function App() {
         return;
       }
       openImport(path, true);
+      if (event.paths.length > 1) toastMessage(t("v33.dropOnlyFirst", { name: path.split(/[\\/]/).pop() || path }), "warn");
     }).then(unlisten => {
       if (disposed) unlisten();
       else stop = unlisten;
@@ -1982,7 +1967,7 @@ export function App() {
   }, [lang]);
 
   useEffect(() => {
-    document.scrollingElement?.scrollTo({ top: 0, left: 0, behavior: "auto" });
+    document.scrollingElement?.scrollTo({ top: active === "library" ? libraryView.scroll : 0, left: 0, behavior: "auto" });
     if (active !== "dashboard") setDashboardImmersive(false);
   }, [active, agentDetailId]);
 
@@ -2006,58 +1991,59 @@ export function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const timer = window.setTimeout(() => setToast(null), 3200);
+    // A reason takes longer to read than "saved".
+    const timer = window.setTimeout(() => setToast(null), toast.tone === "error" ? 7000 : 3200);
     return () => window.clearTimeout(timer);
   }, [toast]);
 
+  // Read again on each visit: using a skill in Claude Code changes it.
+  const usageShown = active === "library" || Boolean(detail);
   useEffect(() => {
-    if (!toast) return;
-    const notification = document.querySelector<HTMLElement>(".toast");
-    const footers = [...document.querySelectorAll<HTMLElement>(".atlas-event-tape")];
-    const placeToast = () => {
-      const occupied = footers.filter(element => element.getClientRects().length > 0)
-        .map(element => Math.max(0, window.innerHeight - element.getBoundingClientRect().top));
-      notification?.style.setProperty("--toast-bottom", `${Math.max(88, ...occupied.map(height => height + 20))}px`);
-    };
-    const observer = new ResizeObserver(placeToast);
-    footers.forEach(element => observer.observe(element));
-    window.addEventListener("resize", placeToast);
-    placeToast();
-    return () => { observer.disconnect(); window.removeEventListener("resize", placeToast); };
-  }, [toast, active, theme, textScale, dashboardImmersive]);
+    if (usageShown) void skillApi.readSkillUsage().then(setSkillUsage, () => setSkillUsage(null));
+  }, [usageShown]);
 
   /* ---- global search: one result list, opening a drawer (I-6, bug #38) ---- */
 
   const skillCommandSearch = queryLooksLikeSkillCommand(globalSearch);
+  const searching = Boolean(globalSearch.trim());
+  const searchIndex = useMemo(() => searching
+    ? rows.map(row => ({
+        row,
+        text: row.source && sourceSearchText(row.source),
+        skills: row.skills.map(skill => ({ skill, text: skillSearchText(skill) }))
+      }))
+    : [], [searching, rows, lang]);
   const searchResults = useMemo(() => {
     const query = globalSearch.trim();
-    if (!query) return { packs: [] as SearchPackResult[], skills: [] as SearchSkillResult[] };
-    const packs: Array<SearchPackResult & { score: number }> = [];
-    const skills: Array<SearchSkillResult & { score: number }> = [];
-    for (const row of rows) {
-      if (!skillCommandSearch && row.source && sourceMatchesSearch(row.source, query)) {
+    const packs: Array<SearchPackResult & { rank: number }> = [];
+    const skills: Array<SearchSkillResult & { rank: number }> = [];
+    for (const { row, text, skills: children } of searchIndex) {
+      const packRank = text && !skillCommandSearch ? searchRank(query, text) : 0;
+      if (row.source && packRank > 0) {
         packs.push({
           key: row.key,
           name: row.source.name,
-          kind: row.kind,
+          description: rowNote(row) || rowSummary(row),
           meta: row.kind === "prompt" ? t("v33.promptKind") : t("v33.skillsInPack", { n: row.skills.length }),
-          score: sourceSearchScore(row.source, query)
+          rank: packRank
         });
       }
-      for (const skill of row.skills) {
-        if (!skillMatchesSearch(skill, query)) continue;
-        skills.push({
-          key: row.key,
-          skill,
-          meta: row.source ? row.source.name : displayCategoryName(skill.category),
-          score: skillSearchScore(skill, query)
-        });
+      for (const { skill, text: skillText } of children) {
+        const rank = searchRank(query, skillText);
+        if (rank > 0) {
+          skills.push({ key: row.key, skill, meta: row.source ? row.source.name : displayCategoryName(skill.category), rank });
+        }
       }
     }
-    packs.sort((a, b) => b.score - a.score);
-    skills.sort((a, b) => b.score - a.score);
-    return { packs: packs.slice(0, SEARCH_PACK_LIMIT), skills: skills.slice(0, SEARCH_SKILL_LIMIT) };
-  }, [globalSearch, skillCommandSearch, rows, lang]);
+    packs.sort((a, b) => b.rank - a.rank);
+    skills.sort((a, b) => b.rank - a.rank);
+    return {
+      packs: packs.slice(0, SEARCH_PACK_LIMIT),
+      packCount: packs.length,
+      skills: skills.slice(0, SEARCH_SKILL_LIMIT),
+      skillCount: skills.length
+    };
+  }, [globalSearch, skillCommandSearch, searchIndex]);
 
   const operationProgress = operation ? Math.max(1, Math.min(100, Math.round(operation.percent))) : 0;
   const updateFeedback = useMemo(() => sourceCheckFailed
@@ -2066,7 +2052,7 @@ export function App() {
   [sourceCheckFailed, snapshot?.lastSyncSummary?.updateRun, snapshot?.sources, lang]);
   const atlasMode = isAtlasTheme(resolvedTheme);
   const atlasVisual = atlasThemeVisual(resolvedTheme);
-  const indicator = useMemo(() => topSyncIndicator(delivery), [delivery]);
+  const indicator = useMemo(() => topSyncIndicator(delivery, problemCount), [delivery, problemCount]);
   const onboardingPending = delivery?.onboarding === "pending";
   const showOnboarding = onboardingPending && active === "dashboard" && !onboardingDeferred;
   const isMac = typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent);
@@ -2116,8 +2102,13 @@ export function App() {
                   setGlobalSearch("");
                   event.currentTarget.blur();
                 } else if (event.key === "Enter") {
-                  const first = searchResults.packs[0]?.key ?? searchResults.skills[0]?.key;
-                  if (first) openDetail(first);
+                  const pack = searchResults.packs[0];
+                  const skill = searchResults.skills[0];
+                  if (skill && (!pack || skill.rank > pack.rank)) openDetail(skill.key, "overview", skill.skill.folderName);
+                  else if (pack) openDetail(pack.key);
+                } else if (event.key === "ArrowDown") {
+                  event.preventDefault();
+                  document.querySelector<HTMLElement>('[data-testid="search-result"]')?.focus();
                 }
               }}
               placeholder={t("v33.searchPlaceholder")}
@@ -2137,7 +2128,7 @@ export function App() {
               title={t("prompt.palette.button")}
               type="button"
             >
-              <Icon name="copy" />
+              <Icon name="prompt" />
             </button>
             <button
               aria-label={t("project.openGithub")}
@@ -2176,8 +2167,15 @@ export function App() {
               {problemsOpen && (
                 <ProblemsPopover
                   agents={delivery?.agents ?? []}
+                  attention={attention}
+                  total={problemCount}
+                  busy={indicator.tone === "busy"}
                   onAction={(action, problem) => runErrorAction(action, problem)}
                   onClose={closeProblems}
+                  onOpenAttention={() => {
+                    setProblemsOpen(false);
+                    openLibrary("all", { filter: "problem", tool: "" });
+                  }}
                   onRemoveEntry={problem => {
                     setProblemsOpen(false);
                     if (problem.unitId && problem.agentId) void setTarget(problem.unitId, problem.agentId, false);
@@ -2200,10 +2198,13 @@ export function App() {
           {globalSearch.trim() && (
             <GlobalSearchResults
               onClear={() => setGlobalSearch("")}
-              onCopySkill={skill => void copySkillPrompt(skill, recordUsage)}
-              onOpen={key => openDetail(key)}
+              onCopySkill={skill => void copyTextToClipboard(skillInvocationName(skill), t("v33.copiedName", { name: skillInvocationName(skill) }))}
+              onLeave={() => searchInputRef.current?.focus()}
+              onOpen={(key, skill) => openDetail(key, "overview", skill?.folderName)}
+              packCount={searchResults.packCount}
               packs={searchResults.packs}
               query={globalSearch}
+              skillCount={searchResults.skillCount}
               skills={searchResults.skills}
             />
           )}
@@ -2234,7 +2235,14 @@ export function App() {
 
           {showUpdateResults && snapshot?.lastSyncSummary?.updateRun && (
             <div className="update-results-popover">
-              <button className="ghost-action small" type="button" onClick={() => setShowUpdateResults(false)}>{t("common.close")}</button>
+              <div className="update-results-actions">
+                {securityReviews.length > 0 && (
+                  <button className="ghost-action small" type="button" onClick={() => { setShowUpdateResults(false); setReviewCenter({ focusId: "" }); }}>
+                    <Icon name="shield" /> {t("sec.entry", { count: securityReviews.length })}
+                  </button>
+                )}
+                <button className="ghost-action small" type="button" onClick={() => setShowUpdateResults(false)}>{t("common.close")}</button>
+              </div>
               <Suspense fallback={<DeferredSurface label={rt("run.title")} />}>
                 <SourceUpdatePanel run={snapshot.lastSyncSummary.updateRun} busy={mutationBusy} initiallyExpanded />
               </Suspense>
@@ -2259,6 +2267,7 @@ export function App() {
             )}
             {active === "dashboard" && !showOnboarding && (
               <Dashboard
+                problems={problemCount}
                 counts={counts}
                 delivery={delivery}
                 dismissedAgentIds={dismissedAgentCards}
@@ -2294,11 +2303,9 @@ export function App() {
                   if (row) openDetail(row.key);
                 }}
                 onOpenSource={source => openDetail(source.id)}
-                onRefreshPopularity={() => void refreshSourcePopularity()}
                 onCopySkill={skill => void copySkillPrompt(skill, recordUsage)}
                 onTakeover={agent => void confirmDiscoveredTakeover(agent)}
                 onToggleImmersive={() => setDashboardImmersive(value => !value)}
-                popularityRefreshing={popularityRefreshing}
                 sceneSuspended={backgrounded}
                 snapshot={snapshot}
                 summary={summary}
@@ -2308,6 +2315,7 @@ export function App() {
             {active === "library" && (
               <Library
                 agents={delivery?.agents ?? []}
+                key={libraryKey}
                 busyAction={busyAction}
                 childBusy={childBusy}
                 counts={counts}
@@ -2345,11 +2353,11 @@ export function App() {
                 onUpdateFolder={(folderId, name, note, color) => runSkillFolderCommand(
                   "update_skill_folder", { folderId, name, note, color }, t("folders.updated")
                 )}
-                onOpenReviews={() => setReviewCenterOpen(true)}
+                onOpenReviews={(focusId = "") => setReviewCenter({ focusId })}
                 paused={delivery?.paused ?? false}
                 reviewCount={securityReviews.length}
-                pendingUpdates={Object.fromEntries(securityReviews.filter(item => item.pendingUpdate).map(item => [item.sourceId, item.pendingKind]))}
                 rows={rows}
+                usage={skillUsage}
               />
             )}
             {active === "agents" && (
@@ -2363,6 +2371,7 @@ export function App() {
                 onOpenLibraryRow={key => openDetail(key)}
                 onOpenMcp={() => navigate("connections")}
                 onProblemAction={(action, problem) => runErrorAction(action, problem)}
+                onShowUnsynced={agentId => openLibrary("all", { filter: "unsynced", tool: agentId })}
                 onRemoveLeftovers={agentId => void setTargetsBatch((delivery?.targets ?? [])
                   .filter(target => target.agentId === agentId && target.status === "orphan")
                   .map(target => ({ unitId: target.unitId, agentId: target.agentId, enabled: false })))}
@@ -2371,6 +2380,7 @@ export function App() {
                 refreshing={agentsRefreshing}
                 runtimeAvailable={runtimeAvailable}
                 snapshot={snapshot}
+                unsyncedPacks={agentId => rows.filter(row => rowFilterState(row, agentId).unsynced).length}
               />
             )}
             {active === "connections" && (
@@ -2421,19 +2431,11 @@ export function App() {
             )}
           </Suspense>
         </div>
-
-        <footer className="atlas-event-tape" aria-label={t("atlas.eventTape")}>
-          <span><i /> {t("atlas.liveIndex")}</span>
-          <span>{t("v33.tapeSkills")} <strong data-testid="tape-skill-count">{counts.skills.toLocaleString()}</strong></span>
-          {/* Same pack number as the library header ("N 个技能 · M 个技能包"); 资料 are not packs. */}
-          <span>{t("v33.tapePacks")} <strong data-testid="tape-pack-count">{counts.packs.toLocaleString()}</strong></span>
-          <span className="atlas-event-mode">{runtimeAvailable ? t("atlas.desktopMode") : t("atlas.previewMode")}</span>
-        </footer>
       </section>
 
       <Suspense fallback={null}>
         {promptPaletteOpen && (
-          <PromptPalette onClose={() => setPromptPaletteOpen(false)} onOpenSource={sourceId => openDetail(sourceId)} />
+          <PromptPalette onClose={() => setPromptPaletteOpen(false)} onOpenSource={(sourceId, itemId) => openDetail(sourceId, "overview", itemId)} />
         )}
         {importSheet && (
           <ImportSheet
@@ -2470,6 +2472,7 @@ export function App() {
             childBusy={childBusy}
             folders={snapshot?.skillFolders ?? []}
             governance={detailRow.source ? snapshot?.sourceGovernance.find(item => item.sourceId === detailRow.source?.id) ?? null : null}
+            initialPart={detail.part}
             initialTab={detail.tab}
             key={`${detail.key}:${detail.nonce}`}
             onClose={() => setDetail(null)}
@@ -2493,32 +2496,33 @@ export function App() {
             paused={delivery?.paused ?? false}
             popularity={detailRow.source ? snapshot?.sourcePopularity.find(item => item.sourceId === detailRow.source?.id) ?? null : null}
             row={detailRow}
-            signals={detailRow.source ? snapshot?.sourceQualitySignals.find(item => item.sourceId === detailRow.source?.id) ?? null : null}
+            usage={skillUsage}
           />
         )}
         {reviewSource && (
           <ReviewSecurityDialog
             onClose={() => setReviewSourceId("")}
-            onConfirm={async () => {
-              const ok = await setSourceLibraryEnabled(reviewSource, true, true);
+            onConfirm={async reviewToken => {
+              const ok = await setSourceLibraryEnabled(reviewSource, true, reviewToken);
               if (ok) {
                 setReviewSourceId("");
                 toastMessage(t("v33.reviewEnabled", { name: reviewSource.name }), "ok");
                 void refreshSecurityReviews();
               }
+              return ok;
             }}
-            signals={snapshot?.sourceQualitySignals.find(item => item.sourceId === reviewSource.id) ?? null}
             source={reviewSource}
           />
         )}
-        {reviewCenterOpen && (
+        {reviewCenter && (
           <SecurityReviewCenter
-            initial={securityReviews}
+            focusId={reviewCenter.focusId}
+            items={securityReviews}
             onChanged={items => {
               setSecurityReviews(items);
               scheduleDeliveryRefresh(400);
             }}
-            onClose={() => setReviewCenterOpen(false)}
+            onClose={() => setReviewCenter(null)}
           />
         )}
       </Suspense>
@@ -2773,94 +2777,6 @@ function clearStoredUpdateDiagnostic() {
   }
 }
 
-function searchScore(query: string, priorityValues: string[], values: Array<string | string[] | undefined>) {
-  const normalizedQuery = normalizeSearch(query);
-  const compactQuery = compactSearch(query);
-  if (!normalizedQuery && !compactQuery) return 0;
-  let score = 0;
-  for (const value of priorityValues) {
-    const normalized = normalizeSearch(value);
-    const compact = compactSearch(value);
-    if (normalized && normalized === normalizedQuery) score = Math.max(score, 120);
-    if (compact && compact === compactQuery) score = Math.max(score, 118);
-    if (normalized && normalized.startsWith(normalizedQuery)) score = Math.max(score, 96);
-    if (compact && compact.startsWith(compactQuery)) score = Math.max(score, 92);
-    if (normalized && normalized.includes(normalizedQuery)) score = Math.max(score, 72);
-    if (compact && compact.includes(compactQuery)) score = Math.max(score, 68);
-  }
-  const joined = values.flatMap(value => (Array.isArray(value) ? value : [value ?? ""])).join(" ");
-  if (normalizeSearch(joined).includes(normalizedQuery)) score = Math.max(score, 42);
-  if (compactQuery && compactSearch(joined).includes(compactQuery)) score = Math.max(score, 40);
-  return score;
-}
-
-function skillSearchScore(skill: SkillCard, query: string) {
-  return searchScore(query, [skill.name, skill.folderName], [
-    skill.name,
-    skill.folderName,
-    skill.category,
-    skill.description,
-    skill.source,
-    skill.tags
-  ]);
-}
-
-function sourceSearchScore(source: SourceCard, query: string) {
-  return searchScore(query, [source.name, source.url ?? "", source.localPath ?? ""], [
-    source.name,
-    source.categoryId,
-    source.note,
-    source.url,
-    source.localPath,
-    source.tags
-  ]);
-}
-
-function sourcePopularityIsDeferred(status: string, error = "") {
-  const text = `${status} ${error}`.toLowerCase();
-  return (
-    status === "deferred" ||
-    status === "stale" ||
-    status === "rate-limited" ||
-    text.includes("status 403") ||
-    text.includes("status 429") ||
-    text.includes("rate limit") ||
-    text.includes("network") ||
-    text.includes("timed out")
-  );
-}
-
-function sourceIsGithub(source: SourceCard) {
-  const url = source.url?.trim() ?? "";
-  return /(^https?:\/\/github\.com\/|^git@github\.com:)/i.test(url);
-}
-
-type SourcePopularitySummary = { deferred: number; failed: number; fresh: number; githubTotal: number; missing: number };
-
-function summarizeSourcePopularity(snapshot: LegacySnapshot): SourcePopularitySummary {
-  const popularityBySourceId = new Map(snapshot.sourcePopularity.map(item => [item.sourceId, item]));
-  const summary: SourcePopularitySummary = { deferred: 0, failed: 0, fresh: 0, githubTotal: 0, missing: 0 };
-  for (const source of snapshot.sources) {
-    if (!sourceIsGithub(source)) continue;
-    summary.githubTotal += 1;
-    const popularity = popularityBySourceId.get(source.id);
-    if (!popularity || popularity.cacheStatus === "missing") summary.missing += 1;
-    else if (popularity.cacheStatus === "fresh") summary.fresh += 1;
-    else if (sourcePopularityIsDeferred(popularity.cacheStatus, popularity.error)) summary.deferred += 1;
-    else if (popularity.cacheStatus === "error") summary.failed += 1;
-    else summary.deferred += 1;
-  }
-  return summary;
-}
-
-function sourcePopularityRefreshMessage(summary: SourcePopularitySummary) {
-  if (summary.githubTotal === 0) return t("pop.refreshNone");
-  const parts: string[] = [t("pop.refreshUpdated", { n: summary.fresh })];
-  if (summary.deferred > 0) parts.push(t("pop.refreshDeferred", { n: summary.deferred }));
-  if (summary.missing > 0) parts.push(t("pop.refreshMissing", { n: summary.missing }));
-  if (summary.failed > 0) parts.push(t("pop.refreshFailed", { n: summary.failed }));
-  return parts.join("; ");
-}
 
 function waitFor(milliseconds: number): Promise<void> {
   return new Promise(resolve => window.setTimeout(resolve, milliseconds));

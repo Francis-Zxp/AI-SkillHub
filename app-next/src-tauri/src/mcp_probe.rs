@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -140,11 +141,12 @@ impl StdioSession {
                     return Err(format!("MCP 服务器在回应 {method} 之前退出了。"))
                 }
             };
-            // Non-JSON stdout lines (banners, logs) are ignored.
+            // Non-JSON stdout lines (banners, logs) are ignored, and so are
+            // JSON log lines: an answer always carries an id.
             let Ok(message) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            if message.get("method").is_some() {
+            if message.get("method").is_some() || message.get("id").is_none() {
                 continue;
             }
             return rpc_result(message, id, method);
@@ -294,6 +296,9 @@ pub(crate) struct McpTestPreview {
     url: Option<String>,
     runner: Option<RunnerView>,
     missing_secrets: Vec<String>,
+    /// The folder the command starts in, when one is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cwd: Option<String>,
     preview_token: String,
     timeout_seconds: u32,
 }
@@ -313,6 +318,9 @@ pub(crate) struct McpTestResult {
     server_version: Option<String>,
     message_code: String,
     message: String,
+    /// What the program or the service itself said, in its own words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
 }
 
 fn quote_arg(value: &str) -> String {
@@ -345,8 +353,63 @@ fn redact_home(text: &str, home: &Path) -> String {
     out
 }
 
-/// Replaces every known secret value (≥ 4 chars) and the profile path, then
-/// truncates to 240 chars (T5).
+/// Hides the account in every `scheme://user:password@host` of a line. The
+/// password may hold a comma, a bracket or a space, so the line is not split.
+fn hide_accounts(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(start) = rest.find("://") {
+        let (before, after) = rest.split_at(start + 3);
+        out.push_str(before);
+        let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+        rest = match after[..end].rfind('@') {
+            Some(at) if after[..at].contains(':') => {
+                out.push_str("••••");
+                &after[at..]
+            }
+            _ => after,
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Hides what looks like a credential although it is none of the stored
+/// ones: a key, `password=…`, `scheme://user:password@host`, `Bearer …`.
+fn hide_credentials(text: &str) -> String {
+    let text = text
+        .split_inclusive('\n')
+        .map(hide_accounts)
+        .collect::<String>();
+    let separator = |ch: char| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '"' | '\'' | ',' | ';' | '(' | ')' | '<' | '>' | '{' | '}'
+            )
+    };
+    let mut bearer = false;
+    text.split_inclusive(separator)
+        .map(|part| {
+            let word = part.trim_end_matches(separator);
+            let hide = (bearer && word.len() >= 8)
+                || crate::mcp_secrets::carries_credentials(word)
+                || crate::mcp_mutation::is_sensitive_assignment(word)
+                || word.split([':', '=', '/', '?', '&', '@']).any(|piece| {
+                    piece.len() >= 16 && crate::mcp_mutation::has_common_secret_prefix(piece)
+                });
+            bearer = word.eq_ignore_ascii_case("bearer") || (bearer && word.is_empty());
+            if hide {
+                format!("••••{}", &part[word.len()..])
+            } else {
+                part.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Replaces every known secret value (≥ 4 chars), other credentials and the
+/// profile path, then truncates to 240 chars (T5).
 pub(crate) fn redact_message(text: &str, secrets: &[String], home: &Path) -> String {
     let mut out = text.to_string();
     let mut sorted = secrets
@@ -357,7 +420,7 @@ pub(crate) fn redact_message(text: &str, secrets: &[String], home: &Path) -> Str
     for secret in sorted {
         out = out.replace(secret.as_str(), "••••");
     }
-    let out = redact_home(&out, home);
+    let out = redact_home(&hide_credentials(&out), home);
     let out = out
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
@@ -378,10 +441,15 @@ pub(crate) fn redact_message(text: &str, secrets: &[String], home: &Path) -> Str
 struct PlannedRun {
     preview: McpTestPreview,
     program: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+    /// The server's own variables. `PYTHONPATH` alone can lead to other code.
+    env: Vec<(String, String)>,
 }
 
 fn plan_run(ctx: &McpLibraryContext, target: &library::TestTarget) -> PlannedRun {
     let spec = &target.spec;
+    let mut env = Vec::new();
+    let mut dirs = Vec::new();
     let (kind, command_line, url, runner, program, missing) = match spec.transport {
         Transport::Stdio => {
             let command = spec.command.clone().unwrap_or_default();
@@ -392,19 +460,14 @@ fn plan_run(ctx: &McpLibraryContext, target: &library::TestTarget) -> PlannedRun
                 .collect::<Vec<_>>();
             let mut parts = vec![quote_arg(&redact_home(&command, &ctx.mutation.home_dir))];
             for (index, arg) in spec.args.iter().enumerate() {
-                let masked = arg.secret
-                    || crate::mcp_mutation::has_common_secret_prefix(&arg.value)
-                    || crate::mcp_mutation::is_sensitive_assignment(&arg.value)
-                    || (index > 0
-                        && crate::mcp_mutation::is_sensitive_argument_key(&all[index - 1])
-                        && !all[index - 1].contains('='));
+                let masked = arg.secret || library::looks_like_secret_arg(&all, index);
                 parts.push(if masked {
                     library::SECRET_MASK.to_string()
                 } else {
                     quote_arg(&redact_home(&arg.value, &ctx.mutation.home_dir))
                 });
             }
-            let dirs = effective_path_dirs(&*ctx.env);
+            dirs = effective_path_dirs(&*ctx.env);
             let resolved = resolve_runner(&command, &dirs, &path_extensions());
             let runner_name = crate::mcp_mutation::command_stem(&command);
             let runner = RunnerView {
@@ -418,7 +481,8 @@ fn plan_run(ctx: &McpLibraryContext, target: &library::TestTarget) -> PlannedRun
                     url: url.to_string(),
                 }),
             };
-            let (_, missing) = library::test_environment(ctx, spec);
+            let missing;
+            (env, missing) = library::test_environment(ctx, spec);
             (
                 "process",
                 Some(parts.join(" ")),
@@ -442,6 +506,12 @@ fn plan_run(ctx: &McpLibraryContext, target: &library::TestTarget) -> PlannedRun
             ("http", None, url, None, None, missing)
         }
     };
+    let cwd = spec
+        .cwd
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|cwd| cwd.is_dir());
+    let args = spec.args.iter().map(|arg| &arg.value).collect::<Vec<_>>();
     let preview_token = library::hmac_hex(
         &target.key,
         &[
@@ -450,6 +520,21 @@ fn plan_run(ctx: &McpLibraryContext, target: &library::TestTarget) -> PlannedRun
             target.spec_revision.to_string().as_bytes(),
             command_line.as_deref().unwrap_or_default().as_bytes(),
             url.as_deref().unwrap_or_default().as_bytes(),
+            // The program that is going to run: the same name can lead to
+            // another file later.
+            program
+                .as_ref()
+                .map(|path| path.to_string_lossy())
+                .unwrap_or_default()
+                .as_bytes(),
+            // `server.js` is another script in another folder, and a masked
+            // argument looks the same with another value. A launcher finds its
+            // helpers on PATH.
+            cwd.as_ref()
+                .map(|path| path.to_string_lossy())
+                .unwrap_or_default()
+                .as_bytes(),
+            &serde_json::to_vec(&(args, &env, &dirs)).unwrap_or_default(),
         ],
     );
     PlannedRun {
@@ -461,10 +546,15 @@ fn plan_run(ctx: &McpLibraryContext, target: &library::TestTarget) -> PlannedRun
             url,
             runner,
             missing_secrets: missing,
+            cwd: cwd
+                .as_ref()
+                .map(|path| crate::mcp_mutation::redact_home_path(path, &ctx.mutation.home_dir)),
             preview_token,
             timeout_seconds: TEST_TIMEOUT.as_secs() as u32,
         },
         program,
+        cwd,
+        env,
     }
 }
 
@@ -499,6 +589,7 @@ pub(crate) struct ProbeOutcome {
     pub status: &'static str,
     pub message_code: &'static str,
     pub message: String,
+    pub detail: Option<String>,
     pub tools_count: Option<u32>,
     pub server_name: Option<String>,
     pub server_version: Option<String>,
@@ -510,11 +601,47 @@ impl ProbeOutcome {
             status,
             message_code: code,
             message: message.into(),
+            detail: None,
             tools_count: None,
             server_name: None,
             server_version: None,
         }
     }
+
+    fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into()).filter(|detail| !detail.trim().is_empty());
+        self
+    }
+
+    /// An answer `rpc_result` refused: the server's own error, or no MCP.
+    fn refused_answer(message: String) -> Self {
+        match message.split_once(RPC_ERROR_MARK) {
+            Some((_, detail)) => {
+                let detail = detail.to_string();
+                Self::failure("failed", "server-error", message).with_detail(detail)
+            }
+            None => Self::failure("failed", "invalid-response", message),
+        }
+    }
+}
+
+const RPC_ERROR_MARK: &str = " 返回错误：";
+
+/// The line of a program's error output that says what went wrong: the last
+/// `…Error: …` (Node and Python print a stack or a version after it), npm's
+/// first line, else the last line.
+fn error_line(tail: &str) -> &str {
+    let lines = || tail.lines().map(str::trim).filter(|line| !line.is_empty());
+    let starts_with_npm = |line: &&str| {
+        line.get(..7)
+            .is_some_and(|head| head.eq_ignore_ascii_case("npm err"))
+    };
+    lines()
+        .rev()
+        .find(|line| line.to_ascii_lowercase().contains("error:"))
+        .or_else(|| lines().find(starts_with_npm))
+        .or_else(|| lines().next_back())
+        .unwrap_or_default()
 }
 
 fn rpc_result(mut reply: Value, id: u64, method: &str) -> Result<Value, String> {
@@ -524,7 +651,7 @@ fn rpc_result(mut reply: Value, id: u64, method: &str) -> Result<Value, String> 
     }
     if let Some(error) = reply.get("error") {
         return Err(format!(
-            "{method} 返回错误：{}",
+            "{method}{RPC_ERROR_MARK}{}",
             error["message"].as_str().unwrap_or("unknown")
         ));
     }
@@ -560,6 +687,7 @@ fn probe_success(initialized: &Value, count: u32) -> ProbeOutcome {
         status: "ok",
         message_code: "ok",
         message: format!("可用 · {count} 个工具"),
+        detail: None,
         tools_count: Some(count),
         server_name: field("/serverInfo/name"),
         server_version: field("/serverInfo/version"),
@@ -599,11 +727,7 @@ pub(crate) fn run_stdio_probe(
     };
     let classify = |error: String, session: &StdioSession| -> ProbeOutcome {
         let tail = session.stderr_tail();
-        let detail = tail
-            .lines()
-            .rev()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or_default();
+        let detail = error_line(&tail);
         if error.contains("限定时间") {
             ProbeOutcome::failure(
                 "timeout",
@@ -616,8 +740,9 @@ pub(crate) fn run_stdio_probe(
                 "exit-early",
                 format!("启动后很快退出了。{detail}"),
             )
+            .with_detail(detail)
         } else {
-            ProbeOutcome::failure("failed", "invalid-response", error)
+            ProbeOutcome::refused_answer(error)
         }
     };
     progress("initialize");
@@ -671,6 +796,21 @@ fn parse_rpc_body(body: &str, id: u64) -> Option<Value> {
         .find(|value| value["id"].as_u64() == Some(id))
 }
 
+/// This computer or the local network: never reached through a proxy.
+fn is_local_address(url: &str) -> bool {
+    let host = crate::mcp_paste::url_host(url).unwrap_or_default();
+    // `[fe80::1%25eth0]`: the part after `%` names a network card.
+    let address = host.trim_matches(['[', ']']).split('%').next();
+    let address = address.and_then(|text| text.parse::<IpAddr>().ok());
+    match address.map(|address| address.to_canonical()) {
+        Some(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Some(IpAddr::V6(ip)) => {
+            ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+        }
+        None => host == "localhost",
+    }
+}
+
 fn run_http_probe(
     url: &str,
     headers: &[(String, String)],
@@ -679,6 +819,7 @@ fn run_http_probe(
     progress: &dyn Fn(&str),
 ) -> ProbeOutcome {
     let agent = ureq::AgentBuilder::new()
+        .try_proxy_from_env(!is_local_address(url))
         .timeout(timeout)
         .redirects(0)
         .build();
@@ -704,12 +845,25 @@ fn run_http_probe(
                 request = request.set("Mcp-Session-Id", session);
             }
             let response = match request.send_string(&body.to_string()) {
+                Ok(response) if (300..400).contains(&response.status()) => {
+                    // Only where it leads: the rest may carry a key.
+                    let location = response
+                        .header("Location")
+                        .and_then(crate::mcp_paste::url_host)
+                        .unwrap_or_default();
+                    return Err(ProbeOutcome::failure(
+                        "failed",
+                        "http-redirect",
+                        "这个地址会跳转到别处。",
+                    )
+                    .with_detail(location));
+                }
                 Ok(response) => response,
                 Err(ureq::Error::Status(401 | 403, _)) => {
                     return Err(ProbeOutcome::failure(
-                        "needs-secret",
+                        "failed",
                         "http-401",
-                        "需要 API Key，或 API Key 不正确。",
+                        "API Key 不正确或没有权限。",
                     ))
                 }
                 Err(ureq::Error::Status(404, _)) => {
@@ -722,9 +876,10 @@ fn run_http_probe(
                 Err(ureq::Error::Status(code, _)) => {
                     return Err(ProbeOutcome::failure(
                         "failed",
-                        "invalid-response",
+                        "http-error",
                         format!("服务返回了 HTTP {code}。"),
-                    ))
+                    )
+                    .with_detail(format!("HTTP {code}")))
                 }
                 Err(ureq::Error::Transport(transport)) => {
                     let timed_out =
@@ -736,7 +891,7 @@ fn run_http_probe(
                             format!("超时（{} 秒）", timeout.as_secs()),
                         )
                     } else {
-                        ProbeOutcome::failure("failed", "exit-early", "无法连接这个地址。")
+                        ProbeOutcome::failure("failed", "unreachable", "无法连接这个地址。")
                     });
                 }
             };
@@ -761,7 +916,7 @@ fn run_http_probe(
             }
             .ok_or_else(invalid)?;
             let result = rpc_result(reply, id, body["method"].as_str().unwrap_or_default())
-                .map_err(|message| ProbeOutcome::failure("failed", "invalid-response", message))?;
+                .map_err(ProbeOutcome::refused_answer)?;
             Ok((result, session_id))
         };
     progress("initialize");
@@ -839,6 +994,10 @@ pub(crate) fn run_test(
             &target.secret_values,
             &ctx.mutation.home_dir,
         ),
+        detail: outcome
+            .detail
+            .as_deref()
+            .map(|value| redact_message(value, &target.secret_values, &ctx.mutation.home_dir)),
     };
     if preview_token.is_empty() {
         return Err(McpError::new(
@@ -901,7 +1060,13 @@ fn run_planned(
         Transport::Http => {
             let (headers, _) = library::test_headers(ctx, spec);
             let url = spec.url.clone().unwrap_or_default();
-            run_http_probe(&url, &headers, TEST_TIMEOUT, &ctx.app_version, progress)
+            let outcome = run_http_probe(&url, &headers, TEST_TIMEOUT, &ctx.app_version, progress);
+            if outcome.message_code == "http-401" && !library::sends_credentials(spec) {
+                // No key to correct: services such as Sentry or Notion sign
+                // the user in from the AI 工具 itself.
+                return ProbeOutcome::failure("needs-login", "needs-login", "需要先登录。");
+            }
+            outcome
         }
         Transport::Stdio => {
             let Some(program) = planned.program.clone() else {
@@ -917,9 +1082,9 @@ fn run_planned(
                     format!("启动失败：找不到 {runner}"),
                 );
             };
-            let (literal_env, _) = library::test_environment(ctx, spec);
-            let mut env = literal_env
-                .into_iter()
+            let mut env = planned
+                .env
+                .iter()
                 .map(|(name, value)| (OsString::from(name), OsString::from(value)))
                 .collect::<Vec<_>>();
             // A runner installed after SkillHub started still finds its
@@ -936,16 +1101,11 @@ fn run_planned(
                 .iter()
                 .map(|arg| OsString::from(&arg.value))
                 .collect::<Vec<_>>();
-            let cwd = spec
-                .cwd
-                .as_deref()
-                .map(Path::new)
-                .filter(|cwd| cwd.is_dir());
             run_stdio_probe(
                 &program,
                 &args,
                 &env,
-                cwd,
+                planned.cwd.as_deref(),
                 TEST_TIMEOUT,
                 &ctx.app_version,
                 progress,
@@ -1056,6 +1216,80 @@ mod tests {
         ]);
         assert_eq!(no_tools.status, "ok");
         assert_eq!(no_tools.tools_count, Some(0));
+        // The server's own error says more than "not MCP".
+        let refused = probe(vec![
+            json!({"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"missing workspace"}}),
+        ]);
+        assert_eq!(refused.message_code, "server-error");
+        assert_eq!(refused.detail.as_deref(), Some("missing workspace"));
+    }
+
+    /// Each kind of HTTP failure has its own code, so the page can say what
+    /// to do about it.
+    #[test]
+    fn http_failures_are_told_apart() {
+        let probe = |status: &'static str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let worker = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                // Read the request to its end: closing earlier resets it.
+                let _ = std::io::copy(&mut stream, &mut std::io::sink());
+            });
+            let outcome = run_http_probe(&url, &[], Duration::from_secs(2), "test", &|_| {});
+            worker.join().unwrap();
+            (outcome.status, outcome.message_code, outcome.detail)
+        };
+        let detail = |text: &str| Some(text.to_string());
+        assert_eq!(
+            probe("301 Moved\r\nLocation: https://new.example.test/mcp?key=1"),
+            ("failed", "http-redirect", detail("new.example.test"))
+        );
+        assert_eq!(probe("401 Unauthorized"), ("failed", "http-401", None));
+        assert_eq!(
+            probe("500 Oops"),
+            ("failed", "http-error", detail("HTTP 500"))
+        );
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let outcome = run_http_probe(&closed, &[], Duration::from_secs(2), "test", &|_| {});
+        assert_eq!(outcome.message_code, "unreachable");
+        for local in [
+            "http://localhost:1/mcp",
+            "http://[::1]:1",
+            "http://192.168.1.4/mcp",
+            "http://169.254.10.20/mcp",
+            "http://[fd00::1]:8000/mcp",
+            "http://[fe80::1%25eth0]/mcp",
+            "http://[::ffff:10.0.0.5]/mcp",
+        ] {
+            assert!(is_local_address(local), "{local}");
+        }
+        for remote in [
+            "https://mcp.example.test/mcp",
+            "http://8.8.8.8/mcp",
+            "http://[2001:db8::1]/mcp",
+        ] {
+            assert!(!is_local_address(remote), "{remote}");
+        }
+    }
+
+    /// The line that explains a failed start, not the last line of a stack.
+    #[test]
+    fn the_error_line_explains_a_failed_start() {
+        let node = "node:internal/modules:1\n  throw err;\nError: Cannot find module 'x'\n    at load (a.js:1)\n\nNode.js v22.1.0\n";
+        assert_eq!(error_line(node), "Error: Cannot find module 'x'");
+        let npm = "npm error code E404\nnpm error 404 Not Found - docs-mcp\nnpm error A complete log is in x.log\n";
+        assert_eq!(error_line(npm), "npm error code E404");
+        assert_eq!(error_line("starting\nno config\n"), "no config");
+        assert_eq!(error_line(""), "");
     }
 
     #[test]
@@ -1102,6 +1336,27 @@ mod tests {
         assert!(!message.to_ascii_lowercase().contains("users\\example"));
         assert!(!message.to_ascii_lowercase().contains("users/example"));
         assert!(message.contains("~"));
+        // Credentials nobody stored are hidden too, the rest stays readable.
+        let message = redact_message(
+            "cannot reach postgresql://reader:demoPass@db/x with {\"Authorization\": \"Bearer abcdefgh12\"} or token=hunter22, key: ghp_0123456789abcdef. Retry later",
+            &[],
+            &home,
+        );
+        for hidden in ["demoPass", "abcdefgh12", "hunter22", "ghp_"] {
+            assert!(!message.contains(hidden), "{message}");
+        }
+        assert!(message.starts_with("cannot reach ") && message.ends_with("Retry later"));
+        // A password may hold what usually ends a word.
+        let message = redact_message(
+            "Error: see http://localhost:8080/x, {\"db\":\"postgresql://reader:ab,c (d@db/x\"} failed",
+            &[],
+            &home,
+        );
+        assert!(
+            !message.contains("ab,c") && !message.contains("(d"),
+            "{message}"
+        );
+        assert!(message.contains("http://localhost:8080/x") && message.contains("@db/x"));
         let long = redact_message(&"x".repeat(1000), &[], &home);
         assert_eq!(long.chars().count(), MAX_MESSAGE_CHARS);
     }

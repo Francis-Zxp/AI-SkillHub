@@ -81,7 +81,8 @@ export function Drawer({
   title,
   wide = false,
   testId,
-  headerExtra
+  headerExtra,
+  headerLine
 }: {
   children: ReactNode;
   eyebrow: string;
@@ -90,6 +91,8 @@ export function Drawer({
   wide?: boolean;
   testId?: string;
   headerExtra?: ReactNode;
+  /** A line of its own under the title. */
+  headerLine?: ReactNode;
 }) {
   const ref = useRef<HTMLElement | null>(null);
   useFocusTrap(ref, onClose);
@@ -115,6 +118,7 @@ export function Drawer({
           <button className="icon-action" onClick={onClose} title={t("common.close")} aria-label={t("common.close")} type="button">
             <Icon name="close" />
           </button>
+          {headerLine && <div className="drawer-header-line">{headerLine}</div>}
         </header>
         {children}
       </aside>

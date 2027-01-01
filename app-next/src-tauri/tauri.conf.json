@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "AI SkillHub",
-  "version": "3.3.3",
+  "version": "3.4.0",
   "identifier": "com.franciszhu.aiskillhub",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -16,7 +16,8 @@
         "width": 1280,
         "height": 820,
         "minWidth": 860,
-        "minHeight": 680,
+        "minHeight": 600,
+        "preventOverflow": true,
         "resizable": true,
         "dragDropEnabled": true,
         "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --enable-features=NetworkServiceInProcess2 --js-flags=--max-semi-space-size=2"

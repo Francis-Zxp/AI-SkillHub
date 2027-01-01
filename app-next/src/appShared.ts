@@ -3,12 +3,13 @@
 import { lazy } from "react";
 import type { IconName } from "./icons";
 import { categoryName, getLang, t } from "./i18n";
-import { localizedSkillDescription } from "./localizedDescriptions";
+import { localizedSkillDescription, packSummary } from "./localizedDescriptions";
 import {
   isRouterHubSkill as modelIsRouterHubSkill,
   skillBelongsToSource as modelSkillBelongsToSource
 } from "./skyIslandModel";
-import { normalizeSkillHubError } from "./skillErrors";
+import { sourceManualNote, type LibraryRow } from "./skillCounts";
+import { normalizeSkillHubError, skillHubErrorText } from "./skillErrors";
 import type { SkillCard, SourceCard } from "./types";
 
 export const SourceUpdatePanel = lazy(() => import("./SourceUpdatePanel").then(module => ({ default: module.SourceUpdatePanel })));
@@ -235,7 +236,7 @@ export function showUiToast(message: string, tone: ToastTone = "info") {
 
 /** Plain text for any thrown value; an object never renders as "[object Object]" (skills contract §4.5). */
 export function messageFromError(error: unknown) {
-  return normalizeSkillHubError(error).message;
+  return skillHubErrorText(normalizeSkillHubError(error), t);
 }
 
 export function parseTagInput(value: string): string[] {
@@ -258,49 +259,104 @@ export function normalizeSearch(value: string) {
 }
 
 export function compactSearch(value: string) {
-  return value.toLowerCase().replace(/^[\/@$]+/, "").replace(/[^a-z0-9一-鿿]+/g, "");
+  return value.toLowerCase().replace(/^[\/@$]+/, "").replace(/[^\p{L}\p{N}]+/gu, "");
 }
 
-function textMatchesSearch(query: string, values: Array<string | string[] | undefined>) {
-  const tokens = normalizeSearch(query).split(" ").filter(Boolean);
-  if (tokens.length === 0) return true;
-  const joined = values.flatMap(value => (Array.isArray(value) ? value : [value ?? ""])).join(" ");
-  const haystack = normalizeSearch(joined);
-  const compactQuery = compactSearch(query);
-  const compactHaystack = compactSearch(joined);
-  return (
-    tokens.every(token => haystack.includes(token)) ||
-    (compactQuery.length >= 2 && compactHaystack.includes(compactQuery))
+/** What a search looks through in one pack or skill. Made once per list, not for every key pressed. */
+export type SearchText = { names: Array<[words: string, compact: string]>; words: string; compact: string };
+
+function searchText(names: Array<string | undefined>, others: Array<string | string[] | undefined>): SearchText {
+  const joined = [...names, ...others.flat()].filter(Boolean).join(" ");
+  return {
+    names: names.flatMap(name => (name ? [[normalizeSearch(name), compactSearch(name)] as [string, string]] : [])),
+    words: normalizeSearch(joined),
+    compact: compactSearch(joined)
+  };
+}
+
+/** 0: no match. A name that is, starts with or holds the query ranks before a mention elsewhere. */
+export function searchRank(query: string, text: SearchText) {
+  const words = normalizeSearch(query);
+  const compact = compactSearch(query);
+  if (!words && !compact) return 0;
+  let rank = 0;
+  for (const [nameWords, nameCompact] of text.names) {
+    if (nameWords === words || nameCompact === compact) return 120;
+    if (nameWords.startsWith(words) || (compact && nameCompact.startsWith(compact))) rank = Math.max(rank, 96);
+    else if (nameWords.includes(words) || (compact.length >= 2 && nameCompact.includes(compact))) rank = Math.max(rank, 72);
+  }
+  if (rank > 0) return rank;
+  if (words && text.words.includes(words)) return 42;
+  if (compact.length >= 2 && text.compact.includes(compact)) return 40;
+  return words && words.split(" ").every(token => text.words.includes(token)) ? 20 : 0;
+}
+
+export function skillSearchText(skill: SkillCard) {
+  return searchText(
+    // The name the AI tools list (e.g. a hashed parent entry) finds the skill too.
+    [skill.name, skill.folderName, skill.invocationName],
+    [
+      skill.category,
+      displayCategoryName(skill.category),
+      // The sentence on screen and the author's own.
+      localizedSkillDescription(skill, getLang()),
+      skill.description,
+      skill.note,
+      skill.source,
+      skill.relativePath,
+      skill.tags
+    ]
   );
 }
 
-export function skillMatchesSearch(skill: SkillCard, query: string) {
-  return textMatchesSearch(query, [
-    skill.name,
-    // The name the AI tools list (e.g. a hashed parent entry) finds the skill too.
-    skill.invocationName,
-    skill.folderName,
-    skill.category,
-    displayCategoryName(skill.category),
-    skill.description,
-    skill.note,
-    skill.source,
-    skill.relativePath,
-    skill.tags
-  ]);
+export function sourceSearchText(source: SourceCard) {
+  return searchText(
+    [source.name],
+    [
+      packSummary(source),
+      source.categoryId,
+      displayCategoryName(source.categoryId),
+      source.sourceType,
+      source.note,
+      source.url,
+      source.localPath,
+      source.tags
+    ]
+  );
 }
 
-export function sourceMatchesSearch(source: SourceCard, query: string) {
-  return textMatchesSearch(query, [
-    source.name,
-    source.categoryId,
-    displayCategoryName(source.categoryId),
-    source.sourceType,
-    source.note,
-    source.url,
-    source.localPath,
-    source.tags
-  ]);
+/** How the user left the skill list, for when they come back to it. */
+export const libraryView = {
+  filter: "all" as "all" | "synced" | "unsynced" | "unused" | "update" | "problem",
+  sort: "name" as "name" | "recent" | "used" | "rating",
+  /** An AI tool's id: the list as that tool has it. "" is all tools. */
+  tool: "",
+  expanded: new Set() as ReadonlySet<string>,
+  scroll: 0
+};
+
+/** What a skill is for, in one line. */
+export function skillSummary(skill: SkillCard) {
+  return localizedSkillDescription(skill, getLang()).replace(/\s+/g, " ").trim() || displayCategoryName(skill.category);
+}
+
+/** What a library row is for, in one line. */
+export function rowSummary(row: LibraryRow) {
+  if (row.skill) return skillSummary(row.skill);
+  const known = row.source && packSummary(row.source);
+  if (known) return known;
+  // A generated parent entry only describes routing, so an unknown pack is described by what is in it.
+  if (row.skills.length === 1) return skillSummary(row.skills[0]);
+  if (row.skills.length > 1) {
+    return t("v34.packHolds", { names: row.skills.slice(0, 4).map(skill => skill.name).join(t("v34.listComma")) });
+  }
+  return row.source ? displayCategoryName(row.source.categoryId) : "";
+}
+
+/** The user's own note (not the auto summary): shown first so similar packs stay tell-apart-able. */
+export function rowNote(row: LibraryRow) {
+  if (row.source) return sourceManualNote(row.source);
+  return row.skill?.note.trim() ?? "";
 }
 
 export function skillBelongsToSource(skill: SkillCard, source: SourceCard): boolean {

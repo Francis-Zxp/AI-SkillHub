@@ -4,16 +4,17 @@
 // App owns the state; never import from App.tsx here.
 import { Suspense, lazy, useEffect, useMemo, useState } from "react";
 import { Icon } from "../icons";
-import { getLang, t } from "../i18n";
+import { t } from "../i18n";
 import {
   adoptExternalSkills,
   createOperationId,
   listAgentSkills,
+  removeDeadAgentLinks,
   previewAdoptExternalSkills,
   type ImportProgress
 } from "../skillApi";
 import { normalizeSkillHubError, skillHubErrorText } from "../skillErrors";
-import { agentAfterSyncHint, agentExperimentalReason, agentSharedNote, agentUnsupportedReason, displayPath, problemText } from "../agentText";
+import { agentAfterSyncHint, agentExperimentalReason, agentSharedNote, agentUnsupportedReason, backendText, displayPath, joinNames, problemText } from "../agentText";
 import type {
   AdoptCandidate,
   AdoptReport,
@@ -26,7 +27,7 @@ import type {
   SkillDeliveryState,
   SkillHubError
 } from "../types";
-import { DeferredSurface, Dialog, MoreMenu, Spinner, ToggleSwitch } from "../components/ui";
+import { DeferredSurface, Dialog, MoreMenu, Spinner, ToggleSwitch, useConfirm } from "../components/ui";
 import { AgentGlyph } from "../components/shell";
 import "./agents.css";
 
@@ -47,11 +48,13 @@ export function Agents({
   onOpenMcp,
   onProblemAction,
   onRemoveLeftovers,
+  onShowUnsynced,
   onSyncNow,
   onTakeover,
   refreshing,
   runtimeAvailable,
-  snapshot
+  snapshot,
+  unsyncedPacks
 }: {
   agentDetailId: string | null;
   delivery: SkillDeliveryState | null;
@@ -65,12 +68,17 @@ export function Agents({
   onProblemAction: (action: ErrorAction, problem: DeliveryProblem) => void;
   /** Removes entries SkillHub left in a tool that is no longer installed (orphans). */
   onRemoveLeftovers: (agentId: string) => void;
+  /** The library, with what this tool does not have. */
+  onShowUnsynced: (agentId: string) => void;
   onSyncNow: () => void;
   onTakeover: (agent: SkillAgent, enabled: boolean) => void;
   refreshing: boolean;
   runtimeAvailable: boolean;
   snapshot: LegacySnapshot | null;
+  unsyncedPacks: (agentId: string) => number;
 }) {
+  /** The tool whose ⋯ → 诊断 was chosen: its page opens on that tab. */
+  const [diagnosticsOf, setDiagnosticsOf] = useState("");
   const agents = delivery?.agents ?? [];
   const detail = agentDetailId ? agents.find(agent => agent.id === agentDetailId) ?? null : null;
   if (detail) {
@@ -78,6 +86,7 @@ export function Agents({
       <AgentDetail
         agent={detail}
         delivery={delivery!}
+        initialTab={diagnosticsOf === detail.id ? "diagnostics" : "skills"}
         onAdopted={onAdopted}
         onBack={() => onOpenAgent(null)}
         onOpenFolder={onOpenFolder}
@@ -119,9 +128,12 @@ export function Agents({
                 key={agent.id}
                 unitName={unitId => snapshot?.sources.find(source => source.id === unitId)?.name
                   ?? delivery.units.find(unit => unit.unitId === unitId)?.entryName ?? ""}
-                onOpen={() => onOpenAgent(agent.id)}
+                onOpen={() => { setDiagnosticsOf(""); onOpenAgent(agent.id); }}
+                onOpenDiagnostics={() => { setDiagnosticsOf(agent.id); onOpenAgent(agent.id); }}
                 onOpenFolder={() => onOpenFolder(agent.id)}
                 onProblemAction={onProblemAction}
+                onShowUnsynced={() => onShowUnsynced(agent.id)}
+                unsynced={agent.takeover ? unsyncedPacks(agent.id) : 0}
                 onTakeover={enabled => onTakeover(agent, enabled)}
               />
             ))}
@@ -161,19 +173,25 @@ function AgentCardView({
   agents,
   delivery,
   onOpen,
+  onOpenDiagnostics,
   onOpenFolder,
   onProblemAction,
+  onShowUnsynced,
   onTakeover,
-  unitName
+  unitName,
+  unsynced
 }: {
   agent: SkillAgent;
   agents: SkillAgent[];
   delivery: SkillDeliveryState;
   onOpen: () => void;
+  onOpenDiagnostics: () => void;
   onOpenFolder: () => void;
   onProblemAction: (action: ErrorAction, problem: DeliveryProblem) => void;
+  onShowUnsynced: () => void;
   onTakeover: (enabled: boolean) => void;
   unitName: (unitId: string) => string;
+  unsynced: number;
 }) {
   const problem = delivery.problems.find(item => item.agentId === agent.id);
   const sharedNote = agentSharedNote(agent, agents);
@@ -197,6 +215,7 @@ function AgentCardView({
         <p className="agent-counts">
           {t("v33.agentCounts", { skills: agent.counts.skillsSynced, packs: agent.counts.packsSynced })}
           {agent.counts.personal !== null && agent.counts.personal > 0 && <> · {t("v33.agentPersonal", { n: agent.counts.personal })}</>}
+          {unsynced > 0 && <> · <button className="link-action" data-testid={`agent-unsynced-${agent.id}`} onClick={onShowUnsynced} type="button">{t("v34.agentUnsynced", { n: unsynced })}</button></>}
         </p>
         {agent.skillsPath && <code className="agent-path" title={agent.skillsPath}>{displayPath(agent.skillsPath)}</code>}
         {experimentalReason && <small className="muted">{experimentalReason}</small>}
@@ -215,7 +234,7 @@ function AgentCardView({
           </small>
         )}
       </div>
-      <div className="agent-card-side">
+      <div className="agent-card-side" title={switchable ? t("v34.takeoverTip", { tool: agent.name }) : undefined}>
         <ToggleSwitch
           disabled={!switchable}
           enabled={agent.takeover}
@@ -228,7 +247,7 @@ function AgentCardView({
           items={[
             { key: "open", label: t("v33.openDetails"), onSelect: onOpen, icon: "info" },
             { key: "folder", label: t("v33.openFolder"), onSelect: onOpenFolder, disabled: !agent.skillsPath, icon: "folder" },
-            { key: "diag", label: t("v33.diagnostics"), onSelect: onOpen, icon: "shield" }
+            { key: "diag", label: t("v33.diagnostics"), onSelect: onOpenDiagnostics, icon: "shield" }
           ]}
           label={t("v33.toolMenu", { tool: agent.name })}
         />
@@ -244,6 +263,7 @@ function AgentCardView({
 function AgentDetail({
   agent,
   delivery,
+  initialTab,
   onAdopted,
   onBack,
   onOpenFolder,
@@ -255,6 +275,7 @@ function AgentDetail({
 }: {
   agent: SkillAgent;
   delivery: SkillDeliveryState;
+  initialTab: DetailTab;
   onAdopted: (report: AdoptReport) => void;
   onBack: () => void;
   onOpenFolder: (agentId: string) => void;
@@ -264,7 +285,7 @@ function AgentDetail({
   runtimeAvailable: boolean;
   snapshot: LegacySnapshot | null;
 }) {
-  const [tab, setTab] = useState<DetailTab>("skills");
+  const [tab, setTab] = useState<DetailTab>(initialTab);
   const sharedNote = agentSharedNote(agent, delivery.agents);
   return (
     <div className="view agents-view agent-detail" data-testid={`agent-detail-${agent.id}`}>
@@ -326,6 +347,8 @@ function AgentSkillsTab({
   const [adopt, setAdopt] = useState<{ candidates: AdoptCandidate[]; only: string[] | null } | null>(null);
   const [loadingAdopt, setLoadingAdopt] = useState(false);
   const [reload, setReload] = useState(0);
+  const [removingLinks, setRemovingLinks] = useState(false);
+  const [confirmNode, askConfirm] = useConfirm();
   const jobPhase = delivery.job?.phase ?? "";
 
   useEffect(() => {
@@ -348,9 +371,28 @@ function AgentSkillsTab({
     return {
       managed: entries.filter(entry => entry.state === "managed"),
       personal: entries.filter(entry => entry.state === "personal"),
-      problems: entries.filter(entry => entry.state === "stale" || entry.state === "conflict" || entry.state === "invalid")
+      problems: entries.filter(entry => entry.state !== "managed" && entry.state !== "personal"),
+      deadLinks: entries.filter(entry => entry.state === "dead-link")
     };
   }, [inventory]);
+
+  async function removeDeadLinks() {
+    const ok = await askConfirm({
+      title: t("v33.deadLinksRemove", { n: groups.deadLinks.length }),
+      body: t("v33.deadLinksConfirm", { names: joinNames(groups.deadLinks.map(entry => entry.name)) }),
+      confirmLabel: t("v33.deadLinksRemove", { n: groups.deadLinks.length }),
+      testId: "dead-links-dialog"
+    });
+    if (!ok) return;
+    setRemovingLinks(true);
+    try {
+      setInventory(await removeDeadAgentLinks(agent.id, groups.deadLinks.map(entry => entry.path)));
+    } catch (reason) {
+      setError(normalizeSkillHubError(reason));
+    } finally {
+      setRemovingLinks(false);
+    }
+  }
 
   async function openAdopt(only: AgentSkillEntry | null) {
     setLoadingAdopt(true);
@@ -417,6 +459,11 @@ function AgentSkillsTab({
         <section className="agent-skill-group problems">
           <header>
             <strong>{t("v33.groupProblems", { n: groups.problems.length })}</strong>
+            {groups.deadLinks.length > 0 && (
+              <button className="ghost-action small" data-testid="remove-dead-links" disabled={removingLinks} onClick={() => void removeDeadLinks()} type="button">
+                {t("v33.deadLinksRemove", { n: groups.deadLinks.length })}
+              </button>
+            )}
             <button className="ghost-action small" onClick={onOpenFolder} type="button">{t("v33.openFolder")}</button>
           </header>
           <ul>
@@ -441,6 +488,7 @@ function AgentSkillsTab({
           }}
         />
       )}
+      {confirmNode}
     </div>
   );
 }
@@ -467,10 +515,10 @@ function AdoptSheet({
   const [error, setError] = useState<SkillHubError | null>(null);
   const running = progress !== null && !report;
   // Plain tool names ("Codex"), never internal ids such as "codex-legacy"; one name per tool.
-  const toolNames = (ids: string[]) => Array.from(new Set(ids.map(id => {
+  const toolNames = (ids: string[]) => joinNames(Array.from(new Set(ids.map(id => {
     const base = id.endsWith("-legacy") ? id.slice(0, -"-legacy".length) : id;
     return agents.find(agent => agent.id === id || agent.id === base)?.name ?? base;
-  }))).join(getLang() === "zh" ? "、" : ", ");
+  }))));
 
   async function run() {
     const ids = [...checked];
@@ -557,6 +605,8 @@ function AdoptSheet({
 
 function DiagnosticsTab({ agent, runtimeAvailable, snapshot }: { agent: SkillAgent; runtimeAvailable: boolean; snapshot: LegacySnapshot | null }) {
   const doctor = snapshot?.agentDoctors.find(item => item.adapterId === agent.id);
+  const summary = backendText(doctor?.summary, "");
+  const nextSteps = (doctor?.nextSteps ?? []).map(step => backendText(step, "")).filter(Boolean);
   return (
     <div className="agent-diagnostics" data-testid="agent-diagnostics">
       {doctor ? (
@@ -564,23 +614,23 @@ function DiagnosticsTab({ agent, runtimeAvailable, snapshot }: { agent: SkillAge
           <header>
             <strong>{doctorVerdictLabel(doctor.verdict)}</strong>
           </header>
-          <p>{doctor.summary}</p>
+          {summary && <p>{summary}</p>}
           <dl>
             <div><dt>{t("doctor.desktop")}</dt><dd className={`doctor-state state-${doctor.desktopStatus}`}>{doctorStatusLabel(doctor.desktopStatus)}</dd></div>
             <div><dt>{t("doctor.cli")}</dt><dd className={`doctor-state state-${doctor.cliStatus}`}>{doctorStatusLabel(doctor.cliStatus)}</dd></div>
             <div><dt>{t("doctor.skills")}</dt><dd className={`doctor-state state-${doctor.skillsStatus}`}>{doctorStatusLabel(doctor.skillsStatus)}</dd></div>
           </dl>
-          {(doctor.evidence.length > 0 || doctor.nextSteps.length > 0) && (
+          {(doctor.evidence.length > 0 || nextSteps.length > 0) && (
             <details open>
               <summary>{t("doctor.evidence")}</summary>
               <ul>
                 {doctor.evidence.slice(0, 8).map((item, index) => (
                   <li className={`doctor-evidence status-${item.status}`} key={`${item.probeKind}-${item.label}-${index}`}>
                     <strong>{item.label}</strong>
-                    <span>{item.detail}{item.path ? ` · ${displayPath(item.path)}` : ""}</span>
+                    <span>{[backendText(item.detail, ""), item.path && displayPath(item.path)].filter(Boolean).join(" · ")}</span>
                   </li>
                 ))}
-                {doctor.nextSteps.map((step, index) => <li className="doctor-next-step" key={`next-${index}`}>{step}</li>)}
+                {nextSteps.map((step, index) => <li className="doctor-next-step" key={`next-${index}`}>{step}</li>)}
               </ul>
             </details>
           )}

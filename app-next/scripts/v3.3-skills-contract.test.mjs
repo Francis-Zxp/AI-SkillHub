@@ -56,7 +56,7 @@ test("2. skillApi.ts invokes exactly the §4.2 commands", () => {
   // Argument keys are camelCase, as Tauri 2 maps them to the snake_case Rust parameters.
   assert.match(api, /invoke<TakeoverResult>\("set_agent_takeover", \{ agentId, enabled, fillTargets: fillTargets \?\? null \}\)/);
   assert.match(api, /invoke<TargetMutationResult>\("set_skill_target", \{ unitId, agentId, enabled \}\)/);
-  assert.match(api, /invoke<SourceLibraryResult>\("set_source_library_enabled", \{ sourceId, enabled, securityReviewConfirmed \}\)/);
+  assert.match(api, /invoke<SourceLibraryResult>\("set_source_library_enabled", \{ sourceId, enabled, reviewToken \}\)/);
   assert.match(api, /invoke<DeliveryJobTicket>\("request_skill_delivery", \{ reason, depth, refreshDetection: refreshDetection \?\? null \}\)/);
   assert.match(api, /invoke<SkillSourceProbe>\("probe_skill_source", \{ operationId, input \}\)/);
   assert.match(api, /invoke<InstallSkillSourceResult>\("install_skill_source", \{ request \}\)/);
@@ -118,7 +118,7 @@ test("7. zh UI strings outside developer mode use none of the banned words", () 
 
 test("8. the child switch reports failure and delivery actions never lock the window", () => {
   const child = app.slice(app.indexOf("async function setChildSkillEnabled"), app.indexOf("async function setSourceLibraryEnabled"));
-  assert.match(child, /catch \{[\s\S]*?return false;/);
+  assert.match(child, /catch \(error\) \{[\s\S]*?showError\(error, "delivery"\);\s*return false;/);
   assert.doesNotMatch(child, /catch[^{]*\{[^}]*return true/);
   for (const name of ["setChildSkillEnabled", "setTarget", "setTargetsBatch", "setTakeover", "setPaused", "requestDelivery", "setSourceLibraryEnabled"]) {
     const start = app.indexOf(`async function ${name}(`);
@@ -136,6 +136,7 @@ test("10. the sync indicator has five tones in priority order; every target stat
   assert.equal(view.topSyncIndicator({ ...base, onboarding: "pending", problems: [{}] }).tone, "idle");
   assert.equal(view.topSyncIndicator({ ...base, agents: [agent({ takeover: false })], problems: [{}] }).tone, "idle");
   assert.equal(view.topSyncIndicator({ ...base, problems: [{}, {}] }).tone, "problem");
+  assert.deepEqual(view.topSyncIndicator({ ...base, problems: [{}] }, 3).vars, { n: 3 });
   assert.deepEqual(view.topSyncIndicator(base), { tone: "ok", labelKey: "sync.ok", vars: { n: 1 }, waitingFor: "" });
   const statuses = ["synced", "off", "pending", "removing", "paused", "conflict", "error", "orphan", "blocked", "takeover-off", "unsupported"];
   assert.deepEqual(Object.keys(view.TARGET_ICON_VIEWS).sort(), [...statuses].sort());

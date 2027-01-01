@@ -17,9 +17,11 @@ import type {
   InstallSkillSourceRequest,
   InstallSkillSourceResult,
   LibrarySkillDocument,
+  SkillUsage,
   OnboardingResult,
   OnboardingState,
   ParsedSkillSource,
+  PublicSkill,
   ProbeFileText,
   SecurityConfirmResult,
   SecurityReviewItem,
@@ -136,10 +138,10 @@ export async function setChildSkillEnabled(folderName: string, enabled: boolean)
 export async function setSourceLibraryEnabled(
   sourceId: string,
   enabled: boolean,
-  securityReviewConfirmed: boolean
+  reviewToken: string
 ): Promise<SourceLibraryResult> {
-  if (!desktop()) return preview("set_source_library_enabled", { sourceId, enabled, securityReviewConfirmed });
-  return wrap(invoke<SourceLibraryResult>("set_source_library_enabled", { sourceId, enabled, securityReviewConfirmed }));
+  if (!desktop()) return preview("set_source_library_enabled", { sourceId, enabled, reviewToken });
+  return wrap(invoke<SourceLibraryResult>("set_source_library_enabled", { sourceId, enabled, reviewToken }));
 }
 
 export async function requestSkillDelivery(reason: string, depth: DeliveryDepth, refreshDetection?: boolean): Promise<DeliveryJobTicket> {
@@ -180,6 +182,12 @@ export async function completeOnboarding(agentIds: AgentId[], adoptExistingSkill
 export async function parseSkillSourceInput(input: string): Promise<ParsedSkillSource> {
   if (!desktop()) return preview("parse_skill_source_input", { input });
   return wrap(invoke<ParsedSkillSource>("parse_skill_source_input", { input }));
+}
+
+/** Sends the words to the public directory skills.sh, so call it only when the user asks. */
+export async function searchPublicSkills(query: string): Promise<PublicSkill[]> {
+  if (!desktop()) return preview("search_public_skills", { query });
+  return wrap(invoke<PublicSkill[]>("search_public_skills", { query }));
 }
 
 export async function probeSkillSource(
@@ -263,14 +271,32 @@ export async function listAgentSkills(agentId: AgentId): Promise<AgentSkillInven
   return wrap(invoke<AgentSkillInventory>("list_agent_skills", { agentId }));
 }
 
+/** Takes dead links (state "dead-link") out of a tool's folder; returns what is there afterwards. */
+export async function removeDeadAgentLinks(agentId: AgentId, paths: string[]): Promise<AgentSkillInventory> {
+  if (!desktop()) return preview("remove_dead_agent_links", { agentId, paths });
+  return wrap(invoke<AgentSkillInventory>("remove_dead_agent_links", { agentId, paths }));
+}
+
 export async function openAgentSkillsFolder(agentId: AgentId): Promise<void> {
   if (!desktop()) return preview("open_agent_skills_folder", { agentId });
   return wrap(invoke<void>("open_agent_skills_folder", { agentId }));
 }
 
+/** Opens the pack's GitHub page in the system browser. `page` is https://github.com/owner/repo. */
+export async function openGithubRepository(page: string): Promise<void> {
+  if (!desktop()) return void window.open(page, "_blank", "noopener,noreferrer");
+  return wrap(invoke<void>("open_github_repository", { url: page }));
+}
+
 export async function readLibrarySkillDocument(skillId: string): Promise<LibrarySkillDocument> {
   if (!desktop()) return preview("read_library_skill_document", { skillId });
   return wrap(invoke<LibrarySkillDocument>("read_library_skill_document", { skillId }));
+}
+
+/** null: Claude Code is not here or keeps no counter, so nothing is said about use. */
+export async function readSkillUsage(): Promise<SkillUsage | null> {
+  if (!desktop()) return preview("read_skill_usage");
+  return wrap(invoke<SkillUsage | null>("read_skill_usage"));
 }
 
 export async function exportTroubleshootingReport(): Promise<TroubleshootingReport> {

@@ -4,10 +4,10 @@
 // prompts (a link list, a software project) gets neither; its documents can still be
 // copied as a whole under 整份资料.
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../icons";
 import { getLang, t } from "../i18n";
-import { copyTextToClipboard, hasTauriRuntime, showUiToast } from "../appShared";
+import { copyTextToClipboard, hasTauriRuntime, messageFromError, showUiToast } from "../appShared";
 import { ToggleSwitch } from "../components/ui";
 import { fillPrompt } from "../promptFill";
 import * as skillApi from "../skillApi";
@@ -25,10 +25,6 @@ function formatSize(bytes: number) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-function errorText(reason: unknown) {
-  return reason instanceof Error ? reason.message : String(reason);
-}
-
 function PromptEntrySwitch({ source, onChanged }: { source: PromptSourceItems; onChanged: (enabled: boolean) => void }) {
   const [busy, setBusy] = useState(false);
   const enabled = source.entryEnabled;
@@ -39,7 +35,7 @@ function PromptEntrySwitch({ source, onChanged }: { source: PromptSourceItems; o
       await skillApi.setPromptEntry(source.sourceId, !enabled);
       onChanged(!enabled);
     } catch (reason) {
-      showUiToast(errorText(reason), "error");
+      showUiToast(messageFromError(reason), "error");
     } finally {
       setBusy(false);
     }
@@ -97,7 +93,7 @@ function PromptItemRow({ item, sourceId, open, onToggle }: {
     let cancelled = false;
     skillApi.readPromptItem(sourceId, item.id)
       .then(result => { if (!cancelled) setText(result); })
-      .catch(reason => { if (!cancelled) setError(errorText(reason)); });
+      .catch(reason => { if (!cancelled) setError(messageFromError(reason)); });
     return () => { cancelled = true; };
   }, [open, text, sourceId, item.id]);
 
@@ -106,7 +102,7 @@ function PromptItemRow({ item, sourceId, open, onToggle }: {
       const current = await skillApi.readPromptItem(sourceId, item.id);
       await copyTextToClipboard(fillPrompt(current, input).text, t("prompt.copied", { title: item.title }));
     } catch (reason) {
-      showUiToast(errorText(reason), "error");
+      showUiToast(messageFromError(reason), "error");
     }
   };
   const filled = text === null ? null : fillPrompt(text, input);
@@ -136,9 +132,15 @@ function PromptItemRow({ item, sourceId, open, onToggle }: {
   );
 }
 
-function PromptItems({ source }: { source: PromptSourceItems }) {
+function PromptItems({ initialItem, source }: { initialItem: string; source: PromptSourceItems }) {
   const [query, setQuery] = useState("");
-  const [openId, setOpenId] = useState("");
+  const [openId, setOpenId] = useState(initialItem);
+  const list = useRef<HTMLUListElement | null>(null);
+  useEffect(() => {
+    const opened = list.current?.querySelector<HTMLElement>(".is-open");
+    opened?.scrollIntoView({ block: "nearest" });
+    opened?.querySelector<HTMLElement>(".prompt-item-title")?.focus({ preventScroll: true });
+  }, []);
   const visible = useMemo(() => {
     const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
     if (words.length === 0) return source.items;
@@ -159,7 +161,7 @@ function PromptItems({ source }: { source: PromptSourceItems }) {
       {visible.length === 0 ? (
         <p className="muted">{t("prompt.noMatch")}</p>
       ) : (
-        <ul>
+        <ul ref={list}>
           {visible.map(item => (
             <PromptItemRow
               item={item}
@@ -187,7 +189,7 @@ function WholeMaterial({ sourceId }: { sourceId: string }) {
     setError("");
     invoke<PromptInvocationCard>("load_prompt_invocation", { sourceId })
       .then(result => { if (!cancelled) setCard(result); })
-      .catch(reason => { if (!cancelled) setError(errorText(reason)); });
+      .catch(reason => { if (!cancelled) setError(messageFromError(reason)); });
     return () => { cancelled = true; };
   }, [sourceId]);
 
@@ -200,7 +202,7 @@ function WholeMaterial({ sourceId }: { sourceId: string }) {
       await invoke("open_prompt_source_folder", { sourceId: card.sourceId });
       showUiToast(t("lib.promptOpened"), "ok");
     } catch (reason) {
-      showUiToast(t("lib.promptOpenFailed", { message: errorText(reason) }), "error");
+      showUiToast(t("lib.promptOpenFailed", { message: messageFromError(reason) }), "error");
     }
   };
 
@@ -270,7 +272,7 @@ function WholeMaterial({ sourceId }: { sourceId: string }) {
   );
 }
 
-export function PromptPanel({ sourceId }: { sourceId: string }) {
+export function PromptPanel({ initialItem = "", sourceId }: { initialItem?: string; sourceId: string }) {
   const runtimeAvailable = hasTauriRuntime();
   const [source, setSource] = useState<PromptSourceItems | null | undefined>(undefined);
 
@@ -306,7 +308,7 @@ export function PromptPanel({ sourceId }: { sourceId: string }) {
             onChanged={enabled => setSource(current => (current ? { ...current, entryEnabled: enabled } : current))}
             source={source}
           />
-          <PromptItems source={source} />
+          <PromptItems initialItem={initialItem} source={source} />
           <details className="prompt-whole">
             <summary>{t("prompt.whole")}</summary>
             <WholeMaterial sourceId={sourceId} />

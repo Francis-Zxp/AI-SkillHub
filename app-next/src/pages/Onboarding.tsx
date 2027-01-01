@@ -74,7 +74,8 @@ export function Onboarding({
   const agents = state?.agents ?? [];
   const selectable = agents.filter(agent => agent.canDeliver && agent.statusWord !== "not-installed");
   const others = agents.filter(agent => !selectable.includes(agent));
-  const existing = state?.existingSkills ?? null;
+  // Only what the ticked tools have; what sits in a tool left out stays there.
+  const existing = state?.existingSkills?.foundIn.filter(tools => tools.some(id => checked.has(id))).length ?? 0;
   const count = checked.size;
   // Codex and 扣子 share ~/.agents/skills when both are present: one takeover covers both (I-9),
   // so their boxes move together instead of pretending to be independent.
@@ -136,10 +137,10 @@ export function Onboarding({
           ))}
         </ul>
         <div className="onboarding-options">
-          {existing && existing.importable > 0 && (
+          {existing > 0 && (
             <label>
               <input checked={adopt} data-testid="onboarding-adopt" disabled={busy !== ""} onChange={event => setAdopt(event.target.checked)} type="checkbox" />
-              <span>{t("v33.onboardingAdopt", { n: existing.importable })}</span>
+              <span>{t("v33.onboardingAdopt", { n: existing })}</span>
             </label>
           )}
           {mcpEnabled && mcpUnimported > 0 && (
@@ -154,7 +155,7 @@ export function Onboarding({
             className="primary-action"
             data-testid="onboarding-submit"
             disabled={busy !== "" || count === 0}
-            onClick={() => void finish([...checked] as AgentId[], adopt && Boolean(existing && existing.importable > 0), "takeover")}
+            onClick={() => void finish([...checked] as AgentId[], adopt && existing > 0, "takeover")}
             type="button"
           >
             {busy === "takeover" ? <><Icon className="icon-spin" name="refresh" /> {t("v33.onboardingWorking")}</> : t("v33.onboardingSubmit", { n: count })}

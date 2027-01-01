@@ -104,8 +104,8 @@ Integration happens per pair, B*n* with F*n*.
 |---|---|
 | MCP | 逻辑服务器, logical server |
 | AI 工具 (Codex, Claude Code, Claude Desktop, Cursor) | 宿主, host, ChatGPT Desktop / OpenAI Codex (mcp_center.rs:205) |
-| 已启用 / 未启用 / 写入失败，点按重试 / 不支持 / 只读 / 在外部被改过 | 绑定, binding, upsert, set-enabled, configured, absent, preserved |
-| 测试 → 可用 · 12 个工具 / 启动失败：找不到 uvx / 需要 API Key / 未测试 | 能力未探测, unprobed, 静态验证 |
+| 已启用 / 未启用 / 写入失败，点按重试 / 不支持 / 只读 / 在 Codex 里改过（删掉了、新增的） | 绑定, binding, upsert, set-enabled, configured, absent, preserved |
+| 测试 → 连接正常，发现 12 个工具 / 启动失败：找不到 uvx / 需要 API Key / 未测试 | 能力未探测, unprobed, 静态验证 |
 | API Key / 密钥（已隐藏） | redacted, secretReferences, inline-value-present |
 | 撤销 / 历史版本 | 快照 ID, mcp-snap-…, 计划 ID, mcp-plan-…, DPAPI, 128 MiB |
 | 本地命令 / 远程地址 | stdio / http / sse (allowed only under 高级) |
@@ -318,7 +318,7 @@ Derivation (replaces the English `"… · arguments redacted"` at mcp_center.rs:
 |---|---|---|---|---|---|---|---|---|
 | `codex` | Codex | `host-codex` | `~/.codex/config.toml`, or `$CODEX_HOME/config.toml` when `CODEX_HOME` is set (process env or HKCU; a missing `CODEX_HOME` folder is "not installed", never `~/.codex`) | the Codex home directory exists, or the cached `agents` row for `codex` has `detected=1` | the Codex home directory is a real directory (not a symlink) and the file is missing or parses (mcp_mutation.rs:1540-1548, 1723-1729) | stdio, http (no sse, 1200-1202) | env: `env_vars = ["NAME"]`. Header: whole-value `env_http_headers = {H = "NAME"}`. `Authorization: Bearer` uses `bearer_token_env_var = "NAME"`. | `enabled = false`, the entry stays |
 | `claude-code` | Claude Code | `host-claude-code` | `$CLAUDE_CONFIG_DIR/.claude.json` if `CLAUDE_CONFIG_DIR` is set (process env or HKCU), else `~/.claude.json`. Today only `~/.claude.json` is used (1563-1573); align with skills delivery, lib.rs:2556-2561. Top-level `mcpServers` | the file exists, or the `~/.claude` directory exists | strict JSON (1019-1021) | stdio, http, sse | `${NAME}` in env, args, url and headers; `"Authorization": "Bearer ${NAME}"` | **remove the entry**; the library keeps the spec |
-| `claude-desktop` | Claude Desktop | `host-claude-desktop` | MSIX: `%LOCALAPPDATA%\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude\claude_desktop_config.json` when that `…\LocalCache\Roaming\Claude` directory exists. Otherwise `%APPDATA%\Claude\claude_desktop_config.json`. Top-level `mcpServers`. Same package path as lib.rs:2539-2545. | either directory exists | strict JSON; preserve `preferences`, `coworkUserFilesPath` and unknown keys (seen on this machine) | **stdio only** | **none.** Child processes do not inherit arbitrary user variables, so secrets need per-client inline consent (`needs-inline-consent`). | remove the entry |
+| `claude-desktop` | Claude Desktop | `host-claude-desktop` | The first directory that exists: `%LOCALAPPDATA%\Claude-Data\claude_pzs8sxrjxfjjc` (current app), `%LOCALAPPDATA%\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude` (earlier MSIX), `%APPDATA%\Claude`; file `claude_desktop_config.json`, top-level `mcpServers`. One function decides: `claude_desktop_dir` in mcp_mutation.rs. Since 3.4.0 each delivery records its folder (`mcp_server_clients.config_folder`): when the app has moved, the next sync writes the entry into the new folder; the old file is never touched. | one of the directories exists | strict JSON; preserve `preferences`, `coworkUserFilesPath` and unknown keys (seen on this machine) | **stdio only** | **none.** Child processes do not inherit arbitrary user variables, so secrets need per-client inline consent (`needs-inline-consent`). | remove the entry |
 | `cursor` | Cursor | `host-cursor` | `~/.cursor/mcp.json`, top-level `mcpServers` | the `~/.cursor` directory exists | strict JSON; JSONC means read-only | stdio, http (`url`), sse (`url`) | `${env:NAME}` in env, args, url and headers | remove the entry |
 
 - **Columns** = clients with `detected || any enabled cell`.
@@ -426,8 +426,8 @@ Per transport, keys that must be **absent** after projection. These are also che
 - **Confirmation protocol:**
   1. A write command first computes everything (targets, final text, verification) **without writing**.
   2. If any I6 condition applies and `request.confirmToken` is missing or does not equal the freshly computed token, it returns `{kind:"needs-confirmation"}`.
-  3. `confirmToken = hex(HMAC(k_local, canonical(descriptor) ‖ each target's current sha256 ‖ request digest))`.
-  4. The token has **no time limit**. If the files changed, the token simply no longer matches and the command returns a fresh descriptor; this is not an error.
+  3. `confirmToken = hex(HMAC(k_local, canonical(descriptor) ‖ the touched entries before and after ‖ request digest))`. Only those entries, not the whole file: Claude Code rewrites `~/.claude.json` while it runs.
+  4. The token has **no time limit**. If a touched entry changed, the token simply no longer matches and the command returns a fresh descriptor; this is not an error. The page shows it as a new question and never answers it for the user.
   5. Calling the same command again with the token performs the write.
 - **No values in errors.** Engine errors are already secret-free zh strings (mcp_mutation.rs tests 3676-3760). They map to `code: "engine"` with the message kept. New errors use explicit codes (§3.5).
 
@@ -465,10 +465,10 @@ export type McpErrorCode =
   | "busy" | "not-found" | "invalid-input" | "invalid-name" | "name-taken" | "revision-conflict"
   | "client-not-installed" | "client-unsupported" | "transport-unsupported"
   | "config-unreadable" | "config-jsonc" | "config-parse-failed" | "config-too-large"
-  | "config-changed" | "config-ambiguous-project" | "codex-structured-env" | "stuck-transaction"
+  | "config-changed" | "config-busy" | "config-ambiguous-project" | "codex-structured-env" | "stuck-transaction"
   | "secret-name-invalid" | "secret-name-reserved" | "secret-value-invalid" | "env-write-failed"
   | "paste-unrecognized" | "paste-too-large" | "paste-expired"
-  | "undo-unavailable" | "undo-conflict"
+  | "undo-unavailable" | "undo-conflict" | "undo-moved" | "undo-together"
   | "test-preview-required" | "test-busy"
   | "github-invalid-source" | "github-unreachable" | "github-rate-limited" | "github-moved"
   | "github-not-found" | "github-too-large"
@@ -552,7 +552,7 @@ export type McpSecretStatus = {
 };
 
 export type McpTestStatus =
-  | "ok" | "failed" | "timeout" | "runner-missing" | "needs-secret" | "unsupported" | "stale-preview";
+  | "ok" | "failed" | "timeout" | "runner-missing" | "needs-secret" | "needs-login" | "unsupported" | "stale-preview";
 export type McpTestSummary = {
   status: McpTestStatus; toolsCount?: number; testedAt: string; stale: boolean; messageCode: string;
 };
@@ -700,7 +700,8 @@ export type McpConfirmation = {
   kinds: McpConfirmationKind[];                 // usually one; e.g. ["changed-outside","overwrite-different"]
   confirmToken: string;
   items: McpConfirmationItem[];
-  envVars?: Array<{ name: string; exists: boolean; createdBySkillHub: boolean; action: "set" | "delete" }>;
+  envVars?: Array<{ name: string; exists: boolean; createdBySkillHub: boolean; action: "set" | "delete";
+                    usedBy?: string[] }>;     // other servers that read this variable
   undoable: boolean;                            // true for everything except an expired history rollback
 };
 
@@ -758,10 +759,11 @@ export type McpOpenLocationRequest = { clientId: McpClientId; scope?: McpScope; 
 
 // ---------- paste / github ----------
 export type McpPasteFormat =
-  | "mcp-servers" | "named" | "single" | "codex-toml" | "codex-json" | "vscode" | "opencode" | "readme";
+  | "mcp-servers" | "named" | "single" | "codex-toml" | "codex-json" | "vscode" | "opencode" | "readme"
+  | "add-command";
 export type McpSkipReason =
   | "secret-in-args" | "shell-command" | "unsupported-transport" | "invalid-name" | "too-many-args"
-  | "invalid-url" | "codex-structured-env" | "unknown-type";
+  | "invalid-url" | "codex-structured-env" | "command-option" | "unknown-type";
 export type McpCandidate = {
   key: string;                                  // stable within this result
   name: string; nameSuggested: boolean; nameValid: boolean;
@@ -773,6 +775,7 @@ export type McpCandidate = {
   secrets: Array<{ kind: "env" | "header"; name: string; envVar: string | null;
                    hasPastedValue: boolean; placeholder: boolean }>;
   warnings: Array<"windows-cmd-unwrapped" | "needs-folder-path" | "docker-needs-running" | "readme-example">;
+  pathArgs: number[];                           // positions in input.args that hold an example path
   variants: Array<{ key: string; targetDisplay: string; preferred: boolean }>; // same-name README variants
 };
 export type McpPasteResult = {
@@ -819,6 +822,7 @@ export type McpTestPreview = {
   runner: { name: string; found: boolean; pathDisplay?: string;
             installHint?: { kind: "node" | "uv" | "docker" | "python"; url: string } } | null;
   missingSecrets: string[];
+  cwd?: string;                                 // the folder the command starts in, ~-redacted
   previewToken: string;
   timeoutSeconds: 20;
 };
@@ -828,6 +832,7 @@ export type McpTestResult = {
   toolsCount?: number; serverName?: string; serverVersion?: string;
   messageCode: string;                          // i18n key suffix, e.g. "runner-missing"
   message: string;                              // secret-redacted, ≤ 240 chars
+  detail?: string;                              // what the program or server itself said; secret-redacted
 };
 
 export type McpTemplateId =
@@ -962,13 +967,13 @@ async fn mcp_set_cell(
 | `mcp_parse_paste` | `McpParsePasteRequest` → `McpPasteResult` | none | – | §3.6. No writes. Pasted secret values go to an in-memory `PasteVault` (≤ 64 handles, 15 min TTL, cleared after use) and **are not returned**. | `paste-too-large` (>256 KiB), `paste-unrecognized` (returned as `format:"unrecognized"`, not thrown) |
 | `mcp_import_github` | `McpGithubRequest` → `McpPasteResult` | none | – | §3.8 (M1-8). Network only to `api.github.com` and `raw.githubusercontent.com`. Old `import_mcp_github_config` stays registered, unchanged. | `github-*` |
 | `mcp_add_servers` | `McpAddRequest` → `McpWriteOutcome` | write | `overwrite-different` for a same-name conflict the user did not explicitly choose (`onConflict:"overwrite"` from the batch list counts as confirmed **only** for conflicts that list showed); `changed-outside`; `overwrite-env-var`; `inline-secret` | Steps: (1) validate inputs (2.2, 2.5, URL rules mcp_mutation.rs:1417-1447); (2) insert or update `mcp_servers` + operation row; (3) apply HKCU vars (§3.9); (4) per-client transactions; (5) set cells. Unsupported clients are `skipped` with a reason, not an error. The result `undoToken` undoes the whole add. | `invalid-input`, `invalid-name`, `name-taken` (when `onConflict` is missing), `paste-expired` (frontend re-parses silently and retries once) |
-| `mcp_update_server` | `McpUpdateRequest` → `McpWriteOutcome` | write | `changed-outside` for clients whose entry was edited outside | Name must equal the stored name. `expectedRevision` must match, otherwise `revision-conflict`. Transport switch clears incompatible spec fields (stdio→http drops command, args, env and cwd; http→stdio drops url and headers; HKCU vars are untouched). Re-projects to every enabled cell. Omitted secret `value` keeps the stored value. | `revision-conflict`, `invalid-*` |
+| `mcp_update_server` | `McpUpdateRequest` → `McpWriteOutcome` | write | `changed-outside` for clients whose entry was edited outside | Name must equal the stored name. `expectedRevision` must match, otherwise `revision-conflict`. Transport switch clears incompatible spec fields (stdio→http drops command, args, env and cwd; http→stdio drops url and headers; HKCU vars are untouched). Re-projects to every enabled cell. Omitted secret `value` keeps the stored value. A new address and the key typed for it travel in this one request, so neither is ever saved without the other. Two keys with different values for one variable are refused with `batch-env-conflict` (`first`, `second`: the key names). | `revision-conflict`, `invalid-*` |
 | `mcp_remove_server` | `McpRemoveRequest` → `McpWriteOutcome` | write | **always** on the first call: `remove-from-library` (lists every client entry to be removed and the SkillHub-created env vars that would become unused, unticked by default) or `remove-from-client` (Codex: delete the entry instead of only disabling it) | Library removal soft-deletes the server and removes every client entry (user, local and project scopes that are writable, plus `.mcp.json` entries SkillHub wrote and nobody changed since). Readonly bindings are listed as "保持不变"; a project entry left behind is reported as skipped. | `not-found` |
 | `mcp_undo` | `McpUndoRequest` → `McpWriteOutcome` | write | none (toast affordance right after the action) | §4.4 entry-level undo per client plus restoring the library before-state and env vars. Records an `undo` operation, so it can be undone too. Conflicts are reported per client. | `undo-unavailable` |
 | `mcp_rollback` | `McpRollbackRequest` → `McpWriteOutcome` | write | **always** `rollback` on the first call (fix for McpCenter.tsx:805-813) | `operationId`: same as undo, from the history drawer. `legacySnapshotId`: the pre-3.3 byte-level `rollback_mcp_snapshot` (mcp_mutation.rs:876-1043), with a descriptor listing files. | `undo-unavailable`, `undo-conflict` (per client inside `results`) |
 | `mcp_set_secret` | `McpSetSecretRequest` → `McpWriteOutcome` | write | `overwrite-env-var` when HKCU already has the name and SkillHub did not create it; `inline-secret` when `mode:"inline"` | §3.9. Re-projects affected enabled cells, e.g. adds the `env_vars` reference. Value is never returned or logged. | `secret-name-invalid`, `secret-name-reserved`, `secret-value-invalid`, `env-write-failed` |
-| `mcp_test_preview` | `McpTestPreviewRequest` → `McpTestPreview` | none | – | Builds the exact command line (or URL), resolves the runner on the effective PATH **without spawning** (§3.10), lists missing secrets, returns `previewToken = HMAC(k_local, serverId‖specRevision‖commandLine‖url)`. | `not-found` |
-| `mcp_test_server` | `McpTestRequest` → `McpTestResult` | test lock (§3.10), not the write lock | the UI shows the preview before the first test per `specRevision` | Requires a `previewToken` that matches the current revision, otherwise `status:"stale-preview"`. Starts the process, sends `initialize`, `notifications/initialized` and `tools/list` only, with a 20 s deadline, then kills the tree. HTTP: POST `initialize` + `tools/list`. Saves `test_json`. Emits `mcp-test-progress`, then `mcp-library-changed{reason:"test"}`. | `test-preview-required`, `test-busy` |
+| `mcp_test_preview` | `McpTestPreviewRequest` → `McpTestPreview` | none | – | Builds the exact command line (or URL), resolves the runner on the effective PATH **without spawning** (§3.10), lists missing secrets, returns `previewToken = HMAC(k_local, serverId‖specRevision‖resolved program‖folder‖unmasked args‖commandLine‖url)`. `cwd` is the folder the command starts in. | `not-found` |
+| `mcp_test_server` | `McpTestRequest` → `McpTestResult` | test lock (§3.10), not the write lock | the UI shows the preview before the first test per `previewToken` (an undo brings a `specRevision` back with another command) | Requires a `previewToken` that matches the current revision, otherwise `status:"stale-preview"`. Starts the process, sends `initialize`, `notifications/initialized` and `tools/list` only, with a 20 s deadline, then kills the tree. HTTP: POST `initialize` + `tools/list`. Saves `test_json`. Emits `mcp-test-progress`, then `mcp-library-changed{reason:"test"}`. | `test-preview-required`, `test-busy` |
 | `mcp_export_json` | `McpExportRequest` → `McpExportResult` | none | – | Masked export: every secret value becomes `SECRET_MASK`; references stay (`${NAME}`); masked args stay masked. There is no "reveal" in 3.3.0 (§8 Q6). | – |
 | `mcp_resync` | `McpResyncRequest` → `McpWriteOutcome` | write | `changed-outside` / `resync` listing every entry that differs from the library | "按这里的开关重写各工具配置" (⋯ menu). Also used by the `windows-fix` and `out-of-date` issue actions, which need no confirmation because the content is semantically equal or was written by SkillHub. | – |
 | `mcp_resolve_changed_outside` | `McpResolveChangeRequest` → `McpWriteOutcome` | write | `take:"library"`: `changed-outside`. `take:"file"`: `resync`, listing the other enabled clients that will receive the adopted version. | Minimum M1-5 needed for the decision guard (I6). `file` re-imports that client's entry into the spec, then re-projects to the other enabled clients. | – |
@@ -993,6 +998,7 @@ The frontend maps each `code` to i18n `mcp.err.<code>` (zh, en, ko) and shows on
 | `config-parse-failed` | {client} 的配置文件格式有误，SkillHub 没有改动它。 | 打开文件位置 |
 | `config-too-large` | {client} 的配置文件超过 2 MB，SkillHub 不写入。 | 打开文件位置 |
 | `config-changed` | {client} 正在改写自己的配置，稍后点按重试。 | 重试 (the backend already retried twice, §4.2) |
+| `config-busy` | {client} 的配置文件正被占用，所以什么都没改。关掉 {client} 再试一次。 | – (a saved key is being replaced and not every file can be written: checked before anything changes) |
 | `client-not-installed` | 没有检测到 {client}。 | – |
 | `transport-unsupported` | {client} 只支持本地命令方式的 MCP。 | – |
 | `codex-structured-env` | 这一项使用了 SkillHub 暂不支持的写法，保持只读。 | 打开文件位置 |
@@ -1003,13 +1009,15 @@ The frontend maps each `code` to i18n `mcp.err.<code>` (zh, en, ko) and shows on
 | `github-moved` | 这个 GitHub 仓库已改名或迁移，请用新的 owner/repo。 | – |
 | `github-rate-limited` | GitHub 暂时限制了访问，请稍后再试。 | 重试 |
 | `undo-conflict` | {client} 里的 {server} 之后又被改过，没有撤销这一项。 | 打开文件位置 |
+| `undo-moved` | {client} 现在用另一个配置文件，没有撤销它。 | 打开文件位置 |
+| `undo-together` | 这个 MCP 的密钥后来又改过，或者在别处没能撤销。{client} 里的先保持不变，免得地址和密钥对不上。 | – |
 | `revision-conflict` | 这个 MCP 刚被改过，已重新载入。 | (reload the drawer) |
 | `engine` | (backend zh message as-is) | 导出排错报告 (S1-9) |
 
 ### 3.6 Paste parser (`mcp_paste.rs`, M0-6): shared by paste, GitHub and import
 
 - **Input:**
-  1. Strip a surrounding code fence (`` ``` `` with any language).
+  1. Try the whole text as JSON/JSONC or TOML, then every fenced block. Only when none of them is a config, look for a `codex mcp add` / `claude mcp add` command, so a command inside a comment or beside a config never wins. A command with an unknown option or an option without its value is skipped with `command-option`; an address that is none with `invalid-url`. Nothing is guessed.
   2. Remove a BOM.
   3. JSONC tolerance: comments and trailing commas, reusing the logic of `strip_json_comments` / `strip_json_trailing_commas` (mcp_center.rs:1023-1126), made `pub(crate)`.
 - **Recognition order:**
@@ -1040,7 +1048,7 @@ The frontend maps each `code` to i18n `mcp.err.<code>` (zh, en, ko) and shows on
   - **Header values** are always treated as secrets.
 - **Args:**
   - Arguments containing `=` are kept. `--port=3000` is never dropped; this fixes `contains_credential_like_value`, mcp_github_import.rs:415-421 (bug MCP#8).
-  - An argument that is a credential is **not silently dropped**. The candidate is `skipped` with `secret-in-args`. A credential means: `has_common_secret_prefix(v) || is_sensitive_assignment(v)`, or the value following an `is_sensitive_argument_key` flag (mcp_mutation.rs:1329-1389, made `pub(crate)`).
+  - An argument that is a credential is **not silently dropped**. The candidate is `skipped` with `secret-in-args`. A credential means: `has_common_secret_prefix(v) || is_sensitive_assignment(v) || carries_credentials(v)` (`scheme://user:password@host`, `Bearer …`), or the value following an `is_sensitive_argument_key` flag (mcp_mutation.rs:1329-1389, made `pub(crate)`).
 - **`exists`:**
   - compare by `name_key` with the library;
   - `same` if `hash(projection)` equals the library and every client file;
@@ -1107,7 +1115,7 @@ The frontend maps each `code` to i18n `mcp.err.<code>` (zh, en, ko) and shows on
   - Errors are built without the value.
   - The `Debug` impl of request structs redacts `value`: implement `Debug` manually.
   - Tauri IPC logging stays off.
-  - Frontend inputs are `type="password"`, `autoComplete="off"`, `spellCheck={false}`, and are cleared after the call settles.
+  - Frontend inputs are `type="password"`, `autoComplete="off"`, `spellCheck={false}`, and are cleared after the call settles. Exception: a key typed in the edit drawer stays in its masked field when the save was cancelled or failed, so the next save cannot send a new address with the old key.
 
 ### 3.10 Test connection (`mcp_probe.rs`, M1-2)
 
@@ -1136,7 +1144,7 @@ The frontend maps each `code` to i18n `mcp.err.<code>` (zh, en, ko) and shows on
   - Use `ureq` with `.redirects(0)`.
   - Legacy `sse` transport: `status:"unsupported"`, message "暂不支持测试旧版 SSE 连接".
 - **Deadline:** 20 s for the whole test. The tree is killed on success, failure or timeout.
-- **Message redaction:** replace every known secret value (≥ 4 chars) and the user profile path with `••••` / `~`, truncate to 240 chars, and map known failures to a `messageCode`: `runner-missing`, `needs-secret`, `exit-early`, `timeout`, `http-401`, `http-404`, `invalid-response`.
+- **Message redaction:** replace every known secret value (≥ 4 chars) and the user profile path with `••••` / `~`, truncate to 240 chars, and map known failures to a `messageCode`: `runner-missing`, `needs-secret`, `needs-login`, `exit-early`, `timeout`, `http-401`, `http-404`, `http-redirect`, `http-error`, `unreachable`, `server-error`, `invalid-response`. `detail` carries what the program or server itself said (redacted). A 401/403 without any key sent is `needs-login`; with a key it is `failed` + `http-401`.
 - **Concurrency:** one test per server; at most 2 tests at once (`test-busy`). The test does not take `MCP_MUTATION_LOCK`, because it never touches configs.
 - **Persistence:** the summary goes to `mcp_servers.test_json` with `specRevision`. It is `stale` when the revision changes.
 
@@ -1211,6 +1219,8 @@ pub(crate) fn dry_run_entry_changes(context: &McpMutationContext, changes: &[Ent
   1. If the whole file's sha256 still equals the operation's applied sha256 **and** the engine snapshot still exists, restore the snapshot bytes. This is byte-identical, satisfying the M0-3 acceptance "撤销后文件和原来逐字节一致".
   2. Otherwise parse the current file. If the current entry equals `after`, write `before` back (Upsert, or Remove when `before` is null) through `apply_entry_changes_now`. Other keys, such as the ones Claude Code rewrote, stay as they are.
   3. Otherwise report `undo-conflict` for that client. Other clients still undo (I8).
+- **One rule for every target:** it is undone only when its file could be read (or does not exist), its path is the one that was written (`path_binding`), and its content is what SkillHub wrote. Otherwise its file, its keys and its library record stay. A server whose address or keys would no longer match stays everywhere (`undo-together`); a removed server stays removed when its key was saved anew since. The operation then stays undoable, and a later try undoes the rest.
+- **The undo data is complete before the first change:** every planned entry and every variable with its value before, also "did not exist". An operation left in `applying` by an earlier run can be undone like any other.
 - Then restore the library rows and env vars, and record an `undo` operation that can itself be undone.
 - `undoAvailable = state ∈ {applied, partial} && now < expires_at && undo_protected != NULL && no later operation touched the same (server, client) entries`. A later touch gives `superseded`; the drawer then offers only "回到这一步之前", which is a rollback of every later operation in reverse order, behind a confirmation.
 - `name-reused`: the undo (or rollback chain) would bring back a server record whose name another record now holds (for example a removal followed by an import of the same name, which hard-deletes the soft-deleted row). Neither undo nor rollback is offered, and both refuse with `undo-unavailable` before any env, library or file write. A library transaction that fails after the env step puts the variables and their records back.
@@ -1225,7 +1235,7 @@ pub(crate) fn dry_run_entry_changes(context: &McpMutationContext, changes: &[Ent
 - `prune_snapshot_store` (2769-2859): non-committed manifests older than `SNAPSHOT_TTL_MS` are removed, as the `Err` branch at 2821-2834 already does. Today they are counted as protected orphans forever (2816-2820).
 - `mcp_resolve_stuck_transaction` sets `abandoned-external-change` on demand.
 - Recovery runs only inside write commands. Reads never fail because of a stuck manifest (bug MCP#10).
-- Operations left in `applying` after a crash become `interrupted` at the next write. Cells always come from the files (§4.6), so the UI shows the truth.
+- Operations left in `applying` by an earlier run of SkillHub count as `interrupted` at once and can be undone; the row is updated at the next write. Cells always come from the files (§4.6), so the UI shows the truth.
 
 ### 4.6 Cell state computation (snapshot)
 
@@ -1356,14 +1366,14 @@ The component tree is under `app-next/src/mcp/`. `McpCenter.tsx` re-exports `Mcp
 | error | amber ⚠, "写入失败，点按重试" | retry the desired state |
 | unsupported | ⊘ greyed; tooltip reason ("Claude Desktop 只支持本地命令" / "名称里有点号，{client} 不接受") | none (disabled) |
 | readonly | 🔒 greyed; tooltip reason | none |
-| blocked: needs-inline-consent | lock-open icon "需要确认" | small confirm dialog: "{client} 不支持引用环境变量。要把 {names} 的值直接写进 {client} 的配置文件吗？只有这个文件里会有明文。" [写入] calls `setCell({enabled:true, allowInline:true})` |
-| changed-outside | ⚑ "在外部被改过" | popover: [采用文件中的版本] / [用库里的版本覆盖] → `resolveChange` → confirmation dialog |
+| blocked: needs-inline-consent | lock-open icon "需要确认" | small confirm dialog: "{client} 不支持引用环境变量。要把 {names} 的值直接写进 {client} 的配置文件吗？只有这个文件里会有明文。" [写入] calls `setCell({enabled:true, allowInline:true})`. A tool that can read a variable (`secretReference` other than `none`) gets other words; when the key is kept only in SkillHub, the first choice is [存成变量（推荐）], which opens the key editor |
+| changed-outside | ⚑ "外部改过" / "外部删掉了" / "外部新增的" | popover: [采用文件中的版本] / [用库里的版本覆盖] → `resolveChange` → confirmation dialog |
 | pending (frontend only) | spinner in **this cell only** | none |
 
   - Badges: `projectCount > 0` shows a small "+{n} 项目" badge; `outOfDate` and `windowsFixAvailable` are surfaced through the issue strip, not in the cell.
 - **Optimistic UI:** none for the final state. The cell spins, then shows the state computed by the snapshot, which comes from read-back (S0-4 parity). A failed write shows `error` in that cell plus the toast.
 - **First column:**
-  - status dot: grey 未测试, green 可用 · N 个工具, red 启动失败…, amber 需要 API Key;
+  - status dot: grey dash 未测试 (an empty circle means "off" in the cells), green 连接正常，发现 N 个工具, red 启动失败…, amber 需要 API Key;
   - the name;
   - `[测试]` (quiet text button);
   - the target line `runner · subject`, `+{extraArgCount} 个参数`, or the host;
@@ -1458,7 +1468,7 @@ API Key   名称 [CONTEXT7_API_KEY]  值 [••••••••] (显示 togg
      - When `runner.found` is false, the dialog instead shows "没有找到 uvx。[安装指引]" (opens `installHint.url` with the opener plugin; no download) and the run button is disabled.
      - When `missingSecrets` is non-empty: "需要先填写 API Key：…" [填写].
   3. `testServer({serverId, previewToken})`. The row dot shows `mcp-test-progress` phases as a spinner.
-  4. Result on the dot: "可用 · 12 个工具" / "启动失败：找不到 uvx" / "需要 API Key" / "超时（20 秒）" / "暂不支持测试旧版 SSE 连接".
+  4. Result on the dot: "连接正常，发现 12 个工具" / "启动失败：找不到 uvx" / "需要 API Key" / "超时（20 秒）" / "暂不支持测试旧版 SSE 连接".
 - Test runs **only** from this click path. Paste, import, browsing Discover and opening the page never test (contract F5).
 
 ### 6.7 Confirmation dialog (plain language)
@@ -1541,7 +1551,7 @@ No Registry this round (M1-3).
 | R12 | `claude_json_single_entry_change_touches_only_that_entry` (line-diff assertion on a 40-key fixture) | MCP#12 |
 | R13 | `claude_dollar_brace_env_and_bearer_headers_are_references_with_presence` | MCP#7 |
 | R14 | `per_client_failure_is_isolated`: fail the Cursor target through the test hook (2502-2522 pattern). Codex and Claude are written; the outcome statuses are correct; no other file is restored. | M1-4, I8 |
-| R15 | `remove_requires_confirmation_and_token_is_content_bound`: the token is accepted, then rejected after an external edit, which yields a fresh `needs-confirmation`, not an error | I6, #41 |
+| R15 | `remove_requires_confirmation_and_token_is_content_bound`: the token is accepted, then rejected after an external edit of a touched entry, which yields a fresh `needs-confirmation`, not an error | I6, #41 |
 | R16 | `overwrite_same_name_different_requires_confirmation_but_batch_overwrite_choice_counts` | I6 |
 | R17 | `undo_after_claude_rewrites_unrelated_keys_reverts_only_touched_entries` | MCP#3 |
 | R18 | `undo_reports_conflict_per_client_when_entry_changed_after_apply` | M1-9 |
@@ -1612,7 +1622,7 @@ Rewrite or retire the old suites:
 | D5 | Undo a toggle right away without starting any client | The file is byte-identical to before (M0-3) |
 | D6 | Undo after launching Claude Code (which rewrites `~/.claude.json`) | Only the context7 entry is reverted; Claude's other keys stay (MCP#3) |
 | D7 | Save the github key in the app | `reg query HKCU\Environment /v GITHUB_PERSONAL_ACCESS_TOKEN` exists; Claude config has `Bearer ${…}`; Codex has `bearer_token_env_var`; after restarting Codex, `/mcp` lists github; a grep of the SkillHub user-data folder for the token finds 0 hits (M1-1) |
-| D8 | Test context7 and fetch (uv missing) | "可用 · N 个工具"; "启动失败：找不到 uvx" with the guide; after each test no `node`/`npx`/`uvx` processes remain (M1-2) |
+| D8 | Test context7 and fetch (uv missing) | "连接正常，发现 N 个工具"; "启动失败：找不到 uvx" with the guide; after each test no `node`/`npx`/`uvx` processes remain (M1-2) |
 | D9 | Import the 4 GitHub repos (`github/github-mcp-server`, `microsoft/playwright-mcp`, `modelcontextprotocol/servers/tree/main/src/memory`, `upstash/context7`) | Candidates for each, or a clear reason in `skipped` (M1-8) |
 | D10 | Origin recipe on a machine without Origin | Detection runs only after "检查这台电脑"; once connected to Codex, it can still be added to Claude Code (#24) |
 | D11 | Release gate for templates | Run `mcp_test_server` on every template on a clean machine and record `verifiedAt`. Remove failing templates from that release. |
@@ -1653,7 +1663,7 @@ These clarify how the backend implements the contract. Nothing here changes a re
 5. **Add conflicts.** `onConflict` omitted with a same-name library server → `name-taken`. `"skip"` leaves that server untouched (results `skipped`, reason `entry-added-outside`); a same-name, different entry in a client file with `"skip"` skips that client. `"overwrite"` counts as the confirmation and also re-projects the other enabled clients.
 6. **Transport switch to an unsupported client.** After an update, a JSON client that no longer supports the transport (for example Claude Desktop and a remote server) has its entry removed and the cell turns off; Codex gets `enabled = false`.
 7. **Onboarding without import.** `mcp_import_from_clients({reason:"onboarding", clientIds: []})` sets `libraryInitialized` without importing anything.
-8. **Undo results.** Restored targets report `status:"undone"`. Entries changed after the operation are reported as a separate `failed` result with `error.code:"undo-conflict"` (`params.server` lists the names); the other clients still undo. Undo operations are themselves undoable.
+8. **Undo results.** Restored targets report `status:"undone"`. Entries changed after the operation are reported as a separate `failed` result with `error.code:"undo-conflict"`, `"undo-moved"`, `"undo-together"` or the reason the file could not be read (`params.server` lists the names); the other clients still undo. When nothing at all can be undone the command fails with that error and notes nothing. Undo operations are themselves undoable.
 9. **History.** Pre-3.3 snapshots appear as `kind:"legacy"` with `operationId:"legacy-<id>"` and `legacySnapshotId`; roll them back with `mcp_rollback({legacySnapshotId})`.
 10. **Arguments `cmd` interprets.** If an argument of an npx-family command contains `& | < > ^ % " ( ) !`, the Claude entry is written without `cmd /c` instead of handing those characters to the shell.
 11. **Opener allow-list.** `capabilities/default.json` now also allows the install-guide URLs (§3.10) and the template docs/help URLs (§3.7), so "安装指引" opens in the browser instead of falling back to copy.

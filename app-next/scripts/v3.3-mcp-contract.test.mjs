@@ -11,26 +11,33 @@ import {
   columnStats,
   errorText,
   filterServers,
+  headerTemplateFor,
   historyLabel,
   historyPartialText,
   isRemoteTarget,
+  issueText,
+  looksLikeGithub,
   normalizeCommand,
   outcomeToast,
   parseTimestamp,
+  plainEnvNameProblem,
+  plainEnvValueProblem,
   rememberAck,
-  sameConfirmation,
   sanitizeServerName,
   serverMatchesQuery,
   skippedLines,
   sortIssues,
   splitCommandLine,
   targetLine,
-  testAckKey,
+  testFixes,
+  testHint,
   testText,
+  testTone,
   validateEnvName,
   validateRemoteUrl,
   validateServerName
 } from "../src/mcp/mcpLogic.ts";
+import { looksLikeMcpConfig } from "../src/mcpBridge.ts";
 
 const src = new URL("../src/", import.meta.url);
 const read = path => readFile(new URL(path, src), "utf8");
@@ -142,7 +149,6 @@ test("F4 secret inputs are masked, never autofilled and cleared after every requ
   assert.match(sheet, /\} finally \{\s*clearSecretState\(\);/);
   assert.match(sheet, /function clearSecretState\(\) \{\s*setSecrets\(rows => rows\.map\(row => \(\{ \.\.\.row, value: "" \}\)\)\);/);
   const drawer = code["McpEditDrawer.tsx"];
-  assert.match(drawer, /\} finally \{\s*setNewSecrets\(rows => rows\.map\(row => \(\{ \.\.\.row, value: "" \}\)\)\);/);
   assert.match(drawer, /\} finally \{\s*setSecretValues\(current => \(\{ \.\.\.current, \[secret\.name\]: "" \}\)\);/);
   for (const [name, source] of Object.entries(code)) assert.doesNotMatch(source, /console\.(log|info|warn|error|debug)/, name);
   // Pasted values stay in the backend vault: the sheet sends handles, never re-reads them.
@@ -251,11 +257,14 @@ test("page rules: one write at a time, generation guard, no polling while hidden
   for (const [name, source] of Object.entries(code)) assert.doesNotMatch(source, /setInterval\(/, `${name} polls`);
   // busy → one automatic retry after 1 s (contract §3.5).
   assert.match(page, /if \(error\.code !== "busy"\) throw error;\s*await delay\(1000\);/);
-  // Confirmations only come from the backend's needs-confirmation outcome. A confirmed call that
-  // comes back with the same question under a fresh token (the token binds deleteEnvVars ticked in
-  // the dialog) is accepted once without asking again; anything that changed is asked again.
-  assert.match(page, /if \(outcome\.kind === "needs-confirmation"\) \{[\s\S]*?if \(approved && answer && sameConfirmation\(approved, outcome\.confirmation\)\) \{[\s\S]*?const next = await askConfirm\(outcome\.confirmation\);/);
-  assert.match(page, /approved = null;\s*continue;/);
+  // Confirmations only come from the backend's needs-confirmation outcome, and only the user's own
+  // answer carries a token: a question that comes back is shown again, with a line that says why.
+  const ask = page.slice(page.indexOf('if (outcome.kind === "needs-confirmation") {'), page.indexOf("await refresh();", page.indexOf('if (outcome.kind === "needs-confirmation") {')));
+  assert.match(ask, /const next = await askConfirm\(outcome\.confirmation, answer !== undefined\);\s*if \(!next\) return \{ status: "cancelled" \};\s*answer = next;\s*continue;/);
+  assert.doesNotMatch(page, /token: outcome\.confirmation\.confirmToken/);
+  // Ticking a variable in the removal dialog must not bring the question back (also in the preview).
+  assert.match(mcpPreview, /delete copy\.confirmToken;\s*delete copy\.deleteEnvVars;/);
+  assert.match(code["McpConfirmDialog.tsx"], /\{again && <p [^>]*role="alert">\{t\("mcp\.confirm\.again"\)\}<\/p>\}/);
   // Results appear where the user is: a fixed toast stack and the cell itself (brief §7 #4).
   assert.match(mcp["mcp.css"], /\.mcp-toast-stack \{\s*position: fixed;/);
 });
@@ -276,7 +285,7 @@ const t = (key, vars = {}) => {
     "mcp.row.extraArgs": "+{n} 个参数",
     "mcp.row.noTarget": "没有命令",
     "mcp.test.untested": "未测试",
-    "mcp.test.okTools": "可用 · {n} 个工具",
+    "mcp.test.okTools": "连接正常，发现 {n} 个工具",
     "mcp.test.runnerMissingNamed": "启动失败：找不到 {runner}",
     "mcp.test.status.needs-secret": "需要 API Key",
     "mcp.toast.enable": "已在 {clients} 启用 {servers}",
@@ -319,10 +328,133 @@ test("names, URLs and commands follow the contract rules", () => {
   assert.equal(argsContainCredential(["--port=3000", "task-master-ai"]), false);
   assert.equal(argsContainCredential(["--api-key", "abc123"]), true);
   assert.equal(argsContainCredential(["ghp_abcdefghijklmnopqrstu"]), true);
+  assert.equal(argsContainCredential(["run", "db-mcp", "postgresql://reader:hunter22@db"]), true);
+  assert.equal(argsContainCredential(["postgresql://reader:${DB_PASSWORD}@db", "http://localhost:8080/@x"]), false);
+  assert.equal(plainEnvValueProblem("postgresql://reader:hunter22@db"), true);
+  assert.equal(plainEnvValueProblem("https://example.test:8443/mcp"), false);
   assert.equal(validateEnvName("GITHUB_PERSONAL_ACCESS_TOKEN"), null);
   assert.equal(validateEnvName("PATH"), "reserved");
   assert.equal(validateEnvName("AI_SKILLHUB_X"), "reserved");
   assert.equal(validateEnvName("1X"), "pattern");
+  // A plain variable may have a system name; only its form is checked.
+  assert.equal(plainEnvNameProblem("SystemRoot"), false);
+  assert.equal(plainEnvNameProblem(""), false);
+  assert.equal(plainEnvNameProblem("MY-PORT"), true);
+  // `claude mcp add …` is an install command, never a start command.
+  assert.equal(normalizeCommand("claude", ["mcp", "add", "docs", "--", "npx", "docs"]).kind, "client-add");
+  assert.equal(normalizeCommand("codex.exe", ["mcp", "add-json", "docs"]).kind, "client-add");
+  assert.equal(normalizeCommand("claude", ["mcp", "serve"]).kind, "ok");
+  // An argument that only names a variable holds no key; a real one next to it is still caught.
+  assert.equal(argsContainCredential(["--header", "Authorization:${AUTH_HEADER}"]), false);
+  assert.equal(argsContainCredential(["--api-key", "${API_KEY}"]), false);
+  assert.equal(argsContainCredential(["--api-key=${env:API_KEY}"]), false);
+  assert.equal(argsContainCredential(["--header", "Authorization:Bearer abcdef123456"]), true);
+  assert.equal(argsContainCredential(["Authorization:${AUTH_HEADER}", "--token", "abc123"]), true);
+});
+
+test("only Authorization gets \"Bearer\"; both forms take the rule from one place", () => {
+  assert.equal(headerTemplateFor("authorization"), "bearer");
+  assert.equal(headerTemplateFor("x-api-key"), "raw");
+  assert.match(code["McpAddSheet.tsx"], /name: event\.target\.value, headerTemplate: headerTemplateFor\(event\.target\.value\)/);
+  assert.match(code["McpEditDrawer.tsx"], /headerTemplate: secret\.kind === "header" \? headerTemplateFor\(secret\.name\) : undefined/);
+});
+
+test("a GitHub address is recognised as the address bar gives it", () => {
+  for (const source of [
+    "owner/repo", "https://github.com/owner/repo", "github.com/owner/repo", "https://www.github.com/owner/repo.git",
+    "https://github.com/owner/repo?tab=readme-ov-file", "https://github.com/owner/repo#readme", "https://github.com/owner/repo/tree/main/src"
+  ]) assert.equal(looksLikeGithub(source), true, source);
+  for (const source of ["https://example.com/owner/repo", "https://x.dev/mcp?key=1", '{"a":1}', "npx -y pkg"]) assert.equal(looksLikeGithub(source), false, source);
+});
+
+test("Ctrl+V sends every MCP form the page can read to the MCP page", () => {
+  for (const text of [
+    '{"mcpServers":{"a":{"command":"npx"}}}',
+    '// my servers\n{ "mcpServers": { "a": { "url": "https://x.dev/mcp" } }, }',
+    '```json\n{ "servers": { "a": { "command": "npx" } } }\n```',
+    '"docs": { "command": "npx", "args": ["docs"] }',
+    '{"mcp":{"docs":{"type":"local","command":["npx","docs"]}}}',
+    '[mcp_servers.docs]\ncommand = "npx"',
+    "claude mcp add --transport http sentry https://mcp.sentry.dev/mcp"
+  ]) assert.equal(looksLikeMcpConfig(text), true, text);
+  for (const text of ["", "owner/repo", "https://github.com/owner/repo", '{"name":"skill"}', "D:\\skills\\pack", "# A skill about claude mcp add"]) assert.equal(looksLikeMcpConfig(text), false, text);
+});
+
+test("a test result says what it proves, and a failure offers what helps", () => {
+  const key = (name, vars) => (vars?.detail ? `${name}=${vars.detail}` : name);
+  assert.equal(testHint({ status: "ok" }, key), "mcp.test.okHint");
+  assert.equal(testHint({ status: "needs-login" }, key), "mcp.test.loginHint");
+  assert.equal(testHint({ status: "timeout" }, key, "npx"), "mcp.test.downloadHint");
+  assert.equal(testHint({ status: "timeout" }, key, "node"), undefined);
+  assert.equal(testHint({ status: "failed", detail: "HTTP 500" }, key, "npx"), "mcp.test.detail=HTTP 500");
+  assert.equal(testTone({ status: "needs-login", stale: false }), "warn");
+  assert.deepEqual(testFixes("http-401"), ["key"]);
+  assert.deepEqual(testFixes("http-404"), ["target"]);
+  assert.deepEqual(testFixes("timeout"), ["retry"]);
+  assert.deepEqual(testFixes("ok"), []);
+  // Every code the backend can send has its own sentence in all three languages.
+  const known = code["mcpLogic.ts"].slice(code["mcpLogic.ts"].indexOf("const known = ["));
+  const codes = [...known.slice(0, known.indexOf("]")).matchAll(/"([a-z0-9-]+)"/g)].map(match => match[1]);
+  assert.ok(codes.includes("unreachable"));
+  for (const lang of ["zh", "en", "ko"]) {
+    const dict = dictionary(lang);
+    for (const item of codes) assert.ok(dict.has(`mcp.test.msg.${item}`), `${lang} misses ${item}`);
+    for (const fix of ["key", "address", "command", "retry"]) assert.ok(dict.has(`mcp.test.fix.${fix}`), `${lang} misses fix ${fix}`);
+  }
+});
+
+test("an outside change is named: edited, deleted or added", () => {
+  const snapshot = reason => ({
+    clients: [{ id: "codex", label: "Codex" }],
+    servers: [{ id: "s1", name: "docs", cells: [{ clientId: "codex", state: "changed-outside", reason }] }]
+  });
+  const issue = { id: "i", kind: "changed-outside", clientId: "codex", serverId: "s1", action: "review-change" };
+  assert.equal(issueText(issue, snapshot("entry-removed-outside"), key => key), "mcp.resolve.title.removed");
+  assert.equal(issueText(issue, snapshot("entry-edited-outside"), key => key), "mcp.issue.changed-outside");
+  for (const lang of ["zh", "en", "ko"]) {
+    const dict = dictionary(lang);
+    for (const name of ["mcp.cell.changed", "mcp.cell.changedShort"]) {
+      const texts = ["", ".removed", ".added"].map(variant => dict.get(name + variant));
+      assert.ok(texts.every(Boolean), `${lang} ${name}`);
+      assert.equal(new Set(texts).size, 3, `${lang} ${name}`);
+    }
+  }
+  // "Not tested" is a dash; the empty circle belongs to "off" in the tool columns.
+  assert.match(mcp["mcp.css"], /\.mcp-status-dot\.tone-untested \{ height: 2px;/);
+});
+
+test("the edit drawer saves what was changed before it tests, and asks before throwing it away", () => {
+  const drawer = code["McpEditDrawer.tsx"];
+  const saveAll = drawer.slice(drawer.indexOf("async function saveAll("), drawer.indexOf("async function saveSecret("));
+  // A changed address and the key typed for it travel in one request, also through the key's own 保存.
+  assert.match(saveAll, /if \(dirty \|\| typedKeys\.length > 1\) return save\(\);/);
+  assert.match(drawer, /value: typed \? secretValues\[secret\.name\] : undefined/);
+  assert.match(drawer, /dirty && secretValues\[secret\.name\]\?\.trim\(\) \? save\(\) : saveSecret\(secret\)/);
+  // A typed key stays in its field until it is saved: after 取消 the next 保存 still sends it along.
+  const save = drawer.slice(drawer.indexOf("async function save("), drawer.indexOf("async function saveAll("));
+  assert.match(save, /if \(outcome\.status === "done" \|\| \([^\n]*"revision-conflict"\)\) \{\s*setSecretValues\(\{\}\)/);
+  assert.doesNotMatch(save.slice(save.indexOf("} finally {")), /setSecretValues|setNewSecrets/);
+  // A header removed and added again never takes over the old key unseen.
+  assert.match(drawer, /else if \(!secret\.value\.trim\(\) && removed\.some\([^\n]+\)\) \{\s*list\[`new-\$\{secret\.id\}`\] = "mcp\.edit\.keyAgain";/);
+  assert.match(drawer, /saveAll\(\)\.then\(saved => saved && props\.onTest\(detail\.id\)\)/);
+  assert.match(drawer, /saveAll\(\)\.then\(saved => saved && onClose\(\)\)/);
+  assert.match(drawer, /t\(unsaved \? "mcp\.edit\.saveAndTest" : "mcp\.row\.testConnection"\)/);
+  // Esc again goes back to editing; only the button discards.
+  const question = code["mcpUi.tsx"].slice(code["mcpUi.tsx"].indexOf("export function useDiscardQuestion("), code["mcpUi.tsx"].indexOf("type OverlayProps"));
+  assert.match(question, /if \(!unsaved\) onClose\(\);\s*else if \(asking\) keepEditing\(\);/);
+  for (const name of ["McpEditDrawer.tsx", "McpAddSheet.tsx"]) {
+    assert.match(code[name], /discard\.requestClose\(\)/, name);
+    assert.match(code[name], /<button autoFocus [^>]*onClick=\{discard\.keepEditing\}/, name);
+  }
+  // The run still goes through the page's preview and confirmation.
+  assert.doesNotMatch(drawer, /mcpApi\.test/);
+});
+
+test("coming back to the window refreshes the page, with reading commands only", () => {
+  const page = code["McpPage.tsx"];
+  assert.match(page, /function onFocus\(\) \{\s*if \(!document\.hidden\) void refresh\(\);\s*\}/);
+  assert.match(page, /window\.addEventListener\("focus", onFocus\)/);
+  assert.match(page, /window\.removeEventListener\("focus", onFocus\)/);
 });
 
 test("search matches only name, display name, runner, subject and host", () => {
@@ -375,10 +507,28 @@ test("outcome toasts, errors and history read as plain language", () => {
   assert.equal(parseTimestamp("1759917720000000000").getUTCFullYear(), 2025);
   assert.equal(testText(null, t), "未测试");
   assert.equal(testText(null, t, 1), "需要 API Key");
-  assert.equal(testText({ status: "ok", toolsCount: 12, testedAt: "", stale: false, messageCode: "ok" }, t), "可用 · 12 个工具");
+  assert.equal(testText({ status: "ok", toolsCount: 12, testedAt: "", stale: false, messageCode: "ok" }, t), "连接正常，发现 12 个工具");
   assert.equal(testText({ status: "runner-missing", testedAt: "", stale: false, messageCode: "runner-missing" }, t, 0, "uvx"), "启动失败：找不到 uvx");
   assert.deepEqual(sortIssues([{ id: "a", kind: "unimported", action: "import" }, { id: "b", kind: "write-failed", action: "retry" }]).map(item => item.id), ["b", "a"]);
-  assert.deepEqual(rememberAck(["x@1", "y@1"], testAckKey("x", 1)), ["y@1", "x@1"]);
+  assert.deepEqual(rememberAck(["x", "y"], "x"), ["y", "x"]);
+  // A confirmation belongs to the command that was shown; a version number comes back after an undo.
+  assert.match(code["McpPage.tsx"], /readAcks\(\)\.includes\(testPreview\.previewToken\)/);
+});
+
+test("an expired paste is sent again only when reading it again gives the same", () => {
+  const sheet = code["McpAddSheet.tsx"];
+  const retry = sheet.slice(sheet.indexOf('outcome.error.code === "paste-expired"'), sheet.indexOf('if (outcome.status === "done")'));
+  // A key is a number in the list that was read: in another list the same number can be another key.
+  assert.match(retry, /if \(JSON\.stringify\(fresh\.candidates\) !== JSON\.stringify\(result\?\.candidates\)\) \{[\s\S]*?resetChoices\(fresh\);[\s\S]*?return;\s*\}\s*outcome = await onSubmit\(\{ \.\.\.buildRequest\(\), pasteHandle: fresh\.pasteHandle/);
+});
+
+test("another variant of a pasted MCP starts without what was typed or ticked for the first", () => {
+  const sheet = code["McpAddSheet.tsx"];
+  const fields = sheet.slice(sheet.indexOf("type CandidateChoice = {"), sheet.indexOf("activeKey: string;"));
+  const perVariant = [...fields.matchAll(/^\s+(\w+): Record</gm)].map(match => match[1]);
+  const cleared = /const NOTHING_CHOSEN = \{([^\n]*)\};/.exec(sheet)[1];
+  for (const name of perVariant) assert.match(cleared, new RegExp(`\\b${name}: \\{\\}`), name);
+  assert.match(sheet, /activeKey: event\.target\.value, \.\.\.NOTHING_CHOSEN/);
 });
 
 // ---------- review fixes (v33/mcp-frontend-reviewed) ----------
@@ -417,6 +567,7 @@ test("every dynamic i18n key the page builds exists in zh, en and ko", () => {
   const keys = union("McpConfirmationKind", "export type McpConfirmationItem").flatMap(kind => [`mcp.confirm.${kind}.title`, `mcp.confirm.${kind}.body`]);
   for (const reason of ["transport", "readonly", "not-installed", "name"]) keys.push(`mcp.add.unavailable.${reason}`, `mcp.add.unavailableShort.${reason}`, `mcp.add.partial.${reason}`);
   for (const scope of ["user", "project", "local"]) keys.push(`mcp.scope.${scope}Short`);
+  for (const copy of ["title", "title.stored", "body", "body.stored", "body.plain"]) keys.push(`mcp.consent.${copy}`);
   for (const variant of ["", ".removed", ".added"]) {
     keys.push(`mcp.resolve.title${variant}`);
     for (const part of ["takeFile", "takeFileHint", "takeLibrary", "takeLibraryHint"]) keys.push(`mcp.resolve${variant}.${part}`);
@@ -452,19 +603,22 @@ test("opening the page and its drawers only reads (I1): effects call read comman
   assert.match(code["McpPage.tsx"], /mcpApi\.importFromClients\(\{ reason: "first-run" \}\)/);
 });
 
-test("the edit drawer keeps stored keys exactly: no secrets sent unless a key was added", () => {
+test("the edit drawer keeps stored keys exactly: no secrets sent unless a key was added, typed or removed", () => {
   const drawer = code["McpEditDrawer.tsx"];
   // A kept key goes back with the variable that holds it, for env keys too ("GITHUB_TOKEN": "${GH_PAT}").
-  assert.match(drawer, /const keepSecrets: McpSecretInput\[\] = detail\.secrets\.map\(secret => \(\{\s*kind: secret\.kind,\s*name: secret\.name,\s*envVar: secret\.envVar \?\? undefined,/);
+  assert.match(drawer, /const keepSecrets: McpSecretInput\[\] = detail\.secrets\.filter\(secret => !removed\.includes\(secret\.name\)\)\.map\(secret => \{[\s\S]{0,160}return \{\s*kind: secret\.kind,\s*name: secret\.name,\s*envVar: secret\.envVar \?\? undefined,/);
   // "user_env" without a value means "keep where it is stored"; "inline" would re-ask for consent.
-  assert.match(drawer, /headerTemplate: secret\.headerTemplate,\s*mode: "user_env",/);
-  assert.match(drawer, /secrets: added\.length === 0\s*\? undefined/);
+  assert.match(drawer, /const mode = typed \? keyMode\(secret\) : "user_env";/);
+  assert.match(drawer, /secrets: added\.length === 0 && removed\.length === 0 && typedKeys\.length === 0\s*\? undefined/);
   // cwd is always sent: omitted would keep a stored folder the user just cleared.
   assert.match(drawer, /cwd: form\.cwd\.trim\(\),/);
 });
 
 test("the add sheet asks before replacing and never sends an empty optional key", () => {
   const sheet = code["McpAddSheet.tsx"];
+  // A pasted key marked 不需要 is left out of the request and asks for nothing.
+  assert.match(sheet, /\(candidate\.input\.secrets \?\? \[\]\)\.filter\(secret => !choice\.unused\[secret\.name\]\)/);
+  assert.match(sheet, /if \(item\.choice\.unused\[secret\.name\]\) continue;/);
   // onConflict only from the user's 跳过/覆盖 choice; otherwise the backend asks (I6).
   assert.doesNotMatch(sheet, /input: manualInput\(\), onConflict/);
   assert.doesNotMatch(sheet, /exists === "new" \? "skip"/);
@@ -476,7 +630,7 @@ test("the add sheet asks before replacing and never sends an empty optional key"
   assert.match(sheet, /const problem = validateServerName\(item\.choice\.name\);\s*const existing = item\.candidate\.exists !== "new";\s*if \(problem\) candidateProblems\.set/);
 });
 
-test("skipped clients are named in the toast, and the same confirmation is not asked twice", () => {
+test("skipped clients are named in the toast", () => {
   const tr = (key, vars = {}) => {
     const table = {
       "mcp.list.sep": "、",
@@ -515,9 +669,10 @@ test("skipped clients are named in the toast, and the same confirmation is not a
   // invalid-input keeps the backend's exact zh reason (e.g. which field) in the zh UI.
   assert.equal(errorText({ code: "invalid-input", message: "工作目录需要是完整的文件夹路径。" }, tr), "工作目录需要是完整的文件夹路径。");
   assert.equal(errorText({ code: "invalid-input", message: "工作目录需要是完整的文件夹路径。" }, (key, vars) => (key === "mcp.err.backendDetail" ? "en" : tr(key, vars))), "填写的内容有误，请检查后再试。");
-  const confirmation = { kinds: ["remove-from-library"], confirmToken: "a", items: [], envVars: [{ name: "GH", exists: true, createdBySkillHub: true, action: "delete" }], undoable: true };
-  assert.equal(sameConfirmation(confirmation, { ...confirmation, confirmToken: "b" }), true);
-  assert.equal(sameConfirmation(confirmation, { ...confirmation, confirmToken: "b", envVars: [] }), false);
+  // A new key changes no file where the file only names the variable: the tool still needs a restart.
+  const keyOnly = { ...done, results: [{ clientId: "cursor", scope: "user", serverIds: ["s"], status: "unchanged", restartHint: true }], summary: { ...done.summary, kind: "secret", envVarNames: ["GH"] } };
+  assert.deepEqual(outcomeToast(keyOnly, tr).restartClients, ["cursor"]);
+  assert.match(code["McpPage.tsx"], /item\.status === "undone" \|\| item\.restartHint\)/);
 });
 
 test("the preview mock follows the backend's add and token rules", () => {
