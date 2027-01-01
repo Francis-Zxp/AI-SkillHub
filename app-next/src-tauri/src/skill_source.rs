@@ -3,6 +3,7 @@
 
 use crate::skillhub_error::SkillHubError;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub(crate) const MAX_INPUT_CHARS: usize = 2048;
@@ -30,6 +31,8 @@ pub(crate) struct ParsedSkillSource {
     pub display: String,
     pub github: Option<ParsedGithubSource>,
     pub local_path: String,
+    /// The skills an install command or a skills.sh page names; empty means all of them.
+    pub skills: Vec<String>,
     pub error: Option<SkillHubError>,
 }
 
@@ -42,6 +45,7 @@ impl ParsedSkillSource {
             display: String::new(),
             github: None,
             local_path: String::new(),
+            skills: Vec::new(),
             error: Some(error),
         }
     }
@@ -188,6 +192,7 @@ fn github_result(
             web_url,
         }),
         local_path: String::new(),
+        skills: Vec::new(),
         error: None,
     }
 }
@@ -350,6 +355,73 @@ fn local_candidate(text: &str) -> Option<PathBuf> {
     None
 }
 
+/// A README or skills.sh gives an install command instead of an address
+/// (`npx skills add owner/repo --skill pdf`, `/plugin marketplace add owner/repo`,
+/// `git clone https://github.com/owner/repo`): the source in it and the skills it names.
+fn read_install_command(text: &str) -> Option<(String, Vec<String>)> {
+    let words = text
+        .split_whitespace()
+        .map(strip_quotes)
+        .collect::<Vec<_>>();
+    let verb = words
+        .iter()
+        .position(|word| matches!(*word, "add" | "install" | "clone"))
+        .filter(|index| *index > 0)?;
+    let rest = &words[verb + 1..];
+    // `git clone -b feature/x <address>`: a full address is never an option's value.
+    let source = *rest
+        .iter()
+        .find(|word| word.contains("://") || word.starts_with("git@"))
+        .or_else(|| {
+            rest.iter()
+                .find(|word| !word.starts_with('-') && word.contains('/'))
+        })?;
+    let mut skills = Vec::new();
+    let mut naming = false;
+    for word in rest {
+        if let Some(name) = word.strip_prefix("--skill=") {
+            skills.push(name.to_string());
+        } else if matches!(*word, "--skill" | "-s") {
+            naming = true;
+            continue;
+        } else if naming && !word.starts_with('-') && *word != source {
+            skills.push(word.to_string());
+            continue;
+        }
+        naming = false;
+    }
+    skills.retain(|name| !name.is_empty() && name != "*");
+    let branch = rest
+        .iter()
+        .enumerate()
+        .find_map(|(index, word)| match *word {
+            "-b" | "--branch" => rest.get(index + 1).copied(),
+            _ => word.strip_prefix("--branch="),
+        });
+    let source = match branch {
+        Some(branch) if words[verb] == "clone" => {
+            let address = source.trim_end_matches('/').trim_end_matches(".git");
+            format!("{address}/tree/{branch}")
+        }
+        _ => source.to_string(),
+    };
+    Some((source, skills))
+}
+
+/// The part of a skills.sh address after the host: `owner/repo/skill`.
+fn skills_sh_rest(text: &str) -> Option<&str> {
+    let lower = text.to_ascii_lowercase();
+    [
+        "https://skills.sh/",
+        "https://www.skills.sh/",
+        "skills.sh/",
+        "www.skills.sh/",
+    ]
+    .iter()
+    .find(|prefix| lower.starts_with(**prefix))
+    .map(|prefix| &text[prefix.len()..])
+}
+
 /// §4.7. At most one `fs::metadata` call; never touches the network.
 pub(crate) fn parse_skill_source_input(raw: &str) -> ParsedSkillSource {
     let input = raw.to_string();
@@ -372,6 +444,7 @@ pub(crate) fn parse_skill_source_input(raw: &str) -> ParsedSkillSource {
             display: "MCP 配置".to_string(),
             github: None,
             local_path: String::new(),
+            skills: Vec::new(),
             error: None,
         };
     }
@@ -387,6 +460,7 @@ pub(crate) fn parse_skill_source_input(raw: &str) -> ParsedSkillSource {
                 display: display.clone(),
                 github: None,
                 local_path: display,
+                skills: Vec::new(),
                 error: None,
             },
             Ok(metadata) if metadata.is_file() && is_package => ParsedSkillSource {
@@ -396,6 +470,7 @@ pub(crate) fn parse_skill_source_input(raw: &str) -> ParsedSkillSource {
                 display: display.clone(),
                 github: None,
                 local_path: display,
+                skills: Vec::new(),
                 error: None,
             },
             Ok(_) => ParsedSkillSource::invalid(
@@ -415,8 +490,23 @@ pub(crate) fn parse_skill_source_input(raw: &str) -> ParsedSkillSource {
             ),
         };
     }
+    let (mut text, mut skills) =
+        read_install_command(text).unwrap_or_else(|| (text.to_string(), Vec::new()));
+    if let Some([owner, repo, skill @ ..]) = skills_sh_rest(&text).map(github_segments).as_deref() {
+        skills.extend(skill.first().map(|name| name.to_string()));
+        text = format!("{owner}/{repo}");
+    } else if let Some((repo, skill)) = text.split_once('@') {
+        // `owner/repo@skill`, as the skills tool prints it.
+        if github_rest(&text).is_none() && repo.split('/').count() == 2 && !repo.contains(':') {
+            skills.push(skill.to_string());
+            text = repo.to_string();
+        }
+    }
+    let text = text.as_str();
     if let Some(rest) = github_rest(text) {
-        return parse_github_url(&input, rest);
+        let mut parsed = parse_github_url(&input, rest);
+        parsed.skills = skills;
+        return parsed;
     }
     let lower = text.to_ascii_lowercase();
     if lower.starts_with("http://")
@@ -438,7 +528,9 @@ pub(crate) fn parse_skill_source_input(raw: &str) -> ParsedSkillSource {
         && valid_repo(segments[1])
         && segments[0] != "."
     {
-        return github_result(&input, segments[0], segments[1], "", "");
+        let mut parsed = github_result(&input, segments[0], segments[1], "", "");
+        parsed.skills = skills;
+        return parsed;
     }
     if text.starts_with("./")
         || text.starts_with(".\\")
@@ -453,6 +545,51 @@ pub(crate) fn parse_skill_source_input(raw: &str) -> ParsedSkillSource {
         );
     }
     ParsedSkillSource::invalid(&input, "unknown", SkillHubError::code("INPUT_UNRECOGNIZED"))
+}
+
+/// A hit of the public skill directory skills.sh.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PublicSkill {
+    pub name: String,
+    /// `owner/repo`
+    pub source: String,
+    pub installs: u64,
+}
+
+/// The answer of `https://skills.sh/api/search`. Anything that isn't a GitHub repository with a
+/// plain skill name is left out: a hit becomes an address the add window opens.
+pub(crate) fn public_skills_in(answer: &serde_json::Value) -> Vec<PublicSkill> {
+    let text = |hit: &serde_json::Value, key: &str| {
+        hit.get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    answer
+        .get("skills")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|hit| {
+            let (name, source) = (text(hit, "name"), text(hit, "source"));
+            let (owner, repo) = source.split_once('/')?;
+            let plain = !name.is_empty()
+                && name.chars().count() <= 100
+                && !name.contains(|c: char| {
+                    c.is_whitespace() || c.is_control() || "/@?#\"'".contains(c)
+                });
+            (valid_owner(owner) && valid_repo(repo) && plain).then(|| PublicSkill {
+                installs: hit
+                    .get("installs")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or_default(),
+                name,
+                source,
+            })
+        })
+        .take(30)
+        .collect()
 }
 
 /// Paths of `.zip`/`.skill` files and existing folders from a native drop,
@@ -762,44 +899,32 @@ pub(crate) fn library_skill_dir(root: &Path, folder: &str, relative: &str) -> Op
     candidate.join("SKILL.md").is_file().then_some(candidate)
 }
 
-/// Every skill directory under `scope` (relative POSIX paths), bounded.
+/// Every skill under `scope` (relative POSIX folder paths), bounded. A skill kept in several
+/// folders is listed once, by the copy the library will show.
 pub(crate) fn enumerate_skill_dirs(scope: &Path) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut stack = vec![(scope.to_path_buf(), 0usize)];
-    let mut visited = 0usize;
-    while let Some((dir, depth)) = stack.pop() {
-        visited += 1;
-        if visited > 20_000 || found.len() >= MAX_PROBE_SKILLS || depth > 12 {
-            break;
-        }
-        if crate::external_skills::is_link(&dir) {
-            continue;
-        }
-        if dir.join("SKILL.md").is_file() {
-            let relative = dir
-                .strip_prefix(scope)
+    if crate::external_skills::is_link(scope) {
+        return Vec::new();
+    }
+    let mut names = HashSet::new();
+    let mut found = crate::collect_skill_dirs_from_source(scope)
+        .into_iter()
+        .filter(|dir| {
+            let name = crate::read_skill_name(&dir.join("SKILL.md")).unwrap_or_else(|| {
+                dir.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string()
+            });
+            names.insert(crate::normalize_skill_lookup(&name))
+        })
+        .take(MAX_PROBE_SKILLS)
+        .map(|dir| {
+            dir.strip_prefix(scope)
                 .unwrap_or(&dir)
                 .to_string_lossy()
-                .replace('\\', "/");
-            found.push(relative);
-        }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if matches!(
-                name.as_str(),
-                ".git" | "node_modules" | "target" | ".skillhub-extracted" | "__pycache__"
-            ) || name == crate::ROUTER_HUB_FOLDER
-            {
-                continue;
-            }
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                stack.push((entry.path(), depth + 1));
-            }
-        }
-    }
+                .replace('\\', "/")
+        })
+        .collect::<Vec<_>>();
     found.sort();
     found
 }
@@ -1183,6 +1308,7 @@ pub(crate) struct AdoptReport {
 /// Maps the inventory roots to catalog agents (`codex-legacy` → codex).
 fn adopt_agent_id(root_agent: &str) -> String {
     match root_agent {
+        "claude-custom" => "claude".to_string(),
         "codex-legacy" | "codex-custom" => "codex".to_string(),
         "workbuddy-ai" | "workbuddy-custom" => "workbuddy".to_string(),
         other => other.to_string(),
@@ -1226,6 +1352,7 @@ pub(crate) fn build_adopt_candidates(
         });
     }
     let mut seen_hashes: HashMap<String, String> = HashMap::new();
+    let mut copies = Vec::new();
     let mut candidates = by_canonical.into_values().collect::<Vec<_>>();
     candidates.sort_by(|left, right| {
         left.name
@@ -1255,11 +1382,29 @@ pub(crate) fn build_adopt_candidates(
             Some(first) => {
                 candidate.state = "duplicate".to_string();
                 candidate.duplicate_of = first.clone();
+                copies.push((
+                    first.clone(),
+                    candidate.agent_ids.clone(),
+                    candidate.locations.clone(),
+                ));
             }
             None => {
                 seen_hashes.insert(candidate.content_hash.clone(), candidate.id.clone());
             }
         }
+    }
+    // The tools that hold another copy have the skill too: adopting it must not hand them a
+    // second entry.
+    for (first, agents, locations) in copies {
+        let Some(first) = candidates.iter_mut().find(|item| item.id == first) else {
+            continue;
+        };
+        for agent in agents {
+            if !first.agent_ids.contains(&agent) {
+                first.agent_ids.push(agent);
+            }
+        }
+        first.locations.extend(locations);
     }
     for candidate in &mut candidates {
         candidate.selected_by_default = candidate.state == "new";
@@ -1509,6 +1654,52 @@ pub(crate) struct AgentSkillInventory {
     pub scanned_at: String,
 }
 
+/// A link that points to nothing. One whose drive or network share is not there right now is
+/// only out of reach, so it does not count.
+fn is_dead_link(path: &Path) -> bool {
+    crate::external_skills::is_link(path)
+        && crate::delivery_link_target(path).is_some_and(|target| {
+            matches!(target.try_exists(), Ok(false))
+                && target.ancestors().last().is_some_and(Path::exists)
+        })
+}
+
+fn is_folder_link(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Removes those of `paths` that are dead links directly inside `folder`. The link goes, never
+/// what it points to; a real folder, or a link that works again by now, stays.
+pub(crate) fn remove_dead_links(folder: &Path, paths: &[String]) -> Result<usize, SkillHubError> {
+    let mut removed = 0;
+    for path in paths.iter().map(Path::new) {
+        if path.parent() != Some(folder) || !is_dead_link(path) {
+            continue;
+        }
+        // By the kind of link it is: should a file or a filled folder take its place right now,
+        // this fails instead of deleting it.
+        let remove = if is_folder_link(path) {
+            fs::remove_dir(path)
+        } else {
+            fs::remove_file(path)
+        };
+        remove.map_err(|error| format!("无法删除链接 {}：{error}", path.display()))?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
 pub(crate) fn list_agent_skills(
     root: &Path,
     connection: &Connection,
@@ -1566,7 +1757,9 @@ pub(crate) fn list_agent_skills(
                     let manifest_ok = parsed
                         .as_ref()
                         .is_some_and(|(n, d)| !n.trim().is_empty() && !d.trim().is_empty());
-                    let state = if ours {
+                    let state = if is_dead_link(&path) {
+                        "dead-link"
+                    } else if ours {
                         if !path.join("SKILL.md").is_file() || unit_id.is_empty() {
                             "stale"
                         } else {
@@ -1734,6 +1927,47 @@ pub(crate) fn read_library_skill_document(
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn only_dead_links_inside_the_tool_folder_are_removed() {
+        use crate::active_catalog::create_junction;
+        let base =
+            std::env::temp_dir().join(format!("skillhub-dead-links-{}", uuid::Uuid::new_v4()));
+        let (folder, other, target) =
+            (base.join("skills"), base.join("other"), base.join("target"));
+        for dir in [&folder, &other, &target, &folder.join("real")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let gone = base.join("gone");
+        fs::create_dir(&gone).unwrap();
+        create_junction(&gone, &folder.join("dead")).unwrap();
+        create_junction(&gone, &other.join("dead")).unwrap();
+        create_junction(&target, &folder.join("works")).unwrap();
+        fs::remove_dir(&gone).unwrap();
+        // No drive has this letter here: its target is out of reach, which is not "gone".
+        let away = ('D'..='Z')
+            .map(|letter| PathBuf::from(format!("{letter}:\\")))
+            .find(|root| !root.exists());
+        if let Some(root) = &away {
+            create_junction(&root.join("skills"), &folder.join("unplugged")).unwrap();
+        }
+
+        let asked = ["dead", "works", "real", "unplugged", "missing"]
+            .map(|name| folder.join(name).display().to_string())
+            .into_iter()
+            .chain([other.join("dead").display().to_string()])
+            .collect::<Vec<_>>();
+        assert_eq!(remove_dead_links(&folder, &asked).unwrap(), 1);
+        assert!(fs::symlink_metadata(folder.join("dead")).is_err());
+        assert!(folder.join("works").exists() && folder.join("real").exists() && target.exists());
+        assert!(
+            fs::symlink_metadata(other.join("dead")).is_ok(),
+            "another folder is not touched"
+        );
+        assert!(away.is_none() || fs::symlink_metadata(folder.join("unplugged")).is_ok());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
     fn github(input: &str) -> ParsedGithubSource {
         let parsed = parse_skill_source_input(input);
         assert!(parsed.error.is_none(), "{input}: {:?}", parsed.error);
@@ -1747,6 +1981,103 @@ mod tests {
             .error
             .map(|error| error.code)
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn an_install_command_or_a_skills_sh_page_is_an_address_too() {
+        for (input, skills) in [
+            ("npx skills add vercel-labs/agent-skills", &[][..]),
+            ("$ npx -y skills add vercel-labs/agent-skills -g --all", &[]),
+            (
+                "npx skills add https://github.com/vercel-labs/agent-skills --skill a b -a codex",
+                &["a", "b"],
+            ),
+            (
+                "npx skills add --skill 'a' vercel-labs/agent-skills",
+                &["a"],
+            ),
+            (
+                "npx skills add vercel-labs/agent-skills --skill=a --skill '*'",
+                &["a"],
+            ),
+            ("npx skills add vercel-labs/agent-skills@a", &["a"]),
+            ("vercel-labs/agent-skills@a", &["a"]),
+            ("https://www.skills.sh/vercel-labs/agent-skills/a", &["a"]),
+            ("skills.sh/vercel-labs/agent-skills", &[]),
+            ("/plugin marketplace add vercel-labs/agent-skills", &[]),
+            (
+                "git clone --depth 1 https://github.com/vercel-labs/agent-skills.git",
+                &[],
+            ),
+        ] {
+            let parsed = github(input);
+            assert_eq!(
+                parsed.web_url, "https://github.com/vercel-labs/agent-skills",
+                "{input}"
+            );
+            assert_eq!(parse_skill_source_input(input).skills, skills, "{input}");
+        }
+        // The branch is not taken for the repository, nor an `@folder` for a skill.
+        for (input, git_ref, subpath) in [
+            (
+                "git clone -b feature/pdf https://github.com/acme/tools.git",
+                "feature",
+                "pdf",
+            ),
+            (
+                "git clone https://github.com/acme/tools --branch v2",
+                "v2",
+                "",
+            ),
+            (
+                "github.com/acme/tools/tree/main/plugins/@scope/pdf",
+                "main",
+                "plugins/@scope/pdf",
+            ),
+        ] {
+            let parsed = github(input);
+            assert_eq!(
+                (parsed.owner.as_str(), parsed.repo.as_str()),
+                ("acme", "tools"),
+                "{input}"
+            );
+            assert_eq!(
+                (parsed.git_ref.as_str(), parsed.subpath.as_str()),
+                (git_ref, subpath),
+                "{input}"
+            );
+            assert!(parse_skill_source_input(input).skills.is_empty(), "{input}");
+        }
+        // Not an address: words to search for, or a plugin of a marketplace.
+        for input in [
+            "pdf",
+            "add pdf",
+            "how to add a skill",
+            "/plugin install x@y",
+            "skills.sh/agents",
+        ] {
+            assert_ne!(code(input), "", "{input}");
+        }
+    }
+
+    #[test]
+    fn public_search_keeps_only_hits_that_can_be_opened() {
+        let answer = serde_json::json!({"skills": [
+            {"id": "anthropics/skills/pdf", "source": "anthropics/skills", "skillId": "pdf", "name": "pdf", "installs": 260913},
+            {"source": "https://evil.example/x", "name": "x", "installs": 1},
+            {"source": "a/b", "name": "two words"},
+            {"source": "a/b", "name": "x/../y"},
+            {"source": "a/b"}
+        ]});
+        assert_eq!(
+            public_skills_in(&answer),
+            [PublicSkill {
+                name: "pdf".into(),
+                source: "anthropics/skills".into(),
+                installs: 260913
+            }]
+        );
+        assert!(public_skills_in(&serde_json::json!({"error": "x"})).is_empty());
     }
 
     #[test]
@@ -2057,11 +2388,9 @@ mod tests {
         let alpha = by_name("alpha");
         assert_eq!(alpha.state, "new");
         assert!(alpha.selected_by_default);
-        assert_eq!(
-            alpha.agent_ids,
-            vec!["claude".to_string(), "codex".to_string()]
-        );
-        assert_eq!(alpha.locations.len(), 2);
+        // Cursor has it too, as a copy.
+        assert_eq!(alpha.agent_ids, ["claude", "codex", "cursor"]);
+        assert_eq!(alpha.locations.len(), 3);
         let copy = by_name("alpha-copy");
         assert_eq!(copy.state, "duplicate");
         assert_eq!(copy.duplicate_of, alpha.id);

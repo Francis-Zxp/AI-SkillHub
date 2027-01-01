@@ -71,9 +71,9 @@ const identity = buildIdentity();
 
     await page.locator(".shell").waitFor({ timeout: 30_000 });
     const indexed = await page.waitForFunction(() => {
-      const tape = document.querySelector(".atlas-event-tape");
-      const skills = Number(tape?.querySelector("span:nth-child(2) strong")?.textContent?.replace(/,/g, "") || 0);
-      const sources = Number(tape?.querySelector("span:nth-child(3) strong")?.textContent?.replace(/,/g, "") || 0);
+      const metric = document.querySelector('[data-testid="home-metric-skills"]');
+      const skills = Number(metric?.dataset.count || 0);
+      const sources = Number(metric?.textContent?.match(/\d+(?=\D*$)/)?.[0] || 0);
       if (skills < 1 || sources < 1) return false;
       return {
         observedAt: performance.timeOrigin + performance.now(),

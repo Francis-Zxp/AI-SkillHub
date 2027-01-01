@@ -1505,67 +1505,22 @@ fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Parsed by the same library that writes this file. Only the line number is
+/// reported: the parser's own message quotes the line, which may hold a key.
 fn validate_toml_shape(text: &str) -> Result<(), String> {
-    if text.contains('\0') {
-        return Err("包含 NUL 字符".to_string());
-    }
-    let mut square_depth = 0i32;
-    let mut curly_depth = 0i32;
-    let mut in_basic = false;
-    let mut in_literal = false;
-    let mut escaped = false;
-
-    for (line_index, raw_line) in text.lines().enumerate() {
-        let trimmed = raw_line.trim();
-        if trimmed.starts_with('[') && !trimmed.starts_with("[[") && !trimmed.ends_with(']') {
-            return Err(format!("第 {} 行的表头缺少 ]", line_index + 1));
-        }
-        if trimmed.starts_with("[[") && !trimmed.ends_with("]]") {
-            return Err(format!("第 {} 行的数组表头缺少 ]]", line_index + 1));
-        }
-        let mut in_comment = false;
-        for character in raw_line.chars() {
-            if in_comment {
-                break;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    text.parse::<toml_edit::DocumentMut>()
+        .map(|_| ())
+        .map_err(|error| match error.span() {
+            Some(span) => {
+                let line = text.as_bytes()[..span.start.min(text.len())]
+                    .iter()
+                    .filter(|byte| **byte == b'\n')
+                    .count();
+                format!("第 {} 行附近的写法有错", line + 1)
             }
-            if in_basic {
-                if escaped {
-                    escaped = false;
-                } else if character == '\\' {
-                    escaped = true;
-                } else if character == '"' {
-                    in_basic = false;
-                }
-                continue;
-            }
-            if in_literal {
-                if character == '\'' {
-                    in_literal = false;
-                }
-                continue;
-            }
-            match character {
-                '#' => in_comment = true,
-                '"' => in_basic = true,
-                '\'' => in_literal = true,
-                '[' => square_depth += 1,
-                ']' => square_depth -= 1,
-                '{' => curly_depth += 1,
-                '}' => curly_depth -= 1,
-                _ => {}
-            }
-            if square_depth < 0 || curly_depth < 0 {
-                return Err(format!("第 {} 行存在多余的闭合符号", line_index + 1));
-            }
-        }
-    }
-    if in_basic || in_literal {
-        return Err("字符串引号未闭合".to_string());
-    }
-    if square_depth != 0 || curly_depth != 0 {
-        return Err("数组、表头或内联表未闭合".to_string());
-    }
-    Ok(())
+            None => "写法有错".to_string(),
+        })
 }
 
 fn sensitive_assignment_keys(text: &str) -> Vec<String> {
@@ -1875,6 +1830,17 @@ mod tests {
         let serialized = serde_json::to_string(&report).unwrap();
         assert!(!serialized.contains("hidden"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn valid_toml_passes_and_a_broken_line_is_named_without_its_content() {
+        let valid = "[mcp_servers.docs] # my docs\ncommand = \"npx\"\nnotes = \"\"\"\nit's [fine] {\n\"\"\"\nargs = [\n  \"-y\",\n]\n";
+        assert_eq!(validate_toml_shape(valid), Ok(()));
+        let broken = "model = \"x\"\n\n[mcp_servers.docs\napi_key = \"do-not-leak\"\n";
+        let error = validate_toml_shape(broken).unwrap_err();
+        assert!(error.contains("第 3 行"), "{error}");
+        assert!(validate_toml_shape("key = do-not-leak")
+            .is_err_and(|error| !error.contains("do-not-leak")));
     }
 
     #[test]

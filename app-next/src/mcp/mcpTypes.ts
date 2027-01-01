@@ -26,10 +26,10 @@ export type McpErrorCode =
   | "busy" | "not-found" | "invalid-input" | "invalid-name" | "name-taken" | "revision-conflict"
   | "client-not-installed" | "client-unsupported" | "transport-unsupported"
   | "config-unreadable" | "config-jsonc" | "config-parse-failed" | "config-too-large"
-  | "config-changed" | "config-ambiguous-project" | "codex-structured-env" | "stuck-transaction"
+  | "config-changed" | "config-busy" | "config-ambiguous-project" | "codex-structured-env" | "stuck-transaction"
   | "batch-env-conflict" | "secret-name-invalid" | "secret-name-reserved" | "secret-value-invalid" | "env-write-failed"
   | "paste-unrecognized" | "paste-too-large" | "paste-expired"
-  | "undo-unavailable" | "undo-conflict"
+  | "undo-unavailable" | "undo-conflict" | "undo-moved" | "undo-together"
   | "test-preview-required" | "test-busy"
   | "github-invalid-source" | "github-unreachable" | "github-rate-limited" | "github-moved"
   | "github-not-found" | "github-too-large"
@@ -113,7 +113,7 @@ export type McpSecretStatus = {
 };
 
 export type McpTestStatus =
-  | "ok" | "failed" | "timeout" | "runner-missing" | "needs-secret" | "unsupported" | "stale-preview";
+  | "ok" | "failed" | "timeout" | "runner-missing" | "needs-secret" | "needs-login" | "unsupported" | "stale-preview";
 export type McpTestSummary = {
   status: McpTestStatus; toolsCount?: number; testedAt: string; stale: boolean; messageCode: string;
 };
@@ -264,7 +264,8 @@ export type McpConfirmation = {
   kinds: McpConfirmationKind[];                 // usually one; e.g. ["changed-outside","overwrite-different"]
   confirmToken: string;
   items: McpConfirmationItem[];
-  envVars?: Array<{ name: string; exists: boolean; createdBySkillHub: boolean; action: "set" | "delete" }>;
+  envVars?: Array<{ name: string; exists: boolean; createdBySkillHub: boolean; action: "set" | "delete";
+                    usedBy?: string[] }>;     // other servers that read this variable
   undoable: boolean;                            // true for everything except an expired history rollback
 };
 
@@ -323,10 +324,11 @@ export type McpOpenLocationRequest = { clientId: McpClientId; scope?: McpScope; 
 
 // ---------- paste / github ----------
 export type McpPasteFormat =
-  | "mcp-servers" | "named" | "single" | "codex-toml" | "codex-json" | "vscode" | "opencode" | "readme";
+  | "mcp-servers" | "named" | "single" | "codex-toml" | "codex-json" | "vscode" | "opencode" | "readme"
+  | "add-command";
 export type McpSkipReason =
   | "secret-in-args" | "shell-command" | "unsupported-transport" | "invalid-name" | "too-many-args"
-  | "invalid-url" | "codex-structured-env" | "unknown-type";
+  | "invalid-url" | "codex-structured-env" | "command-option" | "unknown-type";
 export type McpCandidate = {
   key: string;                                  // stable within this result
   name: string; nameSuggested: boolean; nameValid: boolean;
@@ -338,6 +340,7 @@ export type McpCandidate = {
   secrets: Array<{ kind: "env" | "header"; name: string; envVar: string | null;
                    hasPastedValue: boolean; placeholder: boolean }>;
   warnings: Array<"windows-cmd-unwrapped" | "needs-folder-path" | "docker-needs-running" | "readme-example">;
+  pathArgs: number[];                           // positions in input.args that hold an example path
   variants: Array<{ key: string; targetDisplay: string; preferred: boolean }>; // same-name README variants
 };
 export type McpPasteResult = {
@@ -384,6 +387,7 @@ export type McpTestPreview = {
   runner: { name: string; found: boolean; pathDisplay?: string;
             installHint?: { kind: "node" | "uv" | "docker" | "python"; url: string } } | null;
   missingSecrets: string[];
+  cwd?: string;                                 // the folder the command starts in, ~-redacted
   previewToken: string;
   timeoutSeconds: 20;
 };
@@ -393,6 +397,7 @@ export type McpTestResult = {
   toolsCount?: number; serverName?: string; serverVersion?: string;
   messageCode: string;                          // i18n key suffix, e.g. "runner-missing"
   message: string;                              // secret-redacted, ≤ 240 chars
+  detail?: string;                              // what the program or server itself said; secret-redacted
 };
 
 export type McpTemplateId =

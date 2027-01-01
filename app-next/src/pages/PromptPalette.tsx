@@ -4,7 +4,7 @@ import { isImeComposing } from "../keyboard";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../icons";
 import { t } from "../i18n";
-import { copyTextToClipboard, showUiToast } from "../appShared";
+import { copyTextToClipboard, messageFromError, showUiToast } from "../appShared";
 import { Dialog } from "../components/ui";
 import * as skillApi from "../skillApi";
 import "./library.css";
@@ -14,7 +14,7 @@ type Row = { source: PromptSourceItems; item: PromptItem; haystack: string };
 
 export function PromptPalette({ onClose, onOpenSource }: {
   onClose: () => void;
-  onOpenSource: (sourceId: string) => void;
+  onOpenSource: (sourceId: string, itemId: string) => void;
 }) {
   const [sources, setSources] = useState<PromptSourceItems[] | null>(null);
   const [query, setQuery] = useState("");
@@ -28,7 +28,7 @@ export function PromptPalette({ onClose, onOpenSource }: {
       .catch(reason => {
         if (cancelled) return;
         setSources([]);
-        showUiToast(reason instanceof Error ? reason.message : String(reason), "error");
+        showUiToast(messageFromError(reason), "error");
       });
     return () => { cancelled = true; };
   }, []);
@@ -55,7 +55,7 @@ export function PromptPalette({ onClose, onOpenSource }: {
       await copyTextToClipboard(text, t("prompt.copied", { title: row.item.title }));
       onClose();
     } catch (reason) {
-      showUiToast(reason instanceof Error ? reason.message : String(reason), "error");
+      showUiToast(messageFromError(reason), "error");
     }
   };
 
@@ -101,7 +101,7 @@ export function PromptPalette({ onClose, onOpenSource }: {
                 className="prompt-palette-row"
                 data-testid={`prompt-palette-row-${row.item.id}`}
                 onClick={() => void copy(row)}
-                onMouseEnter={() => setCursor(index)}
+                onMouseMove={() => setCursor(index)}
                 type="button"
               >
                 <span>
@@ -112,9 +112,9 @@ export function PromptPalette({ onClose, onOpenSource }: {
                 {row.source.needsReview && <i className="chip chip-warn">{t("prompt.palette.held")}</i>}
               </button>
               <button
-                aria-label={t("prompt.palette.open")}
+                aria-label={`${t("prompt.palette.open")} · ${row.item.title}`}
                 className="icon-action"
-                onClick={() => { onOpenSource(row.source.sourceId); onClose(); }}
+                onClick={() => { onOpenSource(row.source.sourceId, row.item.id); onClose(); }}
                 title={t("prompt.palette.open")}
                 type="button"
               >

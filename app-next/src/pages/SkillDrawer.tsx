@@ -3,13 +3,14 @@
 // returns to whatever opened it (bug #7), and unsaved settings ask before closing (bug #31).
 // The SKILL.md preview lives only while the drawer is open.
 import { useImeFormGuard } from "../keyboard";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../icons";
 import { getLang, t } from "../i18n";
-import { localizedSkillDescription } from "../localizedDescriptions";
-import { rowCallName, rowFilterState, type LibraryRow } from "../skillCounts";
+import { joinNames } from "../agentText";
+import { rowCallName, rowFilterState, sourceManualNote, type LibraryRow } from "../skillCounts";
 import { drawerTargetControl, orderTargetsForRow, targetIconView } from "../deliveryView";
-import { readLibrarySkillDocument, rescanSourceSecurity } from "../skillApi";
+import { openGithubRepository, readLibrarySkillDocument, rescanSourceSecurity } from "../skillApi";
+import { githubRepository } from "../sourceIdentity";
 import { normalizeSkillHubError, skillHubErrorText } from "../skillErrors";
 import type {
   AgentId,
@@ -18,11 +19,12 @@ import type {
   SkillAgent,
   SkillCard,
   SkillFolderCard,
+  SkillHubError,
   SkillTarget,
+  SkillUsage,
   SourceCard,
   SourceGovernanceCard,
-  SourcePopularityCard,
-  SourceQualitySignalCard
+  SourcePopularityCard
 } from "../types";
 import {
   CATEGORY_IDS,
@@ -31,12 +33,14 @@ import {
   displayCategoryName,
   formatCompactNumber,
   isRouterHubSkill,
+  rowSummary,
   showUiToast,
+  skillSummary,
   stableSkillClientId,
   copyTextToClipboard
 } from "../appShared";
 import { Dialog, Drawer, StarRating, ToggleSwitch, useConfirm } from "../components/ui";
-import { SecurityFindingList, useSecurityReview } from "./SecurityReview";
+import { SecurityFindingList, reviewSummary, useSecurityReview } from "./SecurityReview";
 import { AgentGlyph } from "../components/shell";
 import { PromptPanel } from "./PromptPanel";
 import "./library.css";
@@ -66,6 +70,7 @@ export function SkillDrawer({
   childBusy,
   folders,
   governance,
+  initialPart,
   initialTab,
   onClose,
   onDeleteSource,
@@ -88,13 +93,15 @@ export function SkillDrawer({
   paused,
   popularity,
   row,
-  signals
+  usage
 }: {
   agents: SkillAgent[];
   busyAction: string;
   childBusy: ReadonlySet<string>;
   folders: SkillFolderCard[];
   governance: SourceGovernanceCard | null;
+  /** Folder name of the skill, or id of the prompt, to show first. */
+  initialPart?: string;
   initialTab: Tab;
   onClose: () => void;
   onDeleteSource: (source: SourceCard) => Promise<"failed" | "preview" | "deleted">;
@@ -109,7 +116,7 @@ export function SkillDrawer({
   onSaveSkillMetadata: (skill: SkillCard, draft: SkillDraft) => Promise<"failed" | "partial" | "preview" | "saved">;
   onSaveSourceMetadata: (source: SourceCard, draft: SourceDraft) => Promise<"failed" | "preview" | "saved">;
   onSetChildEnabled: (skill: SkillCard, enabled: boolean) => Promise<boolean>;
-  onSetLibraryEnabled: (source: SourceCard, enabled: boolean, confirmed: boolean) => Promise<boolean>;
+  onSetLibraryEnabled: (source: SourceCard, enabled: boolean) => Promise<boolean>;
   onSetPinned: (source: SourceCard, pinned: boolean) => Promise<boolean>;
   onSetSkillRating: (skill: SkillCard, rating: number) => Promise<boolean>;
   onSetSourceRating: (source: SourceCard, rating: number) => Promise<boolean>;
@@ -118,7 +125,7 @@ export function SkillDrawer({
   paused: boolean;
   popularity: SourcePopularityCard | null;
   row: LibraryRow;
-  signals: SourceQualitySignalCard | null;
+  usage: SkillUsage | null;
 }) {
   const hasVersions = Boolean(row.source);
   const [tab, setTab] = useState<Tab>(initialTab === "versions" && !hasVersions ? "overview" : initialTab);
@@ -128,6 +135,8 @@ export function SkillDrawer({
   const entry = entrySkillOf(row);
   // The same text the library row copies: the entry the AI tools list.
   const callName = rowCallName(row);
+  const repository = githubRepository(row.source?.url ?? "");
+  const repositoryPage = repository && `https://github.com/${repository.owner}/${repository.repo}`;
 
   async function requestClose() {
     if (dirty) {
@@ -162,6 +171,17 @@ export function SkillDrawer({
           <Icon name="copy" /> {t("v33.copyInvocation")}
         </button>
       ) : null}
+      headerLine={repositoryPage && (
+        <button
+          className="link-action drawer-repository"
+          data-testid="drawer-repository"
+          onClick={() => void openGithubRepository(repositoryPage).catch(() => showUiToast(t("project.openFailed"), "error"))}
+          title={`${t("v34.openRepository")} · ${repositoryPage}`}
+          type="button"
+        >
+          <Icon name="github" /> <bdi>{repositoryPage.slice("https://".length)}</bdi>
+        </button>
+      )}
       onClose={() => void requestClose()}
       testId="skill-drawer"
       title={name}
@@ -194,8 +214,9 @@ export function SkillDrawer({
           agents={agents}
           childBusy={childBusy}
           entry={entry}
+          initialPart={initialPart}
           onOpenAgentFolder={onOpenAgentFolder}
-          onEnablePack={source => void onSetLibraryEnabled(source, true, false)}
+          onEnablePack={source => void onSetLibraryEnabled(source, true)}
           onReloadLibrary={onReloadLibrary}
           onReview={onReview}
           onSetChildEnabled={onSetChildEnabled}
@@ -204,6 +225,7 @@ export function SkillDrawer({
           paused={paused}
           popularity={popularity}
           row={row}
+          usage={usage}
         />
       )}
       {tab === "versions" && row.source && (
@@ -231,7 +253,7 @@ export function SkillDrawer({
             const failed: string[] = [];
             if (row.source) {
               const source = row.source;
-              const metadataChanged = draft.name !== source.name || draft.category !== source.categoryId || draft.note !== (source.note ?? "") || draft.tags !== (source.tags ?? []).join(", ");
+              const metadataChanged = draft.name !== source.name || draft.category !== source.categoryId || draft.note !== sourceManualNote(source) || draft.tags !== (source.tags ?? []).join(", ");
               if (metadataChanged) {
                 const result = await onSaveSourceMetadata(source, { name: draft.name, category: draft.category, note: draft.note, tags: draft.tags, enabled: source.enabled, sourceType: source.sourceType });
                 if (result === "failed") failed.push(t("v33.partName"));
@@ -240,7 +262,7 @@ export function SkillDrawer({
               if (draft.folderId !== (source.userFolderId ?? "") && !(await onMoveSourceToFolder(source.id, draft.folderId))) failed.push(t("v33.partFolder"));
               const enabled = !draft.disabled;
               if (enabled !== packSwitchOn(row, source)) {
-                const ok = await onSetLibraryEnabled(source, enabled, false);
+                const ok = await onSetLibraryEnabled(source, enabled);
                 if (!ok) failed.push(t("v33.partEnabled"));
               }
             } else if (row.skill) {
@@ -256,7 +278,7 @@ export function SkillDrawer({
               if (draft.disabled === skill.enabled && !(await onSetChildEnabled(skill, !draft.disabled))) failed.push(t("v33.partEnabled"));
             }
             if (failed.length > 0) {
-              showUiToast(t("v33.partialSave", { parts: failed.join("、") }), "error");
+              showUiToast(t("v33.partialSave", { parts: joinNames(failed) }), "error");
               return false;
             }
             return true;
@@ -273,7 +295,8 @@ export function SkillDrawer({
 function OverviewTab({
   agents,
   childBusy,
-  entry,
+  entry: packEntry,
+  initialPart,
   onEnablePack,
   onReloadLibrary,
   onOpenAgentFolder,
@@ -283,11 +306,13 @@ function OverviewTab({
   onToggleTarget,
   paused,
   popularity,
-  row
+  row,
+  usage
 }: {
   agents: SkillAgent[];
   childBusy: ReadonlySet<string>;
   entry: SkillCard | null;
+  initialPart?: string;
   onEnablePack: (source: SourceCard) => void;
   onReloadLibrary: () => Promise<unknown>;
   onOpenAgentFolder: (agentId: string) => void;
@@ -298,7 +323,11 @@ function OverviewTab({
   paused: boolean;
   popularity: SourcePopularityCard | null;
   row: LibraryRow;
+  usage: SkillUsage | null;
 }) {
+  const [reading, setReading] = useState(() => row.skills.find(skill => skill.folderName === initialPart) ?? null);
+  const entry = reading ?? packEntry;
+  const docBlock = useRef<HTMLElement | null>(null);
   const [doc, setDoc] = useState<LibrarySkillDocument | null>(null);
   const [docError, setDocError] = useState("");
   const [allChildren, setAllChildren] = useState(false);
@@ -325,16 +354,30 @@ function OverviewTab({
     };
   }, [entry?.id, entry?.folderName]);
 
+  useEffect(() => {
+    if (reading) docBlock.current?.scrollIntoView({ block: "start", behavior: "smooth" });
+  }, [reading]);
+
   const docText = useMemo(() => {
     if (!doc) return "";
     const text = stripRouterMarker(doc.content);
     return text.length > DOC_PREVIEW_CHARS ? `${text.slice(0, DOC_PREVIEW_CHARS)}\n…` : text;
   }, [doc]);
   const children = row.skills.length > 1 ? row.skills : [];
+  const use = usage?.[rowCallName(row)];
 
   return (
     <div className="drawer-section-stack" data-testid="drawer-overview">
-      {row.kind === "prompt" && row.source && <PromptPanel sourceId={row.source.id} />}
+      <section className="drawer-about">
+        <p>{rowSummary(row)}</p>
+        <div>
+          {row.source && row.skills.length > 0 && <span className="chip">{t("v33.skillsInPack", { n: row.skills.length })}</span>}
+          {popularity?.stars ? <span className="chip">{t("v34.stars", { n: formatCompactNumber(popularity.stars) })}</span> : null}
+          {use && <span className="chip" title={t("v34.usedTip", { n: use.count, date: new Date(use.lastUsedAt).toLocaleDateString(getLang()) })}>{t("v34.used", { n: use.count })}</span>}
+          {state.update && <span className="chip chip-update">{t("v33.updateChip")}</span>}
+        </div>
+      </section>
+      {row.kind === "prompt" && row.source && <PromptPanel initialItem={initialPart} sourceId={row.source.id} />}
       {reason === "security-review" && row.source && (
         <section className="drawer-notice warn">
           <Icon name="shield" />
@@ -398,7 +441,7 @@ function OverviewTab({
                   <AgentGlyph agentId={target.agentId} name={agent?.name} size="sm" />
                   <span className="drawer-target-name">{agent?.name ?? target.agentId}</span>
                   <span className={`drawer-target-status look-${view.look}`}>{statusLabel}</span>
-                  {invalidManifest ? null : drawerTargetControl(target.status) === "action" ? (
+                  {invalidManifest ? null : drawerTargetControl(target.status) === "action" ? view.action !== "none" && (
                     <button className="ghost-action small" onClick={() => onTargetClick(target)} type="button">{t(`v33.targetAction.${view.action}`)}</button>
                   ) : (
                     <ToggleSwitch
@@ -421,14 +464,15 @@ function OverviewTab({
         <section className="drawer-block">
           <header>
             <strong>{t("v33.includedSkills", { n: children.length })}</strong>
+            <small className="muted">{t("v34.childScope")}</small>
           </header>
           <ul className="drawer-children">
             {(allChildren ? children : children.slice(0, CHILD_LIMIT)).map(skill => (
               <li key={skill.folderName}>
-                <span>
+                <button aria-pressed={reading === skill} className="drawer-child-open" onClick={() => setReading(skill)} title={t("v34.readSkill")} type="button">
                   <strong>{skill.name}</strong>
-                  <small>{stripRouterMarker(localizedSkillDescription(skill, getLang()) || skill.description) || displayCategoryName(skill.category)}</small>
-                </span>
+                  <small>{skillSummary(skill)}</small>
+                </button>
                 <ToggleSwitch
                   busy={childBusy.has(skill.folderName)}
                   disabled={childBusy.has(skill.folderName)}
@@ -448,10 +492,10 @@ function OverviewTab({
       )}
 
       {entry && (
-        <section className="drawer-block">
+        <section className="drawer-block drawer-doc" ref={docBlock}>
           <header>
-            <strong>SKILL.md</strong>
-            {doc && <small className="muted">{doc.path}</small>}
+            <strong>{reading ? t("v34.docOf", { name: reading.name }) : t("v34.doc")}</strong>
+            {doc && <small className="muted" title={doc.path}>{doc.path.split(/[\\/]/).slice(-3).join(" / ")}</small>}
           </header>
           {docError ? (
             <p className="muted">{docError}</p>
@@ -471,14 +515,6 @@ function OverviewTab({
         </section>
       )}
 
-      {row.source && (
-        <section className="drawer-block drawer-facts">
-          <span><b>{row.skills.length}</b><small>{t("v33.metricSkills")}</small></span>
-          <span><b>{popularity?.stars ? formatCompactNumber(popularity.stars) : "—"}</b><small>{t("srcEditor.stars")}</small></span>
-          <span><b>{popularity?.localTotalCount ?? 0}</b><small>{t("srcEditor.calls")}</small></span>
-          {state.update && <span className="chip chip-update">{t("v33.updateChip")}</span>}
-        </section>
-      )}
     </div>
   );
 }
@@ -583,7 +619,8 @@ function initialDraft(row: LibraryRow): SettingsDraft {
       category: source.categoryId,
       description: "",
       tags: (source.tags ?? []).join(", "),
-      note: source.note ?? "",
+      // Only the user's own words: saving the automatic summary would turn it into their note.
+      note: sourceManualNote(source),
       rating: source.rating ?? 0,
       folderId: source.userFolderId ?? "",
       disabled: !enabled
@@ -713,58 +750,70 @@ function SettingsTab({
 export function ReviewSecurityDialog({
   onClose,
   onConfirm,
-  signals,
   source
 }: {
   onClose: () => void;
-  onConfirm: () => Promise<void>;
-  signals: SourceQualitySignalCard | null;
+  /** Gets the token of exactly the findings shown here; false when the pack was not turned on. */
+  onConfirm: (reviewToken: string) => Promise<boolean>;
   source: SourceCard;
 }) {
   const [busy, setBusy] = useState(false);
-  const { item, reload } = useSecurityReview(source.id);
-  const security = signals?.factors.find(factor => factor.key === "security");
+  const [notEnabled, setNotEnabled] = useState(false);
+  const [failure, setFailure] = useState<SkillHubError | null>(null);
+  const review = useSecurityReview(source.id);
+  const { item } = review;
+  const error = failure ?? review.error;
   const refused = item !== null && !["review", "noted", "passed"].includes(item.status);
+  // Nothing can be approved before it is on screen: loading, unreadable or never checked.
+  const canConfirm = item !== null && !refused;
+
+  async function run(action: () => Promise<void>) {
+    setBusy(true);
+    setFailure(null);
+    setNotEnabled(false);
+    try {
+      await action();
+    } catch (reason) {
+      setFailure(normalizeSkillHubError(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <Dialog
       className="review-dialog sec-center"
       footer={
         <>
           <button className="secondary-action" onClick={onClose} type="button">{t("common.cancel")}</button>
-          {refused ? (
+          {review.error ? (
+            <button className="primary-action" data-testid="review-retry" onClick={review.reload} type="button">{t("err.action.retry")}</button>
+          ) : canConfirm || review.loading ? (
             <button
               className="primary-action"
-              data-testid="review-rescan"
-              disabled={busy}
-              onClick={async () => {
-                setBusy(true);
-                try {
-                  await rescanSourceSecurity(source.id);
-                  reload();
-                } finally {
-                  setBusy(false);
-                }
-              }}
+              data-testid="review-confirm"
+              disabled={busy || !canConfirm}
+              onClick={() => void run(async () => {
+                if (!item || await onConfirm(item.reviewToken)) return;
+                setNotEnabled(true);
+                review.reload();
+              })}
               type="button"
             >
-              {t("sec.rescan")}
+              {busy ? t("v33.saving") : t("v33.reviewConfirm")}
             </button>
           ) : (
             <button
               className="primary-action"
-              data-testid="review-confirm"
+              data-testid="review-rescan"
               disabled={busy}
-              onClick={async () => {
-                setBusy(true);
-                try {
-                  await onConfirm();
-                } finally {
-                  setBusy(false);
-                }
-              }}
+              onClick={() => void run(async () => {
+                await rescanSourceSecurity(source.id);
+                review.reload();
+              })}
               type="button"
             >
-              {busy ? t("v33.saving") : t("v33.reviewConfirm")}
+              {t("sec.rescan")}
             </button>
           )}
         </>
@@ -773,13 +822,13 @@ export function ReviewSecurityDialog({
       testId="review-dialog"
       title={t("v33.reviewTitle", { name: source.name })}
     >
-      {refused ? (
-        <p className="dialog-text">{item.status === "scan-failed" ? t("sec.summaryFailed") : t("sec.summaryBlocked")}</p>
-      ) : (
-        <p className="dialog-text">{security?.detail || signals?.summary || t("v33.reviewFallback")}</p>
-      )}
-      {item && <SecurityFindingList findings={item.findings} total={item.totalFindings} />}
-      {!refused && <p className="dialog-text strong">{t("v33.reviewBody")}</p>}
+      {error && <p className="dialog-text strong" role="alert">{skillHubErrorText(error, t)}</p>}
+      {notEnabled && <p className="dialog-text strong" role="alert">{t("sec.notEnabled")}</p>}
+      {review.loading && <p className="dialog-text" role="status">{t("sec.loading")}</p>}
+      {review.otherVersionWaits && <p className="dialog-text">{t("sec.otherVersionWaits")}</p>}
+      {!review.loading && !review.error && <p className="dialog-text">{item ? reviewSummary(item) : t("sec.summaryFailed")}</p>}
+      {item && item.status !== "passed" && <SecurityFindingList findings={item.findings} total={item.totalFindings} />}
+      {canConfirm && <p className="dialog-text strong">{t("v33.reviewBody")}</p>}
     </Dialog>
   );
 }

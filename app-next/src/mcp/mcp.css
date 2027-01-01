@@ -188,7 +188,7 @@
   cursor: pointer;
 }
 .mcp-tabs button.active { background: var(--surface-elevated, var(--surface)); color: var(--text); box-shadow: 0 1px 2px rgba(0, 0, 0, .12); }
-.mcp-tab-count { padding: 0 6px; border-radius: 999px; background: var(--surface-soft); color: var(--text-muted); font-size: 11px; line-height: 17px; }
+.mcp-tab-count { padding: 0 6px; border-radius: 999px; background: var(--surface-soft); color: var(--text-muted); font-size: calc(11px * var(--ui-text-scale, 1)); line-height: 17px; }
 
 .mcp-search {
   display: flex;
@@ -398,7 +398,8 @@
 .mcp-key-chip strong { text-decoration: underline; text-underline-offset: 2px; }
 
 .mcp-status-dot { display: inline-grid; flex: 0 0 auto; place-items: center; width: 9px; height: 9px; border-radius: 50%; }
-.mcp-status-dot.tone-untested { box-shadow: inset 0 0 0 1.5px var(--text-muted); }
+/* A short dash: an empty circle already means "off" in the tool columns. */
+.mcp-status-dot.tone-untested { height: 2px; border-radius: 1px; background: var(--text-muted); }
 .mcp-status-dot.tone-ok { background: var(--success); }
 .mcp-status-dot.tone-failed { background: var(--danger); }
 .mcp-status-dot.tone-warn { background: var(--warning); }
@@ -437,7 +438,8 @@
 .mcp-cell.state-unsupported,
 .mcp-cell.state-readonly { color: var(--text-muted); opacity: .62; }
 .mcp-cell.state-blocked { color: color-mix(in srgb, var(--warning) 70%, var(--text)); }
-.mcp-cell.state-changed-outside { color: var(--info); }
+.mcp-cell.state-changed-outside { max-width: 100%; color: var(--info); }
+.mcp-cell.state-changed-outside .mcp-cell-word { line-height: 1.15; white-space: normal; }
 .mcp-cell.is-pending { color: var(--brand); }
 .mcp-cell-word { white-space: nowrap; }
 .mcp-cell-badge {
@@ -445,7 +447,7 @@
   border-radius: 999px;
   background: var(--surface-soft);
   color: var(--text-muted);
-  font-size: 10px;
+  font-size: calc(10px * var(--ui-text-scale, 1));
   line-height: 15px;
   white-space: nowrap;
 }
@@ -696,6 +698,7 @@
 .mcp-candidate-name-input,
 .mcp-github-form input,
 .mcp-variant select,
+.mcp-variant input,
 .mcp-paste textarea,
 .mcp-args-editor input {
   width: 100%;
@@ -715,6 +718,7 @@
 .mcp-candidate-secret input:focus,
 .mcp-candidate-name-input:focus,
 .mcp-github-form input:focus,
+.mcp-variant input:focus,
 .mcp-paste textarea:focus,
 .mcp-args-editor input:focus { border-color: var(--brand); box-shadow: 0 0 0 2px color-mix(in srgb, var(--brand) 14%, transparent); outline: none; }
 .mcp-field input[readonly] { color: var(--text-muted); background: var(--surface-soft); }
@@ -768,6 +772,7 @@
 .mcp-candidate-secret .mcp-field-error { flex: 1 1 100%; margin: 0; }
 .mcp-variant { display: flex; align-items: center; gap: 8px; padding-left: 26px; }
 .mcp-variant select { width: auto; min-height: 30px; padding: 3px 8px; }
+.mcp-variant input { flex: 1; min-width: 0; min-height: 30px; padding: 3px 8px; }
 .mcp-segmented { display: inline-flex; padding: 2px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-soft); }
 .mcp-segmented button { padding: 2px 10px; border: 0; border-radius: 6px; background: transparent; color: var(--text-soft); font: inherit; font-size: calc(12px * var(--ui-text-scale, 1)); font-weight: 600; cursor: pointer; }
 .mcp-segmented button.active { background: var(--surface-elevated, var(--surface)); color: var(--text); box-shadow: 0 1px 2px rgba(0, 0, 0, .12); }

@@ -82,8 +82,6 @@ test("finding 33: toasts render outside the workspace and above drawers, sheets 
     assert.ok(toastZ > zIndex(css, selector), `.toast (${toastZ}) paints above ${selector}`);
   }
   assert.match(cssRule(styles, ".toast"), /pointer-events:\s*none/, "the toast never blocks clicks on the overlay under it");
-  // The placement effect still finds it anywhere in the document.
-  assert.match(app, /document\.querySelector<HTMLElement>\("\.toast"\)/);
 });
 
 test("finding 34: rules every home mode needs load with the shell, not with the 3D scenes", () => {
@@ -94,7 +92,7 @@ test("finding 34: rules every home mode needs load with the shell, not with the 
     assert.ok(!homeSceneCss.includes(selector), `${selector} is not styled only by the lazily loaded HomeScene.css`);
   }
   assert.match(cssRule(shellCss, ".update-results-popover"), /position: fixed;[^}]*padding: 16px/);
-  assert.match(shellCss, /\.update-results-popover > button \{ display: block;/);
+  assert.match(shellCss, /\.update-results-actions \{ display: flex;/);
   assert.match(cssRule(shellCss, ".theme-family-atlas.page-dashboard .workspace-body > .operation-banner"), /position: absolute;[^}]*height: 4px;/);
   // margin: 0 comes first, then the rail offset (same specificity, so the order matters).
   const reset = shellCss.indexOf(".theme-family-atlas.page-dashboard .workspace-body > .operation-banner { position: absolute;");
@@ -343,7 +341,7 @@ test("finding 40: Settings deep links are used once and the paused-sync action o
   const effect = settings.slice(settings.indexOf("useEffect(() => {\n    const section = focus.split"), settings.indexOf("}, [focus]);"));
   assert.match(effect, /const scroll = window\.setTimeout\(\(\) => element\.scrollIntoView\(\{ block: "start", behavior: "smooth" \}\), 0\);/);
   assert.match(effect, /window\.clearTimeout\(scroll\);\s*window\.clearTimeout\(timer\);\s*element\.classList\.remove\("flash"\);/);
-  assert.match(app, /document\.scrollingElement\?\.scrollTo\(\{ top: 0, left: 0, behavior: "auto" \}\);/);
+  assert.match(app, /document\.scrollingElement\?\.scrollTo\(\{ top: active === "library" \? libraryView\.scroll : 0, left: 0, behavior: "auto" \}\);/);
 });
 
 test("finding 41: opening one top-bar picker closes the other", () => {

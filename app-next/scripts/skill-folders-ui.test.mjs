@@ -76,7 +76,7 @@ test("source identity is exact and a generic repository named skills cannot abso
 
 test("large libraries render a window of rows and folder edits keep whole-tree semantics", () => {
   assert.ok(app.includes("const CHILD_PAGE = 40;"));
-  assert.ok(app.includes("row.skills.slice(0, CHILD_PAGE)"));
+  assert.ok(app.includes("(filed.length > 0 ? filed : row.skills).slice(0, CHILD_PAGE)"));
   assert.ok(app.includes("const WINDOW_THRESHOLD = 80;"));
   assert.ok(app.includes("function useWindow(items: ListItem[]"));
   assert.ok(app.includes("items.slice(window_.start, window_.end)"));

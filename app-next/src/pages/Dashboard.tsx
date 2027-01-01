@@ -1,9 +1,8 @@
 // Home page (skills contract §6.2): four clickable numbers, the first-run or "new tool"
-// card, the 添加 box, then the islands / star map as an optional visual layer, usage
-// insights and recent activity. App owns the state; never import from App.tsx here.
+// card, the 添加 box, and the islands / star map as an optional visual layer.
+// App owns the state; never import from App.tsx here.
 import {
   type CSSProperties,
-  Fragment,
   Suspense,
   type PointerEvent,
   lazy,
@@ -17,8 +16,9 @@ import { Icon } from "../icons";
 import { CountUp, ParticleField } from "../effects";
 import { getLang, t } from "../i18n";
 import { localizedSkillDescription } from "../localizedDescriptions";
+import { deliveryJobBusy } from "../deliveryView";
 import { buildLibraryRows, rowSkillsInFolder, type SkillCounts } from "../skillCounts";
-import type { LegacySnapshot, LegacySummary, SkillAgent, SkillCard, SkillDeliveryState, SourceCard, SourcePopularityCard } from "../types";
+import type { LegacySnapshot, LegacySummary, SkillAgent, SkillCard, SkillDeliveryState, SourceCard } from "../types";
 import {
   type ThemeName,
   type SkyPhase,
@@ -27,9 +27,7 @@ import {
   normalizeLookup,
   isRouterHubSkill,
   inferCategoryIds,
-  displayCategoryName,
-  formatScanTime,
-  formatCompactNumber
+  displayCategoryName
 } from "../appShared";
 import { SegmentedToggle, Metric } from "../components/ui";
 import { AgentGlyph } from "../components/shell";
@@ -47,6 +45,7 @@ const ATLAS_INTRO_VISIBILITY_KEY = "ai-skillhub-atlas-intro-visible";
    ============================================================= */
 
 export function Dashboard({
+  problems,
   counts,
   delivery,
   dismissedAgentIds,
@@ -65,10 +64,8 @@ export function Dashboard({
   onOpenProblems,
   onOpenSkill,
   onOpenSource,
-  onRefreshPopularity,
   onTakeover,
   onToggleImmersive,
-  popularityRefreshing,
   sceneSuspended,
   snapshot,
   summary,
@@ -92,13 +89,13 @@ export function Dashboard({
   onOpenMcp: () => void;
   onOpenOnboarding: () => void;
   onOpenProblems: () => void;
+  /** Packs with something to settle that the sync itself does not report. */
+  problems: number;
   onOpenSkill: (skill: SkillCard) => void;
   onOpenSource: (source: SourceCard) => void;
-  onRefreshPopularity: () => void;
   /** The "发现 {tool}" tile: App asks first (folder, experimental warning, 不再提示). */
   onTakeover: (agent: SkillAgent) => void;
   onToggleImmersive: () => void;
-  popularityRefreshing: boolean;
   /** The window has been hidden for a while: the 3D scene unmounts to release GPU memory. */
   sceneSuspended: boolean;
   snapshot: LegacySnapshot | null;
@@ -118,7 +115,7 @@ export function Dashboard({
   const agents = delivery?.agents ?? [];
   const installedDeliverable = agents.filter(agent => agent.installed && agent.canDeliver);
   const taken = installedDeliverable.filter(agent => agent.takeover).length;
-  const problems = delivery?.problems.length ?? 0;
+  const syncing = deliveryJobBusy(delivery);
   const discovered = agents.filter(agent => agent.statusWord === "available" && !dismissedAgentIds.includes(agent.id));
   const onboardingPending = delivery?.onboarding === "pending";
   const atlasMode = isAtlasTheme(theme);
@@ -263,8 +260,8 @@ export function Dashboard({
           label={t("v33.metricProblems")}
           onClick={onOpenProblems}
           testId="home-metric-problems"
-          tone={problems > 0 ? "rose metric-alert" : "rose"}
-          trend={problems > 0 ? t("v33.metricProblemsTrend") : t("v33.metricProblemsNone")}
+          tone={problems > 0 && !syncing ? "rose metric-alert" : "rose"}
+          trend={syncing ? t("sync.busy") : problems > 0 ? t("v33.metricProblemsTrend") : t("v33.metricProblemsNone")}
           value={problems}
         />
         {atlasMode && (
@@ -301,13 +298,6 @@ export function Dashboard({
           snapshot={snapshot}
         />
       )}
-
-      <section className="dashboard-grid">
-        <UsageInsightPanel loading={popularityRefreshing} onRefreshPopularity={onRefreshPopularity} snapshot={snapshot} />
-        <aside className="panel alerts-panel glow-card">
-          <ActivityTimeline snapshot={snapshot} />
-        </aside>
-      </section>
     </div>
   );
 }
@@ -342,31 +332,6 @@ function useTouchbarReserve(viewRef: React.RefObject<HTMLDivElement | null>, bar
       if (frame) window.cancelAnimationFrame(frame);
     };
   }, [viewRef, barRef]);
-}
-
-function ActivityTimeline({ snapshot }: { snapshot: LegacySnapshot | null }) {
-  const events = snapshot?.auditEvents ?? [];
-  return (
-    <section className="activity-timeline" aria-label={t("dash.activity")}>
-      <header>
-        <strong>{t("dash.activity")}</strong>
-        <span>{t("dash.logs", { n: events.length })}</span>
-      </header>
-      <div>
-        {events.slice(0, 4).map(event => (
-          <article key={event.id}>
-            <i />
-            <div>
-              <strong>{auditEventLabel(event.eventType)}</strong>
-              <p>{event.summary}</p>
-              <small>{formatScanTime(event.createdAt)}</small>
-            </div>
-          </article>
-        ))}
-        {events.length === 0 && <p className="empty-activity">{t("dash.noActivity")}</p>}
-      </div>
-    </section>
-  );
 }
 
 /* =============================================================
@@ -623,294 +588,6 @@ function SkillShowcase({
   );
 }
 
-/* =============================================================
-   Usage insights panel
-   ============================================================= */
-
-type UsageRange = "all" | "7d" | "30d";
-type UsageViewMode = "heatmap" | "bars" | "trends";
-type UsageHeatMetricKey = "usage" | "sevenDay" | "thirtyDay" | "stars" | "forks" | "skills";
-
-function usageHeatMetrics(): Array<{ key: UsageHeatMetricKey; label: string }> {
-  return [
-    { key: "usage", label: t("usage.mUsage") },
-    { key: "sevenDay", label: t("usage.m7") },
-    { key: "thirtyDay", label: t("usage.m30") },
-    { key: "stars", label: t("usage.mStars") },
-    { key: "forks", label: t("usage.mForks") },
-    { key: "skills", label: t("usage.mSkills") }
-  ];
-}
-
-function UsageInsightPanel({
-  loading,
-  onRefreshPopularity,
-  snapshot
-}: {
-  loading: boolean;
-  onRefreshPopularity: () => void;
-  snapshot: LegacySnapshot | null;
-}) {
-  const [range, setRange] = useState<UsageRange>("all");
-  const [viewMode, setViewMode] = useState<UsageViewMode>("heatmap");
-  const skills = snapshot?.skills ?? [];
-  const sources = snapshot?.sources ?? [];
-  const usageStats = snapshot?.usageStats ?? [];
-  const sourcePopularity = snapshot?.sourcePopularity ?? [];
-  const displaySources = useMemo(() => sources.filter(source => !isInternalRouterSource(source)), [sources]);
-  const sourceScore = (source: { localTotalCount: number; localSevenDayCount: number; localThirtyDayCount: number }) => {
-    if (range === "7d") return source.localSevenDayCount;
-    if (range === "30d") return source.localThirtyDayCount;
-    return source.localTotalCount;
-  };
-  const statScore = (stat: { totalCount: number; sevenDayCount: number; thirtyDayCount: number }) => {
-    if (range === "7d") return stat.sevenDayCount;
-    if (range === "30d") return stat.thirtyDayCount;
-    return stat.totalCount;
-  };
-  const metrics = usageHeatMetrics();
-
-  const heatRows = useMemo(() => {
-    const rows: Array<{
-      id: string;
-      label: string;
-      type: string;
-      metrics: Record<UsageHeatMetricKey, number>;
-    }> = [];
-    const seen = new Set<string>();
-    sourcePopularity.forEach(source => {
-      const matched = displaySources.find(
-        item => item.id === source.sourceId || item.name === source.sourceName
-      );
-      const id = source.sourceId || matched?.id || `${source.owner}/${source.repo}`;
-      seen.add(id);
-      if (matched) seen.add(matched.id);
-      rows.push({
-        id,
-        label: sourcePopularityDisplayName(source),
-        type: matched?.sourceType || "GitHub",
-        metrics: {
-          forks: source.forks,
-          sevenDay: source.localSevenDayCount,
-          skills: matched?.skillCount ?? 0,
-          stars: source.stars,
-          thirtyDay: source.localThirtyDayCount,
-          usage: sourceScore(source)
-        }
-      });
-    });
-    displaySources.forEach(source => {
-      if (seen.has(source.id) || rows.some(row => row.label === source.name)) return;
-      const usage = usageStats.find(stat => stat.targetType === "source" && stat.targetId === source.id);
-      rows.push({
-        id: source.id,
-        label: source.name,
-        type: source.sourceType,
-        metrics: {
-          forks: 0,
-          sevenDay: usage?.sevenDayCount ?? 0,
-          skills: source.skillCount,
-          stars: 0,
-          thirtyDay: usage?.thirtyDayCount ?? 0,
-          usage: usage ? statScore(usage) : 0
-        }
-      });
-    });
-    return rows.sort((a, b) => b.metrics.usage - a.metrics.usage || b.metrics.stars - a.metrics.stars);
-  }, [displaySources, range, sourcePopularity, usageStats]);
-
-  const heatMax = useMemo(
-    () =>
-      metrics.reduce<Record<UsageHeatMetricKey, number>>(
-        (acc, metric) => {
-          acc[metric.key] = Math.max(...heatRows.map(row => row.metrics[metric.key]), 1);
-          return acc;
-        },
-        { forks: 1, sevenDay: 1, skills: 1, stars: 1, thirtyDay: 1, usage: 1 }
-      ),
-    [heatRows]
-  );
-
-  const rankedSkills = useMemo(() => {
-    const statsBySkill = new Map(
-      usageStats
-        .filter(stat => stat.targetType === "skill")
-        .map(stat => [stat.targetId, stat])
-    );
-    return skills
-      .map(skill => {
-        const stat = statsBySkill.get(skill.folderName) ?? statsBySkill.get(skill.name);
-        return {
-          id: skill.folderName,
-          name: skill.name,
-          category: skill.category,
-          score: stat ? statScore(stat) : 0
-        };
-      })
-      .filter(row => row.score > 0)
-      .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
-  }, [range, skills, usageStats]);
-
-  const rankedSources = sourcePopularity
-    .map(source => ({ name: sourcePopularityDisplayName(source), stars: source.stars, score: sourceScore(source) }))
-    .filter(row => row.stars > 0 || row.score > 0)
-    .sort((a, b) => b.stars - a.stars || b.score - a.score);
-  const maxSkillScore = Math.max(...rankedSkills.map(row => row.score), 1);
-  const maxSourceHeat = Math.max(...rankedSources.map(row => Math.max(row.stars, row.score)), 1);
-  const skillBarWidth = (score: number) => (score <= 0 ? "0%" : `${Math.max(6, Math.min(100, (score / maxSkillScore) * 100))}%`);
-  const sourceBarWidth = (row: { score: number; stars: number }) => {
-    const value = Math.max(row.stars, row.score);
-    return value <= 0 ? "0%" : `${Math.max(6, Math.min(100, (value / maxSourceHeat) * 100))}%`;
-  };
-
-  return (
-    <section className="usage-insight glow-card" aria-label="Usage insight panel">
-      <header className="panel-head">
-        <div>
-          <span className="eyebrow">{t("usage.eyebrow")}</span>
-          <h3>{t("usage.title")}</h3>
-        </div>
-        <div className="usage-toolbar">
-          <SegmentedToggle
-            value={range}
-            options={[
-              { value: "all", label: t("usage.rangeAll") },
-              { value: "7d", label: t("usage.range7") },
-              { value: "30d", label: t("usage.range30") }
-            ]}
-            onChange={value => setRange(value as UsageRange)}
-          />
-          <SegmentedToggle
-            value={viewMode}
-            options={[
-              { value: "heatmap", label: t("usage.modeHeatmap") },
-              { value: "bars", label: t("usage.modeBars") },
-              { value: "trends", label: t("usage.modeTrends") }
-            ]}
-            onChange={value => setViewMode(value as UsageViewMode)}
-          />
-          <button className="ghost-action" disabled={loading} onClick={onRefreshPopularity} type="button">
-            <Icon className={loading ? "icon-spin" : ""} name="refresh" /> {loading ? t("usage.refreshing") : t("usage.refresh")}
-          </button>
-        </div>
-      </header>
-
-      <div className="usage-body">
-        {viewMode === "heatmap" && (
-          <div className="usage-heatmap">
-            <div className="heatmap-grid" style={{ "--heat-columns": metrics.length } as CSSProperties}>
-              <span className="heatmap-corner">{t("usage.corner")}</span>
-              {metrics.map(metric => (
-                <span className="heatmap-column" key={metric.key}>{metric.label}</span>
-              ))}
-              {heatRows.map(row => (
-                <Fragment key={row.id}>
-                  <span className="heatmap-row-label" title={row.label}>
-                    <strong>{row.label}</strong>
-                    <em>{row.type}</em>
-                  </span>
-                  {metrics.map(metric => {
-                    const value = row.metrics[metric.key];
-                    const level = heatLevel(value, heatMax[metric.key]);
-                    return (
-                      <span
-                        className={`heat-tile heat-level-${level}`}
-                        key={`${row.id}-${metric.key}`}
-                        title={`${row.label} · ${metric.label}: ${value}`}
-                      >
-                        {metric.key === "stars" || metric.key === "forks" ? formatCompactNumber(value) : value}
-                      </span>
-                    );
-                  })}
-                </Fragment>
-              ))}
-            </div>
-            <div className="heatmap-legend">
-              <span>{t("usage.low")}</span>
-              {[0, 1, 2, 3, 4, 5, 6].map(level => (
-                <i className={`heat-level-${level}`} key={level} />
-              ))}
-              <span>{t("usage.high")}</span>
-            </div>
-          </div>
-        )}
-        {viewMode === "bars" && (
-          <div className="usage-bars">
-            {rankedSkills.length === 0 && rankedSources.length === 0 && <p>{t("usage.noEvents")}</p>}
-            {rankedSkills.map(row => (
-              <div className="usage-bar-row" key={`skill-${row.id}`} title={row.name}>
-                <span>{row.name}</span>
-                <i><b style={{ width: skillBarWidth(row.score) }} /></i>
-                <em>{row.score}</em>
-              </div>
-            ))}
-            {rankedSources.map(row => (
-              <div className="usage-bar-row source" key={`source-${row.name}`} title={row.name}>
-                <span>{row.name}</span>
-                <i><b style={{ width: sourceBarWidth(row) }} /></i>
-                <em>{row.stars > 0 ? `★ ${formatCompactNumber(row.stars)}` : row.score}</em>
-              </div>
-            ))}
-          </div>
-        )}
-        {viewMode === "trends" && (
-          <div className="usage-trends">
-            {sourcePopularity.length === 0 && <p>{t("usage.noTrends")}</p>}
-            {sourcePopularity.map(source => {
-              const points = source.trendPoints ?? [];
-              const first = points[0]?.stars ?? 0;
-              const last = points[points.length - 1]?.stars ?? source.stars;
-              const delta = points.length >= 2 ? last - first : 0;
-              return (
-                <article className="trend-row" key={source.sourceId} title={sourcePopularityDisplayName(source)}>
-                  <div>
-                    <strong>{sourcePopularityDisplayName(source)}</strong>
-                    <span>
-                      {t("usage.trendMeta", {
-                        stars: formatCompactNumber(source.stars),
-                        forks: formatCompactNumber(source.forks),
-                        usage: sourceScore(source),
-                        samples: points.length
-                      })}
-                    </span>
-                  </div>
-                  <MiniTrendLine points={points.map(point => point.stars)} />
-                  <em className={delta >= 0 ? "trend-up" : "trend-down"}>
-                    {points.length >= 2
-                      ? `${delta >= 0 ? "+" : "-"}${formatCompactNumber(Math.abs(delta))}`
-                      : t("usage.trendPending")}
-                  </em>
-                </article>
-              );
-            })}
-          </div>
-        )}
-      </div>
-    </section>
-  );
-}
-
-function MiniTrendLine({ points }: { points: number[] }) {
-  const safePoints = points.length > 1 ? points : [0, points[0] ?? 0];
-  const max = Math.max(...safePoints, 1);
-  const min = Math.min(...safePoints, 0);
-  const span = Math.max(max - min, 1);
-  const width = 112;
-  const height = 34;
-  const path = safePoints
-    .map((point, index) => {
-      const x = safePoints.length === 1 ? width : (index / (safePoints.length - 1)) * width;
-      const y = height - ((point - min) / span) * (height - 6) - 3;
-      return `${index === 0 ? "M" : "L"} ${x.toFixed(1)} ${y.toFixed(1)}`;
-    })
-    .join(" ");
-  return (
-    <svg className="mini-trend-line" viewBox={`0 0 ${width} ${height}`} role="img">
-      <path d={path} />
-    </svg>
-  );
-}
-
 function isLightTheme(theme: ThemeName): boolean {
   return (
     theme === "sky-dawn" ||
@@ -1066,13 +743,14 @@ function drawSkillGraph(
 
   context.save();
 
-  const columns = skillGraphColumns(clusterNodes.length, width);
-  const rows = Math.max(1, Math.ceil(clusterNodes.length / columns));
   const paddingX = 26;
-  const plotTop = 58;
-  const plotBottom = 72;
+  // Clear of the total at the top left and the legend at the bottom.
+  const plotTop = 84;
+  const plotBottom = 84;
   const plotWidth = Math.max(1, width - paddingX * 2);
   const plotHeight = Math.max(1, height - plotTop - plotBottom);
+  const columns = skillGraphColumns(clusterNodes.length, plotWidth, plotHeight);
+  const rows = Math.max(1, Math.ceil(clusterNodes.length / columns));
   const cellWidth = plotWidth / columns;
   const cellHeight = plotHeight / rows;
 
@@ -1081,9 +759,10 @@ function drawSkillGraph(
     const column = node.itemIndex % columns;
     const row = Math.floor(node.itemIndex / columns);
     const drift = Math.sin(time * 0.00016 + node.seed * 0.01) * 3.5;
-    const x = paddingX + cellWidth * (column + 0.5) + runtime.panX * 0.28 + drift;
-    const y = plotTop + cellHeight * (row + 0.5) + runtime.panY * 0.28 + drift * 0.35;
-    const radius = clampNumber(Math.min(cellWidth, cellHeight) * 0.34, 34, 68);
+    const inRow = row === rows - 1 ? clusterNodes.length - row * columns : columns;
+    const x = paddingX + cellWidth * (column + 0.5 + (columns - inRow) / 2) + runtime.panX * 0.28 + drift;
+    const y = plotTop + cellHeight * (row + 0.5) + GRAPH_LABEL / 2 + runtime.panY * 0.28 + drift * 0.35;
+    const radius = clampNumber(Math.min(cellWidth, cellHeight - GRAPH_LABEL) / 2 - 14, 18, 92);
     const highlighted = runtime.hoverId === node.id;
     const haloRadius = radius + (highlighted ? 14 : 10);
 
@@ -1095,16 +774,8 @@ function drawSkillGraph(
     context.lineWidth = highlighted ? 1.6 : 1;
     context.stroke();
 
-    context.beginPath();
-    context.arc(x, y, 4.5, 0, Math.PI * 2);
-    context.fillStyle = `hsla(${node.hue}, 82%, 56%, .86)`;
-    context.shadowBlur = highlighted ? 18 : 10;
-    context.shadowColor = `hsla(${node.hue}, 82%, 58%, .34)`;
-    context.fill();
-    context.shadowBlur = 0;
-
     const countLabel = `${node.label} · ${node.itemCount}`;
-    drawGraphText(context, countLabel, x - radius, y - haloRadius - 12, textColor, radius * 2 + 22);
+    drawGraphText(context, countLabel, x - radius, y - haloRadius - 12, textColor, cellWidth - 8);
 
     const hitNode = { ...node, radius: haloRadius, screenX: x, screenY: y };
     sourcePositions.set(index, { radius, x, y });
@@ -1129,6 +800,10 @@ function drawSkillGraph(
     nodePositions.set(index, hitNode);
   });
 
+  // The last hit wins: a skill's dot lies on top of its category.
+  for (const node of nodePositions.values()) {
+    if (node.kind === "source") runtime.hitNodes.push(node);
+  }
   for (const [index, node] of nodePositions) {
     if (node.kind === "source") continue;
     const highlighted = runtime.hoverId === node.id;
@@ -1152,12 +827,6 @@ function drawSkillGraph(
     nodePositions.set(index, node);
   }
 
-  for (const [index, node] of nodePositions) {
-    if (node.kind !== "source") continue;
-    runtime.hitNodes.push(node);
-    nodePositions.set(index, node);
-  }
-
   const hovered = runtime.hoverId
     ? runtime.hitNodes.find(node => node.id === runtime.hoverId)
     : undefined;
@@ -1167,12 +836,21 @@ function drawSkillGraph(
   context.restore();
 }
 
-function skillGraphColumns(count: number, width: number) {
-  if (count <= 1) return 1;
-  if (width < 620) return Math.min(2, count);
-  if (count <= 4) return count;
-  if (count <= 9) return 3;
-  return 4;
+/** Height of a category's label above its circle. */
+const GRAPH_LABEL = 24;
+
+/** The split that leaves each category, label included, the most room. */
+function skillGraphColumns(count: number, width: number, height: number) {
+  let best = 1;
+  let room = 0;
+  for (let columns = 1; columns <= count; columns++) {
+    const cell = Math.min(width / columns, height / Math.ceil(count / columns) - GRAPH_LABEL);
+    if (cell > room) {
+      best = columns;
+      room = cell;
+    }
+  }
+  return best;
 }
 
 function drawGraphText(
@@ -1320,34 +998,4 @@ function stableSkillHash(value: string) {
     hash = (hash * 31 + value.charCodeAt(index)) >>> 0;
   }
   return hash;
-}
-
-function isInternalRouterSource(source: SourceCard) {
-  return source.name.trim().toLowerCase() === "ai-skillhub-local-routers" && !source.url.trim();
-}
-
-function sourcePopularityDisplayName(source: Pick<SourcePopularityCard, "owner" | "repo" | "sourceName">) {
-  const repoName = [source.owner, source.repo].filter(Boolean).join("/");
-  const sourceName = source.sourceName?.trim();
-  if (!sourceName) return repoName || source.repo || "unknown-source";
-  if (repoName && (sourceName === source.repo || sourceName.toLowerCase() === "skills")) return repoName;
-  return sourceName;
-}
-
-function heatLevel(value: number, max: number) {
-  if (value <= 0 || max <= 0) return 0;
-  const ratio = value / max;
-  if (ratio >= 0.86) return 6;
-  if (ratio >= 0.68) return 5;
-  if (ratio >= 0.5) return 4;
-  if (ratio >= 0.32) return 3;
-  if (ratio >= 0.16) return 2;
-  return 1;
-}
-
-/** Activity rows are translated; unknown event types fall back to a generic label (bug #4). */
-function auditEventLabel(eventType: string) {
-  const key = `audit.${eventType}`;
-  const label = t(key);
-  return label === key ? t("audit.generic") : label;
 }

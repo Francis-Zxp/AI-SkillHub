@@ -443,7 +443,7 @@ fn scan_entries_with(
             .iter()
             .filter(|entry| {
                 entry.kind == EntryKind::Symlink
-                    || security_scan::is_executable_name(&entry.path)
+                    || security_scan::must_be_read(&entry.path)
                     || security_scan::wants_content(&entry.path, size_of(entry), &limits)
             })
             .map(|entry| entry.oid.as_str())
@@ -469,7 +469,7 @@ fn scan_entries_with(
                 let bytes = fs::read(repo.join(&entry.path))
                     .map_err(|error| format!("无法读取本地文件：{error}"))?;
                 tally.add_content(&entry.path, &bytes);
-            } else if security_scan::is_executable_name(&entry.path) {
+            } else if security_scan::must_be_read(&entry.path) {
                 tally.set_unscanned_digest(
                     &entry.path,
                     security_scan::file_digest(&repo.join(&entry.path))?,
@@ -499,7 +499,7 @@ fn scan_entries_with(
                         .get(&entry.oid)
                         .ok_or_else(|| "更新里有读不出来的文件内容。".to_string())?;
                     tally.add_content(&entry.path, bytes);
-                } else if security_scan::is_executable_name(&entry.path) {
+                } else if security_scan::must_be_read(&entry.path) {
                     tally.set_unscanned_digest(
                         &entry.path,
                         security_scan::content_digest(&contents[&entry.oid]),

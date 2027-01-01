@@ -63,11 +63,11 @@ test("core sync is single-flight and follows with a lightweight popularity refre
   assert.match(app, /loadSnapshot\("refresh", \{ background: true, quiet: true, continueRun: true \}\)/);
   const coreSync = app.slice(app.indexOf("async function runCoreSync"), app.indexOf("async function refreshLocalAgents"));
   assert.match(coreSync, /loadSnapshot\("refresh", \{ background: true, quiet: true, continueRun \}\)/);
-  assert.doesNotMatch(coreSync, /refreshSourcePopularity|sourcePopularityRefreshMessage/);
+  assert.doesNotMatch(coreSync, /refreshSourcePopularity/);
   const syncEntry = app.slice(app.indexOf("async function syncAndRefreshAll"), app.indexOf("async function runCoreSync"));
   assert.match(syncEntry, /options: \{ refreshPopularity\?: boolean; continueRun\?: boolean \} = \{\}/);
   assert.match(syncEntry, /options\.refreshPopularity !== false/);
-  assert.match(syncEntry, /void refreshSourcePopularity\(\{ background: true \}\)/);
+  assert.match(syncEntry, /void refreshSourcePopularity\(\)/);
   assert.match(app, /syncAndRefreshAll\(\{ continueRun: true, refreshPopularity: false \}\)/);
   const popularityStart = backend.indexOf("fn refresh_source_popularity_blocking");
   const popularityEnd = backend.indexOf("fn resolve_legacy_root", popularityStart);

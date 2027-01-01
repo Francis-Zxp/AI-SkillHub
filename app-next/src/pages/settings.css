@@ -3,7 +3,7 @@
 .settings-v33 .settings-section { display: grid; gap: 10px; padding: 16px 18px; scroll-margin-top: 90px; transition: box-shadow 400ms var(--ease); }
 .settings-v33 .settings-section.flash { box-shadow: 0 0 0 2px var(--brand); }
 .settings-v33 .panel-head { margin: 0; }
-.settings-v33 .panel-head h3 { margin: 0; font-size: 16px; }
+.settings-v33 .panel-head h3 { margin: 0; font-size: calc(16px * var(--ui-text-scale, 1)); }
 .settings-v33 .settings-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
 .settings-v33 .toggle-row > span { display: grid; flex: 1 1 360px; gap: 2px; }
 .settings-v33 .toggle-row small { color: var(--text-muted); line-height: 1.55; }

@@ -94,6 +94,7 @@ type PreviewEngine = {
   lastResults: Map<AgentId, AgentDeliveryResult>;
   personal: Map<AgentId, number>;
   adopted: Set<string>;
+  removedLinks: Set<string>;
   job: DeliveryJobStatus | null;
   nextJobId: number;
   pending: QueueBatch | null;
@@ -159,6 +160,7 @@ function state(): PreviewEngine {
     lastResults: new Map(),
     personal: new Map(),
     adopted: new Set(),
+    removedLinks: new Set(),
     job: null,
     nextJobId: 1,
     pending: null,
@@ -813,7 +815,7 @@ function listReviews(only: string | null) {
       status: "review",
       pendingKind: source.id === pending ? "git" : "",
       pendingUpdate: source.id === pending && !current.reviewConfirmed.has(source.id),
-      reviewToken: source.id === pending ? "preview-update" : "",
+      reviewToken: source.id === pending ? "preview-update" : `preview-${source.id}`,
       inGrace: false,
       enabled: true,
       scannedFiles: 42,
@@ -851,14 +853,14 @@ function confirmReviews(sourceIds: string[]) {
   return { reviews: listReviews(null), jobId: null };
 }
 
-function setLibrary(sourceId: string, enabled: boolean, confirmed: boolean) {
+function setLibrary(sourceId: string, enabled: boolean, reviewToken: string) {
   const current = state();
   consumeInjectedError();
   const library = currentLibrary();
   const source = library.sources.find(item => item.id === sourceId);
   if (!source) throw makeError("UNIT_NOT_FOUND", "找不到这个技能包。");
   if (enabled && current.flagged.has(sourceId) && !current.reviewConfirmed.has(sourceId)) {
-    if (!confirmed) {
+    if (reviewToken !== `preview-${sourceId}`) {
       throw makeError("SECURITY_REVIEW_REQUIRED", "启用前需要你先查看安全检查发现的内容。", {
         sourceId,
         detail: "scripts/install.sh:12 · 下载并执行远程脚本",
@@ -892,7 +894,7 @@ function setLibrary(sourceId: string, enabled: boolean, confirmed: boolean) {
 export function parseSourceInputMirror(raw: string): ParsedSkillSource {
   const input = raw.trim().replace(/^["'“”]+|["'“”]+$/g, "");
   const base = (kind: ParsedSkillSource["kind"], routeTo: ParsedSkillSource["routeTo"], display: string): ParsedSkillSource =>
-    ({ input: raw, kind, routeTo, display, github: null, localPath: "", error: null });
+    ({ input: raw, kind, routeTo, display, github: null, localPath: "", skills: [], error: null });
   const invalid = (code: SkillHubErrorCode, message: string) => ({ ...base("unknown", "invalid", ""), error: makeError(code, message) });
   if (!input) return invalid("INPUT_EMPTY", "请粘贴一个地址。");
   if (input.length > 2048) return invalid("INPUT_TOO_LONG", "地址太长了。");
@@ -935,6 +937,9 @@ export function parseSourceInputMirror(raw: string): ParsedSkillSource {
   if (/^https?:\/\//i.test(input) || /^(gitlab|gitee|bitbucket)\./i.test(input)) {
     return invalid("INPUT_UNRECOGNIZED", "暂时只支持 GitHub 地址、本地文件夹和 .zip");
   }
+  const named = input.match(/^([A-Za-z0-9_-]+)\/([A-Za-z0-9_.-]+)@(\S+)$/);
+  if (named) return { ...github(named[1], named[2]), skills: [named[3]] };
+  if (!/[\\/]/.test(input)) return invalid("INPUT_UNRECOGNIZED", "暂时只支持 GitHub 地址、本地文件夹和 .zip");
   return invalid("PATH_NOT_ABSOLUTE", "请粘贴完整路径，或点「选择文件夹」");
 }
 
@@ -1033,8 +1038,8 @@ async function probe(input: string, operationId: string): Promise<SkillSourcePro
     result.security = { ...base.security, scannedFiles: 312, plainSummary: "检查了 312 个文件，没有发现问题" };
   } else if (lower === "example/flagged-skills") {
     const findings = [
-      { id: "f1", severity: "high", category: "remote-script", relativePath: "scripts/install.sh", line: 12, summary: "下载并执行远程脚本", evidence: "curl … | sh" },
-      { id: "f2", severity: "medium", category: "credential-path", relativePath: "skills/sync/SKILL.md", line: 40, summary: "读取用户目录下的密钥文件", evidence: "~/.ssh" }
+      { id: "f1", ruleId: "remote-pipe-bash", severity: "high", category: "remote-execution", relativePath: "scripts/install.sh", line: 12, summary: "Downloads remote content and pipes it directly into Bash.", evidence: "curl … | sh" },
+      { id: "f2", ruleId: "shell-profile-write", severity: "medium", category: "persistence", relativePath: "skills/sync/SKILL.md", line: 40, summary: "Writes to a shell profile.", evidence: "~/.ssh" }
     ];
     result = {
       ...base,
@@ -1275,6 +1280,8 @@ function inventory(agentId: AgentId): AgentSkillInventory {
   }
   if (agentId === "claude") {
     entries.push({ name: "old-router", description: "SkillHub 以前建的入口，技能包已删除。", path: `${seed.skillsPath}\\old-router`, storageKind: "link", state: "stale", unitId: "", adoptCandidateId: "" });
+    const deadLink = `${seed.skillsPath}\\legacy-upgrade-skill`;
+    if (!current.removedLinks.has(deadLink)) entries.push({ name: "legacy-upgrade-skill", description: "", path: deadLink, storageKind: "link", state: "dead-link", unitId: "", adoptCandidateId: "" });
   }
   current.personal.set(agentId, personal.length);
   return { agentId, skillsPath: seed.skillsPath, entries, warnings: [], scannedAt: now() };
@@ -1294,7 +1301,7 @@ function onboardingState(): OnboardingState {
       preselected: isInstalled(seed) && seed.canDeliver && !seed.experimental,
       reason: !seed.canDeliver ? (seed.unsupportedReason || "还不支持同步技能") : !isInstalled(seed) ? "没在这台电脑上找到" : seed.experimental ? "实验性" : ""
     })),
-    existingSkills: { importable: preview.importable + 17, alreadyManaged: preview.alreadyManaged, duplicates: preview.duplicates, byAgent: [{ agentId: "claude", count: 20 }, { agentId: "codex", count: 17 }] }
+    existingSkills: { alreadyManaged: preview.alreadyManaged, duplicates: preview.duplicates, foundIn: Array.from({ length: preview.importable + 17 }, (_, index) => [index < 20 ? "claude" : "codex"]) }
   };
 }
 
@@ -1380,7 +1387,7 @@ async function dispatch(command: string, args: Record<string, unknown>): Promise
     case "set_child_skill_enabled":
       return setChild(String(args.folderName), Boolean(args.enabled));
     case "set_source_library_enabled":
-      return setLibrary(String(args.sourceId), Boolean(args.enabled), Boolean(args.securityReviewConfirmed));
+      return setLibrary(String(args.sourceId), Boolean(args.enabled), String(args.reviewToken ?? ""));
     case "list_security_reviews":
       return listReviews(args.sourceId ? String(args.sourceId) : null);
     case "confirm_security_reviews":
@@ -1399,6 +1406,11 @@ async function dispatch(command: string, args: Record<string, unknown>): Promise
       return completeOnboarding((args.agentIds as AgentId[]) ?? [], Boolean(args.adoptExistingSkills));
     case "parse_skill_source_input":
       return parseSourceInputMirror(String(args.input ?? ""));
+    case "search_public_skills":
+      return [
+        { name: "pdf", source: "anthropics/skills", installs: 260913 },
+        { name: "docx", source: "anthropics/skills", installs: 248311 }
+      ];
     case "probe_skill_source":
       return probe(String(args.input ?? ""), String(args.operationId ?? ""));
     case "install_skill_source":
@@ -1417,10 +1429,15 @@ async function dispatch(command: string, args: Record<string, unknown>): Promise
       return adopt((args.candidateIds as string[]) ?? [], String(args.operationId ?? ""));
     case "list_agent_skills":
       return inventory(args.agentId as AgentId);
+    case "remove_dead_agent_links":
+      for (const path of (args.paths as string[]) ?? []) state().removedLinks.add(path);
+      return inventory(args.agentId as AgentId);
     case "open_agent_skills_folder":
       return null;
     case "read_library_skill_document":
       return readDocument(String(args.skillId));
+    case "read_skill_usage":
+      return { "nature-skills": { count: 24, lastUsedAt: Date.now() - 86_400_000 }, "ponytail": { count: 7, lastUsedAt: Date.now() - 9 * 86_400_000 } };
     case "export_troubleshooting_report":
       return { reportPath: `${HOME}\\AppData\\Local\\AI SkillHub\\reports\\troubleshooting-preview.zip`, folderPath: `${HOME}\\AppData\\Local\\AI SkillHub\\reports`, generatedAt: now() };
     default:

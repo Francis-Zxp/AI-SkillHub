@@ -56,7 +56,7 @@ test("legacy named pack children do not appear a second time as standalone skill
 });
 
 test("library entry defaults to all and translates a legacy empty folder id", () => {
-  const start = app.indexOf("  function openLibrary(folderId = \"all\") {");
+  const start = app.indexOf("  function openLibrary(folderId = \"all\"");
   const end = app.indexOf("\n  }\n", start) + 4;
   const declaration = app.slice(start, end);
   assert.ok(declaration.includes('setLibraryFolderId(folderId || "unfiled");'));
@@ -91,4 +91,10 @@ test("the filter bar replaces the hidden source-type filter (bug #5)", () => {
   assert.equal(counts.rowFilterState({ ...base, targets: [{ status: "conflict" }] }).problem, true);
   assert.equal(counts.rowFilterState({ ...base, targets: [], governance: { relation: "update-available", status: "ready" } }).update, true);
   assert.equal(counts.rowFilterState({ ...base, unit: { unitId: "u", libraryOnlyReason: "prompt-only" }, targets: [] }).unsynced, false);
+  // As one AI tool has it: what another tool has, or has trouble with, does not count.
+  const two = { ...base, targets: [{ agentId: "codex", status: "synced" }, { agentId: "cursor", status: "error" }] };
+  assert.deepEqual(counts.rowFilterState(two, "codex"), { synced: true, unsynced: false, update: false, problem: false });
+  assert.deepEqual(counts.rowFilterState(two, "cursor"), { synced: false, unsynced: true, update: false, problem: true });
+  assert.equal(counts.rowProblem(two), "error");
+  assert.equal(counts.rowProblem({ ...base, unit: { unitId: "u", libraryOnlyReason: "security-review" }, targets: [] }), "review");
 });

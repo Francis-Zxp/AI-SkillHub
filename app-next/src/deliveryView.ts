@@ -29,8 +29,8 @@ export function deliveryJobBusy(state: Pick<SkillDeliveryState, "job"> | null | 
   return Boolean(state?.job && BUSY_PHASES.has(state.job.phase));
 }
 
-/** Priority: busy > paused > idle > problem > ok. */
-export function topSyncIndicator(state: SkillDeliveryState | null | undefined): SyncIndicator {
+/** Priority: busy > paused > idle > problem > ok. `problems`: the number every page shows. */
+export function topSyncIndicator(state: SkillDeliveryState | null | undefined, problems = state?.problems.length ?? 0): SyncIndicator {
   if (!state) return { tone: "idle", labelKey: "sync.idle", vars: {}, waitingFor: "" };
   if (deliveryJobBusy(state)) {
     // The job writes every tool in one pass and reports at the end, so the label says
@@ -45,8 +45,8 @@ export function topSyncIndicator(state: SkillDeliveryState | null | undefined): 
   if (state.onboarding === "pending" || managed.length === 0) {
     return { tone: "idle", labelKey: "sync.idle", vars: {}, waitingFor: "" };
   }
-  if (state.problems.length > 0) {
-    return { tone: "problem", labelKey: "sync.problem", vars: { n: state.problems.length }, waitingFor: "" };
+  if (problems > 0) {
+    return { tone: "problem", labelKey: "sync.problem", vars: { n: problems }, waitingFor: "" };
   }
   const n = managed.filter(agent => agent.installed).length;
   return { tone: "ok", labelKey: "sync.ok", vars: { n }, waitingFor: "" };

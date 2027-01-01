@@ -4,7 +4,7 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, RefObject } from "react";
 import type { McpCell, McpClient, McpClientId, McpServerRow, McpTestProgressEvent } from "./mcpTypes";
-import { cellErrorText, cellFor, cellReasonText, cellStateText, columnStats, targetLine, testText, testTone } from "./mcpLogic";
+import { cellErrorText, cellFor, cellReasonText, cellStateText, changedVariant, columnStats, targetLine, testText, testTone } from "./mcpLogic";
 import { Glyph, MenuButton, Spinner, t } from "./mcpUi";
 import type { GlyphName, MenuItem } from "./mcpUi";
 
@@ -97,7 +97,7 @@ function cellWord(cell: McpCell): string {
     case "blocked":
       return t(cell.reason === "missing-secret" ? "mcp.cell.needsKeyShort" : "mcp.cell.blockedShort");
     case "changed-outside":
-      return t("mcp.cell.changedShort");
+      return t(`mcp.cell.changedShort${changedVariant(cell.reason)}`);
     default:
       return "";
   }
@@ -363,7 +363,7 @@ export function McpMatrix(props: Props) {
                     {client.restartNeeded && <span className="mcp-restart-dot" title={t("mcp.col.restart", { client: client.label })} />}
                     <Glyph className="mcp-col-chevron" name="chevron" />
                   </span>
-                  <span className="mcp-col-count">{t("mcp.col.count", { on: stats.on, total: stats.total })}</span>
+                  <span className="mcp-col-count">{t("mcp.col.count", { on: stats.on })}</span>
                 </MenuButton>
               </th>
             );

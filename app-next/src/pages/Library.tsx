@@ -5,18 +5,18 @@
 import { type CSSProperties, type PointerEvent as ReactPointerEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../icons";
 import { getLang, t } from "../i18n";
-import { localizedSkillDescription } from "../localizedDescriptions";
-import { countSkills, rowCallName, rowFilterState, rowInFolder, sourceManualNote, type LibraryRow, type SkillCounts } from "../skillCounts";
+import { countSkills, rowCallName, rowFilterState, rowInFolder, rowProblem, rowSkillsInFolder, type LibraryRow, type SkillCounts } from "../skillCounts";
 import { orderTargetsForRow, targetIconView } from "../deliveryView";
-import type { AgentId, LegacySnapshot, SkillAgent, SkillCard, SkillFolderCard, SkillTarget, TargetChange, TargetMutationResult } from "../types";
-import { copyTextToClipboard, displayCategoryName, isRouterHubSkill, skillInvocationName, stableSkillClientId } from "../appShared";
+import type { AgentId, LegacySnapshot, SkillAgent, SkillCard, SkillFolderCard, SkillTarget, SkillUsage, TargetChange, TargetMutationResult } from "../types";
+import { copyTextToClipboard, libraryView, rowNote, rowSummary, skillInvocationName, skillSummary, stableSkillClientId } from "../appShared";
 import { Dialog, MoreMenu, StarRating, ToggleSwitch, useConfirm } from "../components/ui";
 import { AgentGlyph } from "../components/shell";
 import { targetErrorText } from "../agentText";
 import "./library.css";
 
-export type LibraryFilter = "all" | "synced" | "unsynced" | "update" | "problem";
-const FILTERS: LibraryFilter[] = ["all", "synced", "unsynced", "update", "problem"];
+type LibraryFilter = typeof libraryView.filter;
+type LibrarySort = typeof libraryView.sort;
+const FILTERS: LibraryFilter[] = ["all", "synced", "unsynced", "unused", "update", "problem"];
 const FOLDER_COLORS = ["cyan", "violet", "magenta", "amber", "emerald", "blue", "coral", "slate"];
 const ROW_HEIGHT = 64;
 const CHILD_HEIGHT = 44;
@@ -30,7 +30,10 @@ const OVERSCAN_PX = 600;
 type ListItem =
   | { type: "row"; key: string; row: LibraryRow }
   | { type: "child"; key: string; row: LibraryRow; skill: SkillCard }
-  | { type: "more"; key: string; row: LibraryRow; hidden: number };
+  | { type: "more"; key: string; row: LibraryRow };
+
+/** `rows` with "create": the new folder was asked for while moving these. */
+type FolderDialogMode = { mode: "create"; rows?: LibraryRow[] } | { mode: "move"; rows: LibraryRow[] } | { mode: "rename"; id: string };
 
 type DragState = { kind: "source" | "skill"; id: string; label: string; x: number; y: number; over: string | null };
 
@@ -66,8 +69,8 @@ export function Library({
   onUpdateFolder,
   paused,
   reviewCount,
-  pendingUpdates,
-  rows
+  rows,
+  usage: claudeUsage
 }: {
   agents: SkillAgent[];
   busyAction: string;
@@ -88,34 +91,43 @@ export function Library({
   onMoveSourceToFolder: (sourceId: string, folderId: string) => Promise<LegacySnapshot | null>;
   onOpenDetail: (key: string, tab?: "overview" | "versions" | "settings") => void;
   onOpenLibraryFolder: () => void;
-  onOpenReviews: () => void;
+  /** The safety check results; with a source id, opened at that pack. */
+  onOpenReviews: (sourceId?: string) => void;
   onReanalyze: () => void;
   onRepair: () => void;
   onSelectFolder: (folderId: string) => void;
   onSetChildEnabled: (skill: SkillCard, enabled: boolean) => Promise<boolean>;
   /** Turns a pack on in the library; a pending security review opens the review instead. */
-  onSetLibraryEnabled: (source: NonNullable<LibraryRow["source"]>, enabled: boolean, confirmed: boolean) => Promise<boolean>;
+  onSetLibraryEnabled: (source: NonNullable<LibraryRow["source"]>, enabled: boolean) => Promise<boolean>;
   onSetSkillRating: (skill: SkillCard, rating: number) => Promise<boolean>;
   onSetSourceRating: (source: NonNullable<LibraryRow["source"]>, rating: number) => Promise<boolean>;
   onTargetClick: (row: LibraryRow, target: SkillTarget) => void;
   onUpdateFolder: (folderId: string, name: string, note: string, color: string) => Promise<LegacySnapshot | null>;
   paused: boolean;
   reviewCount: number;
-  pendingUpdates: Record<string,string>;
   rows: LibraryRow[];
+  usage: SkillUsage | null;
 }) {
-  const [filter, setFilter] = useState<LibraryFilter>("all");
-  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
+  const [chosenFilter, setFilter] = useState(libraryView.filter);
+  const [chosenSort, setSort] = useState(libraryView.sort);
+  const [chosenTool, setTool] = useState(libraryView.tool);
+  const [expanded, setExpanded] = useState(libraryView.expanded);
   const [showAllChildren, setShowAllChildren] = useState<ReadonlySet<string>>(() => new Set());
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
   const [anchor, setAnchor] = useState<string | null>(null);
-  const [folderDialog, setFolderDialog] = useState<{ mode: "create" } | { mode: "move"; row: LibraryRow } | { mode: "rename"; id: string } | null>(null);
+  const [folderDialog, setFolderDialog] = useState<FolderDialogMode | null>(null);
   const [drag, setDrag] = useState<DragState | null>(null);
   const [confirmNode, askConfirm] = useConfirm();
   const folders = library?.skillFolders ?? [];
-  const managedAgents = agents.filter(agent => agent.takeover && agent.canDeliver);
+  const managedAgents = agents.filter(agent => agent.installed && agent.takeover && agent.canDeliver);
   const scope = folderId === "all" ? "all" : folderId;
-  const folderCounts = useMemo(() => countSkills(library, { folderId: scope }), [library, scope]);
+  // A tool that is no longer managed has no list of its own.
+  const tool = managedAgents.some(agent => agent.id === chosenTool) ? chosenTool : "";
+  // Only Claude Code records what it used: another tool's list doesn't filter or sort by it.
+  const usage = tool && tool !== "claude" ? null : claudeUsage;
+  const filter = chosenFilter === "unused" && !usage ? "all" : chosenFilter;
+  const sort = chosenSort === "used" && !usage ? "name" : chosenSort;
+  const folderCounts = useMemo(() => countSkills(library, { folderId: scope, agentId: tool }), [library, scope, tool]);
   // One count per chip, recomputed only when the library changes (not on every delivery event
   // that re-renders the page with the same snapshot).
   const chipCounts = useMemo(() => {
@@ -124,12 +136,26 @@ export function Library({
     return result;
   }, [library?.skills, library?.sources, library?.skillFolders]);
 
-  const visibleRows = useMemo(() => rows.filter(row => {
-    if (!rowInFolder(row, scope)) return false;
-    if (filter === "all") return true;
-    const state = rowFilterState(row);
-    return state[filter];
-  }), [rows, scope, filter]);
+  // Where the user left the list: back from another page it looks the same.
+  useEffect(() => {
+    Object.assign(libraryView, { filter: chosenFilter, sort: chosenSort, tool: chosenTool, expanded });
+  }, [chosenFilter, chosenSort, chosenTool, expanded]);
+  useEffect(() => {
+    const onScroll = () => { libraryView.scroll = window.scrollY; };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
+
+  const visibleRows = useMemo(() => rows
+    .filter(row => rowInFolder(row, scope) && (
+      filter === "all" || (filter === "unused" ? rowUnused(row, usage) : rowFilterState(row, tool)[filter])
+    ))
+    .sort((a, b) => SORTS[sort](a, b, usage) || SORTS.name(a, b, usage)),
+  [rows, scope, filter, sort, tool, usage]);
+  const unusedRows = useMemo(
+    () => (usage ? rows.filter(row => rowInFolder(row, scope) && rowUnused(row, usage)).length : 0),
+    [rows, scope, usage]
+  );
 
   // Selection covers only the current filter results.
   useEffect(() => {
@@ -144,12 +170,11 @@ export function Library({
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || document.querySelector("[data-overlay]")) return;
-      if (drag) setDrag(null);
-      else if (selected.size > 0) setSelected(new Set());
+      if (selected.size > 0) setSelected(new Set());
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [selected.size, drag]);
+  }, [selected.size]);
 
   const items = useMemo<ListItem[]>(() => {
     const list: ListItem[] = [];
@@ -157,12 +182,14 @@ export function Library({
       list.push({ type: "row", key: row.key, row });
       if (!expanded.has(row.key) || row.kind !== "pack" || row.skills.length < 2) continue;
       const all = showAllChildren.has(row.key);
-      const children = all ? row.skills : row.skills.slice(0, CHILD_PAGE);
+      // In a folder, the pack's skills that are filed there.
+      const filed = rowSkillsInFolder(row, scope);
+      const children = all ? row.skills : (filed.length > 0 ? filed : row.skills).slice(0, CHILD_PAGE);
       for (const skill of children) list.push({ type: "child", key: `${row.key}::${skill.folderName}`, row, skill });
-      if (!all && row.skills.length > CHILD_PAGE) list.push({ type: "more", key: `${row.key}::more`, row, hidden: row.skills.length - CHILD_PAGE });
+      if (children.length < row.skills.length) list.push({ type: "more", key: `${row.key}::more`, row });
     }
     return list;
-  }, [visibleRows, expanded, showAllChildren]);
+  }, [visibleRows, expanded, showAllChildren, scope]);
 
   const listRef = useRef<HTMLDivElement | null>(null);
   const window_ = useWindow(items, listRef);
@@ -213,10 +240,7 @@ export function Library({
       setDrag({ kind, id, label, x: moveEvent.clientX, y: moveEvent.clientY, over });
     };
     const up = (upEvent: PointerEvent) => {
-      window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", up);
-      window.removeEventListener("pointercancel", cancel);
-      setDrag(null);
+      cancel();
       if (!started) return;
       const target = document.elementFromPoint(upEvent.clientX, upEvent.clientY) as HTMLElement | null;
       const over = target?.closest<HTMLElement>("[data-folder-drop]")?.dataset.folderDrop;
@@ -229,16 +253,42 @@ export function Library({
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
       window.removeEventListener("pointercancel", cancel);
+      window.removeEventListener("keydown", onKey, true);
       setDrag(null);
+    };
+    const onKey = (keyEvent: KeyboardEvent) => {
+      if (keyEvent.key !== "Escape") return;
+      // Escape drops the drag and nothing else: releasing the button files nothing, the selection stays.
+      keyEvent.stopPropagation();
+      cancel();
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
     window.addEventListener("pointercancel", cancel);
+    window.addEventListener("keydown", onKey, true);
+  }
+
+  /** One row or a whole selection. Stops at the first failure, so its reason stays on screen. */
+  async function moveRows(moving: LibraryRow[], destination: string) {
+    setFolderDialog(null);
+    for (const row of moving) {
+      const result = row.source
+        ? await onMoveSourceToFolder(row.source.id, destination)
+        : row.skill ? await onMoveSkillToFolder(stableSkillClientId(row.skill), destination) : null;
+      if (!result) return;
+    }
+    const moved = new Set(moving.map(row => row.key));
+    setSelected(current => new Set([...current].filter(key => !moved.has(key))));
   }
 
   /* ---------- selection bar ---------- */
 
   const selectedRows = visibleRows.filter(row => selected.has(row.key) && row.unit && row.kind !== "prompt");
+
+  /** What could not be changed stays selected, to try again. */
+  function keepRejected(result: TargetMutationResult | null) {
+    if (result) setSelected(new Set(result.rejected.map(item => item.unitId)));
+  }
 
   function batchFor(agentId: AgentId, enable: boolean): TargetChange[] {
     const changes: TargetChange[] = [];
@@ -246,7 +296,8 @@ export function Library({
       const target = row.targets.find(item => item.agentId === agentId);
       if (enable) {
         if (!row.unit?.libraryEnabled) continue;
-        if (target?.desired) continue;
+        // A failed one counts as not done, so the batch tries it again.
+        if (target?.desired && target.status !== "error") continue;
       } else if (!target?.desired) continue;
       changes.push({ unitId: row.unit!.unitId, agentId, enabled: enable });
     }
@@ -267,7 +318,7 @@ export function Library({
         </div>
         <div className="lib-head-actions">
           {reviewCount > 0 && (
-            <button className="secondary-action small" data-testid="library-reviews" onClick={onOpenReviews} type="button">
+            <button className="secondary-action small" data-testid="library-reviews" onClick={() => onOpenReviews()} type="button">
               <Icon name="shield" /> {t("sec.entry", { count: reviewCount })}
             </button>
           )}
@@ -286,10 +337,11 @@ export function Library({
       </header>
 
       <div className="lib-filters" role="toolbar" aria-label={t("v33.filterLabel")}>
-        {FILTERS.map(key => {
+        {FILTERS.filter(key => key !== "unused" || usage).map(key => {
           const value = key === "all" ? folderCounts.rows
             : key === "synced" ? folderCounts.syncedRows
               : key === "unsynced" ? folderCounts.unsyncedRows
+              : key === "unused" ? unusedRows
                 : key === "update" ? folderCounts.updateRows
                   : folderCounts.problemRows;
           return (
@@ -300,6 +352,7 @@ export function Library({
               data-testid={`library-filter-${key}`}
               key={key}
               onClick={() => setFilter(key)}
+              title={key === "unused" ? t("v34.unusedTip") : undefined}
               type="button"
             >
               {t(`v33.filter.${key}`)} <em>{value}</em>
@@ -307,9 +360,28 @@ export function Library({
           );
         })}
         {paused && <span className="lib-paused-note"><Icon name="pause" /> {t("v33.pausedNote")}</span>}
+        <div className="lib-view">
+        {(managedAgents.length > 1 || tool) && (
+          <label className="lib-sort">
+            <span>{t("v34.toolLabel")}</span>
+            <select data-testid="library-tool" onChange={event => setTool(event.target.value)} value={tool}>
+              <option value="">{t("v34.allTools")}</option>
+              {managedAgents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+            </select>
+          </label>
+        )}
+        <label className="lib-sort">
+          <span>{t("v34.sortLabel")}</span>
+          <select data-testid="library-sort" onChange={event => setSort(event.target.value as LibrarySort)} value={sort}>
+            {(Object.keys(SORTS) as LibrarySort[]).filter(key => key !== "used" || usage).map(key => (
+              <option key={key} value={key}>{t(`v34.sort.${key}`)}</option>
+            ))}
+          </select>
+        </label>
+        </div>
       </div>
 
-      <div className="lib-folders" role="toolbar" aria-label={t("v33.foldersLabel")}>
+      <div className={`lib-folders${drag ? " dragging" : ""}`} role="toolbar" aria-label={t("v33.foldersLabel")}>
         <div className="lib-folder-group">
         {folders.map(folder => (
           <FolderChip
@@ -380,11 +452,12 @@ export function Library({
       {selected.size > 0 && (
         <div className="lib-selection" data-testid="library-selection" role="toolbar">
           <strong>{t("v33.selected", { n: selected.size })}</strong>
+          {selected.size > selectedRows.length && <small>{t("v34.batchSkips", { n: selected.size - selectedRows.length })}</small>}
           <BatchMenu
             agents={managedAgents}
             enable
             label={t("v33.syncTo")}
-            onApply={changes => void onBatchTargets(changes).then(result => { if (result) setSelected(new Set()); })}
+            onApply={changes => void onBatchTargets(changes).then(keepRejected)}
             plan={agentId => batchFor(agentId, true)}
             rows={selectedRows}
           />
@@ -392,10 +465,23 @@ export function Library({
             agents={managedAgents}
             enable={false}
             label={t("v33.removeFrom")}
-            onApply={changes => void onBatchTargets(changes).then(result => { if (result) setSelected(new Set()); })}
+            onApply={changes => void onBatchTargets(changes).then(keepRejected)}
             plan={agentId => batchFor(agentId, false)}
             rows={selectedRows}
           />
+          <button
+            className="ghost-action small"
+            data-testid="batch-move"
+            onClick={() => setFolderDialog({ mode: "move", rows: visibleRows.filter(row => selected.has(row.key)) })}
+            type="button"
+          >
+            {t("v33.moveToFolder")}
+          </button>
+          {selected.size < visibleRows.length && (
+            <button className="ghost-action small" data-testid="select-all-shown" onClick={() => setSelected(new Set(visibleRows.map(row => row.key)))} type="button">
+              {t("v33.selectAllShown", { n: visibleRows.length })}
+            </button>
+          )}
           <button className="ghost-action small" onClick={() => setSelected(new Set())} type="button">{t("v33.clearSelection")}</button>
         </div>
       )}
@@ -411,7 +497,7 @@ export function Library({
         <section className="lib-empty compact">
           <strong>{loading ? t("v33.loadingLibrary") : t("v33.noMatch")}</strong>
           {!loading && (
-            <button className="ghost-action small" onClick={() => { setFilter("all"); onSelectFolder("all"); }} type="button">{t("v33.showAll")}</button>
+            <button className="ghost-action small" onClick={() => { setFilter("all"); setTool(""); onSelectFolder("all"); }} type="button">{t("v33.showAll")}</button>
           )}
         </section>
       ) : (
@@ -423,16 +509,15 @@ export function Library({
                 <LibraryRowView
                   agents={agents}
                   expanded={expanded.has(item.row.key)}
-                  pendingUpdate={pendingUpdates[item.row.source?.id ?? ""] ?? ""}
-                  onReview={onOpenReviews}
+                  onReview={() => onOpenReviews(item.row.key)}
                   key={item.key}
                   onCopy={onCopySkill}
                   onDragStart={startDrag}
                   // A standalone skill has no pack: its own switch turns it back on.
                   onEnable={() => item.row.source
-                    ? void onSetLibraryEnabled(item.row.source, true, false)
+                    ? void onSetLibraryEnabled(item.row.source, true)
                     : item.row.skill ? void onSetChildEnabled(item.row.skill, true) : undefined}
-                  onMove={() => setFolderDialog({ mode: "move", row: item.row })}
+                  onMove={() => setFolderDialog({ mode: "move", rows: [item.row] })}
                   onOpen={tab => onOpenDetail(item.row.key, tab)}
                   onRate={rating => item.row.source
                     ? void onSetSourceRating(item.row.source, rating)
@@ -441,6 +526,8 @@ export function Library({
                   onTargetClick={target => onTargetClick(item.row, target)}
                   onToggleExpanded={() => toggleExpanded(item.row.key)}
                   row={item.row}
+                  tool={tool}
+                  use={usage?.[rowCallName(item.row)]}
                   selected={selected.has(item.row.key)}
                 />
               );
@@ -484,19 +571,18 @@ export function Library({
       {folderDialog && (
         <FolderDialog
           folders={folders}
+          // A new mode is a new dialog: the name box gets the focus after "new folder" in the move list.
+          key={folderDialog.mode}
           mode={folderDialog}
           onClose={() => setFolderDialog(null)}
-          onCreate={(name, color) => onCreateFolder(name, "", color).then(result => {
-            if (result) setFolderDialog(null);
+          onCreate={(name, color, moving) => onCreateFolder(name, "", color).then(result => {
+            if (!result) return;
+            const created = result.skillFolders?.find(folder => !folders.some(known => known.id === folder.id));
+            if (moving && created) void moveRows(moving, created.id);
+            else setFolderDialog(null);
           })}
-          onMove={destination => {
-            if (folderDialog.mode !== "move") return;
-            const row = folderDialog.row;
-            const action = row.source
-              ? onMoveSourceToFolder(row.source.id, destination)
-              : row.skill ? onMoveSkillToFolder(stableSkillClientId(row.skill), destination) : Promise.resolve(null);
-            void action.then(() => setFolderDialog(null));
-          }}
+          onMove={(moving, destination) => void moveRows(moving, destination)}
+          onNewFolder={rows => setFolderDialog({ mode: "create", rows })}
           onRename={(id, name, color) => {
             const folder = folders.find(item => item.id === id);
             void onUpdateFolder(id, name, folder?.note ?? "", color).then(result => {
@@ -587,31 +673,21 @@ function ownerOf(row: LibraryRow) {
   return url ? "" : t("v33.local");
 }
 
-function stripRouterMarker(text: string) {
-  return text.replace(/\[ROUTER-HUB\]/gi, "").replace(/\s+/g, " ").trim();
-}
-
-export function rowSummary(row: LibraryRow) {
-  const lang = getLang();
-  if (row.skill) return stripRouterMarker(localizedSkillDescription(row.skill, lang) || row.skill.description) || displayCategoryName(row.skill.category);
-  if (row.source?.usageGuide) return row.source.usageGuide;
-  // A generated parent entry only describes routing; an upstream umbrella SKILL.md is real content.
-  const parent = row.ownedSkills.find(skill => isRouterHubSkill(skill) && row.ownedSkills.length > 1);
-  const parentText = parent ? stripRouterMarker(localizedSkillDescription(parent, lang) || parent.description) : "";
-  if (parentText && !/路由|router|入口集合|parent entry/i.test(parentText)) return parentText;
-  const first = row.skills[0];
-  const firstText = first ? stripRouterMarker(localizedSkillDescription(first, lang) || first.description) : "";
-  return firstText || (row.source ? displayCategoryName(row.source.categoryId) : "");
-}
-
 export function rowName(row: LibraryRow) {
   return row.source?.name ?? row.skill?.name ?? row.key;
 }
 
-/** The user's own note (not the auto summary): shown first so similar packs stay tell-apart-able. */
-export function rowNote(row: LibraryRow) {
-  if (row.source) return sourceManualNote(row.source);
-  return row.skill?.note.trim() ?? "";
+const SORTS: Record<LibrarySort, (a: LibraryRow, b: LibraryRow, usage: SkillUsage | null) => number> = {
+  name: (a, b) => rowName(a).localeCompare(rowName(b), undefined, { numeric: true, sensitivity: "base" }),
+  recent: (a, b) => Number(b.source?.createdAt || 0) - Number(a.source?.createdAt || 0),
+  used: (a, b, usage) => (usage?.[rowCallName(b)]?.count ?? 0) - (usage?.[rowCallName(a)]?.count ?? 0),
+  rating: (a, b) => (b.source?.rating ?? b.skill?.rating ?? 0) - (a.source?.rating ?? a.skill?.rating ?? 0)
+};
+
+/** Claude Code has it and never counted a use. Other tools keep no count, so nothing is said about them. */
+function rowUnused(row: LibraryRow, usage: SkillUsage | null) {
+  return Boolean(usage) && !usage?.[rowCallName(row)]
+    && row.targets.some(target => target.agentId === "claude" && target.status === "synced");
 }
 
 function avatarHue(name: string) {
@@ -623,7 +699,6 @@ function avatarHue(name: string) {
 function LibraryRowView({
   agents,
   onReview,
-  pendingUpdate,
   expanded,
   onCopy,
   onDragStart,
@@ -635,11 +710,12 @@ function LibraryRowView({
   onTargetClick,
   onToggleExpanded,
   row,
-  selected
+  selected,
+  tool,
+  use
 }: {
   agents: SkillAgent[];
   onReview: () => void;
-  pendingUpdate: string;
   expanded: boolean;
   onCopy: (skill: SkillCard) => void;
   onDragStart: (event: ReactPointerEvent, kind: DragState["kind"], id: string, label: string) => void;
@@ -652,9 +728,13 @@ function LibraryRowView({
   onToggleExpanded: () => void;
   row: LibraryRow;
   selected: boolean;
+  /** The AI tool the list is shown for; "" is all. */
+  tool: string;
+  use?: SkillUsage[string];
 }) {
   const name = rowName(row);
-  const state = rowFilterState(row);
+  const state = rowFilterState(row, tool);
+  const problem = rowProblem(row, tool);
   const note = rowNote(row);
   const callName = rowCallName(row);
   const targets = orderTargetsForRow(row.targets, agents);
@@ -662,6 +742,10 @@ function LibraryRowView({
   const hidden = targets.length - shown.length;
   const rating = row.source?.rating ?? row.skill?.rating ?? 0;
   const expandable = row.kind === "pack" && row.skills.length > 1;
+  const owner = ownerOf(row);
+  // Packs are called `repo--owner`; the owner already stands beside it.
+  const suffix = `--${owner}`.toLowerCase();
+  const shortName = owner && name.toLowerCase().endsWith(suffix) ? name.slice(0, -suffix.length) : name;
   const dragKind: DragState["kind"] = row.source ? "source" : "skill";
   const dragId = row.source ? row.source.id : row.skill ? stableSkillClientId(row.skill) : row.key;
   return (
@@ -713,7 +797,7 @@ function LibraryRowView({
         </span>
         <span className="lib-text">
           <span className="lib-line1">
-            <strong>{name}</strong>
+            <strong title={name}>{shortName}</strong>
             {callName && (
               <button
                 aria-label={t("v33.copyInvocationOf", { name: callName })}
@@ -729,7 +813,7 @@ function LibraryRowView({
                 <Icon name="copy" />
               </button>
             )}
-            <small className="lib-owner">{ownerOf(row)}</small>
+            <small className="lib-owner">{owner}</small>
           </span>
           <span className="lib-line2">
             {note && <span className="lib-note" title={note}><Icon name="edit" />{note}</span>}
@@ -738,7 +822,7 @@ function LibraryRowView({
         </span>
       </div>
       <span className="lib-badges">
-        {pendingUpdate && <button className="chip chip-action" type="button" onClick={onReview}>{t(pendingUpdate === "rollback" ? "sec.pendingRollback" : "sec.pendingUpdate")}</button>}
+        {row.heldVersion && <button className="chip chip-action" data-testid={`library-row-review-${row.key}`} type="button" onClick={onReview}>{t(row.heldVersion === "rollback" ? "sec.pendingRollback" : "sec.pendingUpdate")}</button>}
         {row.kind === "prompt" ? (
           <button className="chip chip-prompt chip-action-prompt" data-testid={`library-row-prompt-${row.key}`} onClick={() => onOpen("overview")} title={t("lib.promptNotSkill")} type="button">{t("v33.promptChip")}</button>
         ) : row.kind === "empty" ? (
@@ -746,8 +830,14 @@ function LibraryRowView({
         ) : (
           <span className="chip">{t("v33.skillsInPack", { n: row.skills.length })}</span>
         )}
-        {state.update && <span className="chip chip-update">{t("v33.updateChip")}</span>}
-        {state.problem && <span className="chip chip-problem">{t("v33.problemChip")}</span>}
+        {use && (
+          <span className="chip" title={t("v34.usedTip", { n: use.count, date: new Date(use.lastUsedAt).toLocaleDateString(getLang()) })}>
+            {t("v34.used", { n: use.count })}
+          </span>
+        )}
+        {state.update && !row.heldVersion && <span className="chip chip-update">{t("v33.updateChip")}</span>}
+        {/* One waiting for a look says so on the button below. */}
+        {problem && problem !== "review" && <span className="chip chip-problem">{t(`v34.problem.${problem}`)}</span>}
         {/* Only packs a person can turn back on: reference-only (prompt-only) packs have nothing
             to enable, and a broken manifest is reported as a problem instead. */}
         {row.unit && !row.unit.libraryEnabled && (row.unit.libraryOnlyReason === "security-review" || row.unit.libraryOnlyReason === "disabled-by-user") && (
@@ -829,8 +919,8 @@ function ChildRow({
   onToggle: () => void;
   skill: SkillCard;
 }) {
-  const summary = stripRouterMarker(localizedSkillDescription(skill, getLang()) || skill.description) || displayCategoryName(skill.category);
-  const tags = Array.from(new Set((skill.tags ?? []).map(tag => tag.trim()).filter(Boolean))).slice(0, 2);
+  const summary = skillSummary(skill);
+  const tags = Array.from(new Set((skill.tags ?? []).map(tag => tag.trim()).filter(tag => tag && tag !== skill.sourceId))).slice(0, 2);
   return (
     <div className={`lib-child${skill.enabled ? "" : " off"}`} data-testid={`library-child-${skill.folderName}`} role="listitem" style={{ height: CHILD_HEIGHT }}>
       <span className="lib-grip" onPointerDown={onDragStart} title={t("v33.dragToFolder")} aria-hidden="true"><Icon name="grip" /></span>
@@ -934,7 +1024,7 @@ function BatchMenu({
           {agents.length === 0 && <span className="more-empty">{t("v33.noManagedTools")}</span>}
           {agents.map(agent => {
             const changes = plan(agent.id);
-            const synced = rows.filter(row => row.targets.some(target => target.agentId === agent.id && target.desired)).length;
+            const synced = rows.filter(row => row.targets.some(target => target.agentId === agent.id && target.status === "synced")).length;
             return (
               <button
                 disabled={changes.length === 0}
@@ -965,29 +1055,37 @@ function FolderDialog({
   onClose,
   onCreate,
   onMove,
+  onNewFolder,
   onRename
 }: {
   folders: SkillFolderCard[];
-  mode: { mode: "create" } | { mode: "move"; row: LibraryRow } | { mode: "rename"; id: string };
+  mode: FolderDialogMode;
   onClose: () => void;
-  onCreate: (name: string, color: string) => Promise<void>;
-  onMove: (folderId: string) => void;
+  onCreate: (name: string, color: string, rows?: LibraryRow[]) => Promise<void>;
+  onMove: (rows: LibraryRow[], folderId: string) => void;
+  onNewFolder: (rows: LibraryRow[]) => void;
   onRename: (id: string, name: string, color: string) => void;
 }) {
   const existing = mode.mode === "rename" ? folders.find(folder => folder.id === mode.id) : null;
   const [name, setName] = useState(existing?.name ?? "");
   const [color, setColor] = useState(existing?.color ?? FOLDER_COLORS[folders.length % FOLDER_COLORS.length]);
   if (mode.mode === "move") {
-    const current = mode.row.folderId;
+    const { rows } = mode;
+    const current = rows.every(row => row.folderId === rows[0].folderId) ? rows[0].folderId : null;
     return (
-      <Dialog onClose={onClose} title={t("v33.moveToFolderOf", { name: rowName(mode.row) })} testId="move-folder-dialog">
+      <Dialog
+        onClose={onClose}
+        title={rows.length === 1 ? t("v33.moveToFolderOf", { name: rowName(rows[0]) }) : t("v33.moveManyTo", { n: rows.length })}
+        testId="move-folder-dialog"
+      >
         <div className="folder-pick-list">
-          <button className={current === "" ? "active" : ""} data-autofocus="" onClick={() => onMove("")} type="button">{t("v33.folderUnfiled")}</button>
+          <button className={current === "" ? "active" : ""} data-autofocus="" onClick={() => onMove(rows, "")} type="button">{t("v33.folderUnfiled")}</button>
           {folders.map(folder => (
-            <button className={current === folder.id ? "active" : ""} key={folder.id} onClick={() => onMove(folder.id)} type="button">
+            <button className={current === folder.id ? "active" : ""} key={folder.id} onClick={() => onMove(rows, folder.id)} type="button">
               <i className={`folder-dot color-${folder.color}`} aria-hidden="true" /> {folder.name}
             </button>
           ))}
+          <button data-testid="move-new-folder" onClick={() => onNewFolder(rows)} type="button">{t("v33.folderNewOption")}</button>
         </div>
       </Dialog>
     );
@@ -1001,10 +1099,10 @@ function FolderDialog({
           <button
             className="primary-action"
             disabled={!valid}
-            onClick={() => (mode.mode === "create" ? void onCreate(name.trim(), color) : onRename(mode.id, name.trim(), color))}
+            onClick={() => (mode.mode === "create" ? void onCreate(name.trim(), color, mode.rows) : onRename(mode.id, name.trim(), color))}
             type="button"
           >
-            {mode.mode === "create" ? t("v33.folderCreate") : t("common.save")}
+            {mode.mode !== "create" ? t("common.save") : mode.rows ? t("v33.folderCreateAndMove") : t("v33.folderCreate")}
           </button>
         </>
       }

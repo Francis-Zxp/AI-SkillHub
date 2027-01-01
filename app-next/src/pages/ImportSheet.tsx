@@ -16,6 +16,7 @@ import {
   pickSkillSourcePath,
   probeSkillSource,
   readSkillSourceProbeFile,
+  searchPublicSkills,
   type ImportProgress
 } from "../skillApi";
 import { explainedErrorDetail, normalizeSkillHubError, redactSecrets, skillHubErrorText } from "../skillErrors";
@@ -26,16 +27,18 @@ import type {
   InstallSkillSourceResult,
   ParsedSkillSource,
   ProbeSkillGroup,
+  PublicSkill,
   SkillAgent,
   SkillFolderCard,
   SkillHubError,
   SkillSourceProbe,
   SkillTarget
 } from "../types";
-import { CATEGORY_IDS, displayCategoryName, parseTagInput } from "../appShared";
+import { CATEGORY_IDS, displayCategoryName, formatCompactNumber, parseTagInput } from "../appShared";
 import { useFocusTrap } from "../components/ui";
 import { AgentGlyph } from "../components/shell";
-import { chipDisabledReason, invalidSkillReason } from "../agentText";
+import { backendText, chipDisabledReason, invalidSkillReason } from "../agentText";
+import { findingReason } from "./SecurityReview";
 import { looksLikeMcpConfig } from "../mcpBridge";
 import "./import.css";
 
@@ -48,6 +51,8 @@ type Phase =
   | { kind: "parsing" }
   | { kind: "mcp"; text: string }
   | { kind: "invalid"; error: SkillHubError }
+  /** Words instead of an address; `hits` is null until the user asks skills.sh for them. */
+  | { kind: "search"; words: string; busy: boolean; hits: PublicSkill[] | null }
   | { kind: "probing"; stage: string }
   | { kind: "failed"; error: SkillHubError }
   | { kind: "preview"; probe: SkillSourceProbe }
@@ -113,6 +118,19 @@ function stageLabel(stage: string) {
   if (stage === "wait") return t("v33.stageWait");
   if (stage === "install" || stage === "index") return t("v33.stageInstall");
   return t("v33.stageInspect");
+}
+
+function validNodes(probe: SkillSourceProbe) {
+  return probe.skillGroups.flatMap(group => [...(group.parent ? [group.parent] : []), ...group.children]).filter(node => node.valid);
+}
+
+/** A skill goes by its own name; its folder's name counts only when no skill is called that. */
+function namedNodes(probe: SkillSourceProbe, names: string[]) {
+  const nodes = validNodes(probe);
+  return names.map(name => name.toLowerCase()).flatMap(name => {
+    const called = nodes.filter(node => node.name.toLowerCase() === name);
+    return called.length > 0 ? called : nodes.filter(node => node.path.split("/").pop()!.toLowerCase() === name);
+  });
 }
 
 export function ImportSheet({
@@ -248,12 +266,28 @@ export function ImportSheet({
       setPhase({ kind: "mcp", text: value });
       return;
     }
+    if (parsed.error?.code === "INPUT_UNRECOGNIZED" && !/[\\/:@]/.test(value)) {
+      if (immediate) void searchPublic(value.trim());
+      else setPhase({ kind: "search", words: value.trim(), busy: false, hits: null });
+      return;
+    }
     if (parsed.error || parsed.routeTo === "invalid") {
       setPhase({ kind: "invalid", error: parsed.error ?? normalizeSkillHubError("INPUT_UNRECOGNIZED") });
       return;
     }
     const wait = immediate || parsed.kind !== "github" ? 0 : 600;
     probeTimer.current = window.setTimeout(() => void probe(value, generation), wait);
+  }
+
+  async function searchPublic(words: string) {
+    const generation = generationRef.current;
+    setPhase({ kind: "search", words, busy: true, hits: null });
+    try {
+      const hits = await searchPublicSkills(words);
+      if (generation === generationRef.current) setPhase({ kind: "search", words, busy: false, hits });
+    } catch (error) {
+      if (generation === generationRef.current) setPhase({ kind: "failed", error: normalizeSkillHubError(error) });
+    }
   }
 
   async function probe(value: string, generation: number) {
@@ -294,8 +328,10 @@ export function ImportSheet({
   }
 
   function acceptProbe(result: SkillSourceProbe, value: string) {
-    const valid = result.skillGroups.flatMap(group => [...(group.parent ? [group.parent] : []), ...group.children]).filter(node => node.valid);
-    setSelectedPaths(new Set(valid.map(node => node.path)));
+    // An install command or a search hit names its skills: only those start ticked. When they
+    // are not in this pack, nothing is, rather than everything.
+    const names = result.parsed.skills;
+    setSelectedPaths(new Set((names.length > 0 ? namedNodes(result, names) : validNodes(result)).map(node => node.path)));
     setChips(new Set(result.agentChips.filter(chip => chip.preselected && !chip.disabled).map(chip => chip.agentId)));
     // A different address starts clean. Probing the same one again (an expired probe, 重试,
     // Enter) keeps what the user already entered for it.
@@ -331,7 +367,7 @@ export function ImportSheet({
     const operationId = probe.operationId || createOperationId("install");
     const promptOnly = probe.skillCount === 0 && probe.promptDocs.length > 0;
     const agentIds = review || promptOnly || !probe.security.canSyncToAgents ? [] : [...chips];
-    const valid = probe.skillGroups.flatMap(group => [...(group.parent ? [group.parent] : []), ...group.children]).filter(node => node.valid);
+    const valid = validNodes(probe);
     const allSelected = valid.every(node => selectedPaths.has(node.path));
     try {
       const result = await installSkillSource({
@@ -453,7 +489,7 @@ export function ImportSheet({
           <p className="import-progress" data-testid="import-progress" role="status">
             <Icon className="icon-spin" name="refresh" /> {stageLabel(progressStage)}
             {phase.kind === "probing" && (
-              <button className="link-action" onClick={() => scheduleCheck("", 0)} type="button">{t("v33.cancelInstall")}</button>
+              <button className="link-action" onClick={() => scheduleCheck("", 0)} type="button">{t("v34.stopCheck")}</button>
             )}
           </p>
         )}
@@ -465,12 +501,46 @@ export function ImportSheet({
             <button className="primary-action small" onClick={() => onOpenMcp(phase.text)} type="button">{t("v33.goAddMcp")}</button>
           </section>
         )}
+        {phase.kind === "search" && (
+          <section className="import-search" data-testid="import-search">
+            {phase.hits === null ? (
+              <>
+                <button className="primary-action small" disabled={phase.busy} onClick={() => void searchPublic(phase.words)} type="button">
+                  <Icon className={phase.busy ? "icon-spin" : ""} name={phase.busy ? "refresh" : "search"} /> {t("v34.searchPublic", { words: phase.words })}
+                </button>
+                <small className="muted">{t("v34.searchPublicNote")}</small>
+              </>
+            ) : phase.hits.length === 0 ? (
+              <p className="muted" role="status">{t("v34.searchPublicNone", { words: phase.words })}</p>
+            ) : (
+              <ul>
+                {phase.hits.map(hit => (
+                  <li key={`${hit.source}@${hit.name}`}>
+                    <button
+                      onClick={() => {
+                        const address = `${hit.source}@${hit.name}`;
+                        setInput(address);
+                        scheduleCheck(address, 0, true);
+                      }}
+                      type="button"
+                    >
+                      <strong>{hit.name}</strong>
+                      <small>{hit.source}</small>
+                      {rows.some(row => row.source?.url.toLowerCase().replace(/(\.git)?\/?$/, "").endsWith(`github.com/${hit.source.toLowerCase()}`)) && <em className="chip">{t("v33.inLibrary")}</em>}
+                      <span>{t("v34.installs", { n: formatCompactNumber(hit.installs) })}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
         {(phase.kind === "invalid" || phase.kind === "failed") && (
           <section className="import-notice error" data-testid="import-error" data-code={phase.error.code} role="alert">
             <Icon name="alert" />
             <span>
               {skillHubErrorText(phase.error, t)}
-              {explainedErrorDetail(phase.error) && (
+              {backendText(explainedErrorDetail(phase.error), "") && (
                 <small className="import-notice-detail" data-testid="import-error-detail">{explainedErrorDetail(phase.error)}</small>
               )}
             </span>
@@ -642,6 +712,7 @@ function ProbePreview({
   const chipsLocked = !security.canSyncToAgents || review;
   const chosen = chipsLocked ? 0 : chips.size;
   const categories = CATEGORY_IDS.includes(category as (typeof CATEGORY_IDS)[number]) || !category ? CATEGORY_IDS : [...CATEGORY_IDS, category];
+  const missing = probe.parsed.skills.filter(skill => !namedNodes(probe, [skill]).length);
   const nothingSelected = probe.skillCount > 0 && selectedPaths.size === 0;
   // The same pack is already in the library: the button only adds AI tools, so it counts the
   // ticked tools the pack is not synced to yet (its chips start ticked for the ones it is). With
@@ -690,7 +761,10 @@ function ProbePreview({
 
       <div className="import-tab-body">
         {(tab === "skills" || !showTabs) && probe.skillGroups.length > 0 && (
-          <SkillGroups groups={probe.skillGroups} onSelect={onSelectPaths} selected={selectedPaths} />
+          <>
+          {missing.length > 0 && <p className="import-notice" data-testid="import-missing"><Icon name="alert" /> <span>{t("v34.namedMissing", { names: missing.join(t("v34.listComma")) })}</span></p>}
+          <SkillGroups groups={probe.skillGroups} onSelect={onSelectPaths} readOnly={sameAsExisting} selected={selectedPaths} />
+          </>
         )}
         {(tab === "mcp" || (!showTabs && mcpServers > 0 && probe.skillCount === 0)) && (
           <div className="import-mcp" data-testid="import-mcp">
@@ -724,13 +798,13 @@ function ProbePreview({
                 ? t("v33.securityNoted", { n: security.findingCount })
               : security.status === "review"
                 ? t("v33.securityReview", { n: security.findingCount })
-                : t("v33.securityBlocked", { summary: security.plainSummary })}
+                : t("v33.securityBlocked", { summary: backendText(security.plainSummary, t("sec.summaryBlocked")) })}
           </strong>
           {review && (
             <>
               <ul className="import-findings">
                 {security.findings.slice(0, 8).map(finding => (
-                  <li key={finding.id}><code>{finding.relativePath}{finding.line ? `:${finding.line}` : ""}</code> · {finding.summary}</li>
+                  <li key={finding.id}><code>{finding.relativePath}{finding.line ? `:${finding.line}` : ""}</code> · {findingReason(finding)}</li>
                 ))}
               </ul>
               <span>{t("v33.securityNotRun")}</span>
@@ -775,7 +849,8 @@ function ProbePreview({
         </p>
       )}
 
-      <details className="import-more" open={moreOpen} onToggle={event => onMoreOpen((event.currentTarget as HTMLDetailsElement).open)}>
+      {/* For a pack that is already here only the AI tools are sent; the rest is edited on the pack itself. */}
+      {!sameAsExisting && <details className="import-more" open={moreOpen} onToggle={event => onMoreOpen((event.currentTarget as HTMLDetailsElement).open)}>
         <summary>{t("v33.moreOptions")}</summary>
         <div className="import-more-grid">
           <label className="field">
@@ -812,7 +887,7 @@ function ProbePreview({
             <textarea onChange={event => onNote(event.target.value)} rows={2} value={note} />
           </label>
         </div>
-      </details>
+      </details>}
 
       <footer className="import-foot-actions">
         <button
@@ -832,10 +907,12 @@ function ProbePreview({
 function SkillGroups({
   groups,
   onSelect,
+  readOnly,
   selected
 }: {
   groups: ProbeSkillGroup[];
   onSelect: (paths: ReadonlySet<string>) => void;
+  readOnly: boolean;
   selected: ReadonlySet<string>;
 }) {
   const [openGroups, setOpenGroups] = useState<ReadonlySet<string>>(() => new Set(groups.length <= 3 ? groups.map(group => group.groupId) : []));
@@ -856,7 +933,7 @@ function SkillGroups({
               <input
                 aria-label={group.title}
                 checked={all}
-                disabled={valid.length === 0}
+                disabled={readOnly || valid.length === 0}
                 onChange={() => {
                   const next = new Set(selected);
                   for (const node of valid) {
@@ -888,7 +965,7 @@ function SkillGroups({
                     <label>
                       <input
                         checked={node.valid && selected.has(node.path)}
-                        disabled={!node.valid}
+                        disabled={readOnly || !node.valid}
                         onChange={() => {
                           const next = new Set(selected);
                           if (next.has(node.path)) next.delete(node.path);

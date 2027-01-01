@@ -64,7 +64,7 @@ const CLIENT_TRANSPORTS: Record<McpClientId, McpTransport[]> = {
 const CLIENT_PATH: Record<McpClientId, string> = {
   codex: "~/.codex/config.toml",
   "claude-code": "~/.claude.json",
-  "claude-desktop": "%APPDATA%/Claude/claude_desktop_config.json",
+  "claude-desktop": "%LOCALAPPDATA%/Claude-Data/claude_pzs8sxrjxfjjc/claude_desktop_config.json",
   cursor: "~/.cursor/mcp.json"
 };
 
@@ -682,10 +682,11 @@ function emit(reason: McpLibraryChangedEvent["reason"], operationId: string | nu
   }, 0);
 }
 
-/** Like the backend's request digest: everything the caller sent except the token itself. */
+/** Like the backend's request digest: what the caller sent, without the token and the boxes ticked in the dialog. */
 function requestDigest(request: unknown): string {
   const copy = { ...((request ?? {}) as Record<string, unknown>) };
   delete copy.confirmToken;
+  delete copy.deleteEnvVars;
   const text = JSON.stringify(copy);
   let hash = 0;
   for (let index = 0; index < text.length; index += 1) hash = (Math.imul(hash, 31) + text.charCodeAt(index)) | 0;
@@ -693,7 +694,7 @@ function requestDigest(request: unknown): string {
 }
 
 // Tokens are bound to the request, as in mcp_library.rs: a confirmed call that changes anything
-// (for example the env vars ticked in the dialog) gets a fresh confirmation instead of a write.
+// else gets a fresh confirmation instead of a write.
 function nextConfirm(request: unknown, kinds: McpConfirmationKind[], items: McpConfirmationItem[], extra: Partial<McpConfirmation> = {}): McpWriteOutcome {
   const current = db();
   current.confirmCounter += 1;
@@ -952,6 +953,7 @@ function candidateFrom(name: string | null, raw: RawServer, format: McpPasteForm
   let url: string | undefined;
   let transport: McpTransport = "stdio";
   const warnings: McpCandidate["warnings"] = [];
+  let pathArgs: number[] = [];
   const typeValue = typeof raw.type === "string" ? raw.type.toLowerCase() : "";
   if (format === "opencode") {
     if (Array.isArray(raw.command)) {
@@ -980,7 +982,7 @@ function candidateFrom(name: string | null, raw: RawServer, format: McpPasteForm
       return null;
     }
     const checked = normalizeCommand(command, args);
-    if (checked.kind === "shell") {
+    if (checked.kind !== "ok") {
       skipped.push({ name: label, reason: "shell-command" });
       return null;
     }
@@ -996,7 +998,8 @@ function candidateFrom(name: string | null, raw: RawServer, format: McpPasteForm
       return null;
     }
     if (command.toLowerCase() === "docker") warnings.push("docker-needs-running");
-    if (args.some(arg => /\/path\/to|<path>|\{path\}/i.test(arg))) warnings.push("needs-folder-path");
+    pathArgs = args.flatMap((arg, index) => (/\/path\/to|<path>|\{path\}|\$\{workspaceFolder\}/i.test(arg) ? [index] : []));
+    if (pathArgs.length > 0) warnings.push("needs-folder-path");
   } else if (!url || !/^https?:\/\//i.test(url) || /[?#]/.test(url)) {
     skipped.push({ name: label, reason: "invalid-url" });
     return null;
@@ -1077,6 +1080,7 @@ function candidateFrom(name: string | null, raw: RawServer, format: McpPasteForm
     differsIn,
     secrets: secretView,
     warnings,
+    pathArgs,
     variants: []
   };
 }
@@ -1281,7 +1285,7 @@ function serverFromInput(input: McpServerInput, id: string): MockServer {
 function validateInput(input: McpServerInput): void {
   if (input.transport === "stdio") {
     if (!input.command?.trim()) throw mcpError("invalid-input", "本地命令不能为空。");
-    if (normalizeCommand(input.command, input.args ?? []).kind === "shell") throw mcpError("invalid-input", "不能用 cmd、PowerShell 之类的命令行程序直接启动。");
+    if (normalizeCommand(input.command, input.args ?? []).kind !== "ok") throw mcpError("invalid-input", "不能用 cmd、PowerShell 之类的命令行程序直接启动。");
   } else if (!input.url || !/^https?:\/\/[^\s?#]+$/i.test(input.url)) {
     throw mcpError("invalid-input", "远程地址需要以 http(s):// 开头，不能带 ? 或 #。");
   }
@@ -1519,6 +1523,11 @@ const INSTALL_HINTS = {
   python: "https://www.python.org/downloads/windows/"
 } as const;
 
+/** Like the backend's token: it stands for the command or address shown, not only for the revision. */
+function previewToken(server: MockServer): string {
+  return `preview-test-${server.id}-${server.specRevision}-${[server.command, ...server.args.map(arg => arg.value), server.url, server.cwd].join(" ")}`;
+}
+
 function testPreview(serverId: string): McpTestPreview {
   const server = findServer(serverId);
   const missingSecrets = server.secrets.filter(secret => !secret.present).map(secret => secret.name);
@@ -1530,7 +1539,7 @@ function testPreview(serverId: string): McpTestPreview {
     } catch {
       url = server.url ?? null;
     }
-    return { serverId, specRevision: server.specRevision, kind: "http", commandLine: null, url, runner: null, missingSecrets, previewToken: `preview-test-${serverId}-${server.specRevision}`, timeoutSeconds: 20 };
+    return { serverId, specRevision: server.specRevision, kind: "http", commandLine: null, url, runner: null, missingSecrets, previewToken: previewToken(server), timeoutSeconds: 20 };
   }
   const runner = fileStem(server.command ?? "").toLowerCase();
   const found = runner !== "uvx" && runner !== "docker";
@@ -1551,7 +1560,8 @@ function testPreview(serverId: string): McpTestPreview {
       installHint: found ? undefined : { kind, url: INSTALL_HINTS[kind] }
     },
     missingSecrets,
-    previewToken: `preview-test-${serverId}-${server.specRevision}`,
+    cwd: server.cwd,
+    previewToken: previewToken(server),
     timeoutSeconds: 20
   };
 }
@@ -1559,7 +1569,7 @@ function testPreview(serverId: string): McpTestPreview {
 async function testServer(request: { serverId: string; previewToken: string }): Promise<McpTestResult> {
   const server = findServer(request.serverId);
   const testedAt = now();
-  if (request.previewToken !== `preview-test-${server.id}-${server.specRevision}`) {
+  if (request.previewToken !== previewToken(server)) {
     return { serverId: server.id, specRevision: server.specRevision, testedAt, status: "stale-preview", messageCode: "stale-preview", message: "配置刚改过，请重新确认要运行的命令。" };
   }
   const phases: McpTestProgressEvent["phase"][] = ["resolving", "starting", "initialize", "tools-list", "stopping", "done"];

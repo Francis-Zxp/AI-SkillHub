@@ -6,6 +6,7 @@ export type IconName =
   | "link"
   | "pause"
   | "plug"
+  | "prompt"
   | "sync"
   | "agent"
   | "alert"
@@ -75,6 +76,8 @@ export function Icon({ className = "", name }: { className?: string; name: IconN
       return <svg {...props}><circle cx="7" cy="12" r="3" /><circle cx="17" cy="6" r="3" /><circle cx="17" cy="18" r="3" /><path d="m9.6 10.5 4.8-3M9.6 13.5l4.8 3" /></svg>;
     case "copy":
       return <svg {...props}><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" transform="translate(2 2)" /></svg>;
+    case "prompt":
+      return <svg {...props}><path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8l-5 4v-4H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z" /><path d="M8 9.5h8M8 13h5" /></svg>;
     case "dashboard":
       return <svg {...props}><rect x="4" y="4" width="6" height="6" rx="1.5" /><rect x="14" y="4" width="6" height="6" rx="1.5" /><rect x="4" y="14" width="6" height="6" rx="1.5" /><rect x="14" y="14" width="6" height="6" rx="1.5" /></svg>;
     case "download":

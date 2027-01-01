@@ -20,25 +20,25 @@ const say = (name, description, lang = "zh") =>
 
 test("a name says what a skill is and ends with it", () => {
   const long = "Preview a page and review the preferences it references.";
-  assert.equal(say("design-taste-frontend", long), "用于界面设计、前端实现与体验优化。");
-  assert.equal(say("bgpt-paper-search", ""), "用于文献检索、研究分析与综述整理。");
-  assert.equal(say("paper-framework-figure-studio-pro", ""), "用于科研图表的规划、生成、编辑与质量优化。");
-  assert.equal(say("code-review", ""), "用于代码实现、调试、测试与工程质量改进。");
-  assert.equal(say("paper-review", ""), "用于论文评审、修改建议与审稿回复。");
-  assert.equal(say("web-design-engineer", ""), "用于界面设计、前端实现与体验优化。");
+  assert.equal(say("design-taste-frontend", long), "界面设计：Preview a page and review the preferences it references");
+  assert.equal(say("bgpt-paper-search", ""), "文献检索与综述");
+  assert.equal(say("paper-framework-figure-studio-pro", ""), "科研绘图");
+  assert.equal(say("code-review", ""), "代码工程");
+  assert.equal(say("paper-review", ""), "论文审查");
+  assert.equal(say("web-design-engineer", ""), "界面设计");
 });
 
 test("otherwise its first sentence does, and what comes first counts", () => {
   assert.equal(
     say("skills", "MinerU document extraction: convert PDFs and images."),
-    "用于文档解析、格式转换与内容提取。"
+    "文档处理：MinerU document extraction: convert PDFs and images"
   );
   assert.equal(
     say("impeccable", "Use for frontend work, then check its security."),
-    "用于界面设计、前端实现与体验优化。"
+    "界面设计：Use for frontend work, then check its security"
   );
-  assert.equal(say("tool", "Helpers, e.g. for plotting results."), "用于科研图表的规划、生成、编辑与质量优化。");
-  assert.equal(say("tool", "U.S. patents vs. their plots."), "用于科研图表的规划、生成、编辑与质量优化。");
+  assert.equal(say("tool", "Helpers, e.g. for plotting results."), "科研绘图：Helpers, e.g. for plotting results");
+  assert.equal(say("tool", "U.S. patents vs. their plots."), "科研绘图：U.S. patents vs. their plots");
 });
 
 test("a skill nothing describes keeps its author's words", () => {
@@ -61,17 +61,28 @@ test("a skill nothing describes keeps its author's words", () => {
 test("each language keeps what is already in it", () => {
   assert.equal(say("x", "Plots things.", "en"), "Plots things.");
   assert.equal(say("x", "用于润色。"), "用于润色。");
-  assert.equal(say("figure-spec", "", "ko"), "연구용 도표를 기획·생성·편집하고 품질을 개선합니다.");
+  assert.equal(say("figure-spec", "", "ko"), "연구 도표");
 });
 
 test("the app and the parent entries read the same table", () => {
   const list = text => [...text.matchAll(/"([^"]+)"/g)].map(match => match[1]);
-  const inRust = [
-    ...rust.matchAll(/RouterCapability \{\s*label: "[^"]+",\s*summary: "([^"]+)",\s*keywords: &\[([^\]]*)\]/g)
-  ].map(match => ({ summary: match[1], keywords: list(match[2]) }));
-  const inApp = [
-    ...source.matchAll(/\{\s*zh: "([^"]+)",\s*ko: "[^"]+",\s*keywords: \[([^\]]*)\]/g)
-  ].map(match => ({ summary: match[1], keywords: list(match[2]) }));
+  const inRust = [...rust.matchAll(/RouterCapability \{\s*label: "([^"]+)",\s*keywords: &\[([^\]]*)\]/g)]
+    .map(match => ({ label: match[1], keywords: list(match[2]) }));
+  const inApp = [...source.matchAll(/\{\s*zh: "([^"]+)",\s*ko: "[^"]+",\s*keywords: \[([^\]]*)\]/g)]
+    .map(match => ({ label: match[1], keywords: list(match[2]) }));
   assert.equal(inRust.length, 13);
   assert.deepEqual(inApp, inRust);
+});
+
+test("the hand-written sentences are complete, short and different", async () => {
+  const [zh, ko, en] = await Promise.all(["zh", "ko", "en"].map(async lang =>
+    JSON.parse(await readFile(new URL(`../src/skillSummaries/${lang}.json`, import.meta.url), "utf8"))));
+  const keys = table => Object.entries(table).flatMap(([pack, skills]) => Object.keys(skills).map(name => `${pack}/${name}`));
+  assert.deepEqual(keys(ko), keys(zh));
+  assert.ok(keys(en).every(key => keys(zh).includes(key)));
+  assert.ok(Object.keys(zh).every(pack => pack === pack.toLowerCase() && pack.includes("--") && zh[pack][""]));
+  const sentences = Object.values(zh).flatMap(skills => Object.values(skills));
+  assert.equal(new Set(sentences).size, sentences.length);
+  assert.deepEqual(sentences.filter(text => text.length > 38 || /用于|该技能|[。；]$/.test(text)), []);
+  assert.deepEqual(Object.values(ko).flatMap(skills => Object.values(skills)).filter(text => text.length > 56), []);
 });

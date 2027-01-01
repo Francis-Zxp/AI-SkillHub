@@ -764,6 +764,7 @@ pub(crate) fn ensure_schema(connection: &Connection) -> rusqlite::Result<()> {
             last_error_code TEXT NOT NULL DEFAULT '',
             last_error_message TEXT NOT NULL DEFAULT '',
             last_operation_id TEXT NOT NULL DEFAULT '',
+            config_folder TEXT NOT NULL DEFAULT '',
             updated_at TEXT NOT NULL,
             PRIMARY KEY (server_id, client_id, scope, workspace_id)
         );
@@ -783,7 +784,24 @@ pub(crate) fn ensure_schema(connection: &Connection) -> rusqlite::Result<()> {
             created_by_skillhub INTEGER NOT NULL,
             updated_at TEXT NOT NULL
         );",
-    )
+    )?;
+    // New in 3.4.0. Another connection may add it at the same moment.
+    let has_folder = || {
+        connection
+            .prepare(
+                "SELECT 1 FROM pragma_table_info('mcp_server_clients') WHERE name = 'config_folder'",
+            )?
+            .exists([])
+    };
+    if !has_folder()? {
+        let added = connection.execute_batch(
+            "ALTER TABLE mcp_server_clients ADD COLUMN config_folder TEXT NOT NULL DEFAULT ''",
+        );
+        if !has_folder()? {
+            added?;
+        }
+    }
+    Ok(())
 }
 
 fn open_db(ctx: &McpLibraryContext) -> Result<Connection, McpError> {
@@ -791,12 +809,20 @@ fn open_db(ctx: &McpLibraryContext) -> Result<Connection, McpError> {
         std::fs::create_dir_all(parent)
             .map_err(|_| McpError::new("engine", "无法打开 MCP 库。"))?;
     }
+    // Before this program can store an operation of its own.
+    program_start();
     let connection = Connection::open(&ctx.db_path).map_err(db_error)?;
     connection
         .busy_timeout(Duration::from_secs(5))
         .map_err(db_error)?;
     ensure_schema(&connection).map_err(db_error)?;
     Ok(connection)
+}
+
+/// An operation that is older than this and still `applying` was cut short.
+fn program_start() -> u128 {
+    static STARTED: OnceLock<u128> = OnceLock::new();
+    *STARTED.get_or_init(now_ns)
 }
 
 fn read_preference(connection: &Connection, key: &str) -> Option<String> {
@@ -894,6 +920,10 @@ struct ClientRow {
     last_error_code: String,
     last_error_message: String,
     last_operation_id: String,
+    /// The Claude Desktop folder that holds this entry; empty for the older
+    /// folders, which is all that versions before 3.4.0 knew.
+    #[serde(default)]
+    config_folder: String,
 }
 
 impl ClientRow {
@@ -907,6 +937,41 @@ impl ClientRow {
             last_error_code: String::new(),
             last_error_message: String::new(),
             last_operation_id: String::new(),
+            config_folder: String::new(),
+        }
+    }
+
+    /// The entry is in the file this client reads now.
+    fn note_folder(&mut self, ctx: &McpLibraryContext) {
+        if self.key.client == ClientId::ClaudeDesktop {
+            self.config_folder = ctx.mutation.claude_desktop_folder().to_string();
+        }
+    }
+
+    /// Claude Desktop reads another file since this entry was written: the
+    /// entry is not missing because somebody removed it.
+    fn left_behind(&self, ctx: &McpLibraryContext) -> bool {
+        self.key.client == ClientId::ClaudeDesktop
+            && self.config_folder != engine::CLAUDE_DESKTOP_DATA
+            && ctx.mutation.claude_desktop_folder() == engine::CLAUDE_DESKTOP_DATA
+    }
+}
+
+/// Saved before a password in a connection address counted as a key: the AI
+/// tools that have it (`holders`) keep it, another one asks first.
+fn mark_old_passwords(spec: &mut McpServerSpec, holders: &[ClientId]) {
+    let is_old = |secret: bool, value: &str| !secret && mcp_secrets::carries_credentials(value);
+    for arg in &mut spec.args {
+        if is_old(arg.secret, &arg.value) {
+            arg.secret = true;
+            spec.secret_arg_clients.extend(holders);
+        }
+    }
+    for item in &mut spec.env {
+        if is_old(item.secret, item.value.as_deref().unwrap_or_default()) {
+            item.secret = true;
+            item.storage = SecretStorage::Library;
+            item.inline_clients = holders.to_vec();
         }
     }
 }
@@ -915,6 +980,7 @@ fn load_servers(
     connection: &Connection,
     include_deleted: bool,
 ) -> Result<Vec<ServerRecord>, McpError> {
+    let clients = load_rows(connection)?;
     let mut statement = connection
         .prepare(
             "SELECT id, name, display_name, spec_protected, spec_revision, source_json, meta_json,
@@ -971,6 +1037,12 @@ fn load_servers(
                 spec.secret_arg_clients.push(*client_id);
             }
         }
+        let holders = clients
+            .iter()
+            .filter(|row| row.key.server_id == id && row.enabled)
+            .map(|row| row.key.client)
+            .collect::<Vec<_>>();
+        mark_old_passwords(&mut spec, &holders);
         servers.push(ServerRecord {
             id,
             name,
@@ -993,7 +1065,7 @@ fn load_rows(connection: &Connection) -> Result<Vec<ClientRow>, McpError> {
         .prepare(
             "SELECT server_id, client_id, scope, workspace_id, enabled, inline_consent,
                     last_written_hash, last_seen_hash, last_error_code, last_error_message,
-                    last_operation_id
+                    last_operation_id, config_folder
              FROM mcp_server_clients",
         )
         .map_err(db_error)?;
@@ -1011,6 +1083,7 @@ fn load_rows(connection: &Connection) -> Result<Vec<ClientRow>, McpError> {
                 row.get::<_, String>(8)?,
                 row.get::<_, String>(9)?,
                 row.get::<_, String>(10)?,
+                row.get::<_, String>(11)?,
             ))
         })
         .map_err(db_error)?;
@@ -1028,6 +1101,7 @@ fn load_rows(connection: &Connection) -> Result<Vec<ClientRow>, McpError> {
             code,
             message,
             operation,
+            config_folder,
         ) = row.map_err(db_error)?;
         let (Some(client), Some(scope)) = (ClientId::parse(&client), Scope::parse(&scope)) else {
             continue;
@@ -1046,6 +1120,7 @@ fn load_rows(connection: &Connection) -> Result<Vec<ClientRow>, McpError> {
             last_error_code: code,
             last_error_message: message,
             last_operation_id: operation,
+            config_folder,
         });
     }
     Ok(result)
@@ -1110,8 +1185,8 @@ fn save_row(connection: &Connection, row: &ClientRow) -> Result<(), McpError> {
         .execute(
             "INSERT INTO mcp_server_clients (server_id, client_id, scope, workspace_id, enabled,
                  inline_consent, last_written_hash, last_seen_hash, last_error_code,
-                 last_error_message, last_operation_id, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 last_error_message, last_operation_id, updated_at, config_folder)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(server_id, client_id, scope, workspace_id) DO UPDATE SET
                  enabled = excluded.enabled, inline_consent = excluded.inline_consent,
                  last_written_hash = excluded.last_written_hash,
@@ -1119,7 +1194,8 @@ fn save_row(connection: &Connection, row: &ClientRow) -> Result<(), McpError> {
                  last_error_code = excluded.last_error_code,
                  last_error_message = excluded.last_error_message,
                  last_operation_id = excluded.last_operation_id,
-                 updated_at = excluded.updated_at",
+                 updated_at = excluded.updated_at,
+                 config_folder = excluded.config_folder",
             params![
                 row.key.server_id,
                 row.key.client.as_str(),
@@ -1133,6 +1209,7 @@ fn save_row(connection: &Connection, row: &ClientRow) -> Result<(), McpError> {
                 row.last_error_message,
                 row.last_operation_id,
                 ns_text(now_ns()),
+                row.config_folder,
             ],
         )
         .map_err(db_error)?;
@@ -1235,8 +1312,7 @@ fn server_summary(spec: &McpServerSpec) -> ServerSummary {
                 .collect::<Vec<_>>();
             let runner = engine::command_stem(&command);
             summary.runner = (!runner.is_empty()).then_some(runner);
-            let subject = mcp_paste::subject_of(&command, &args)
-                .filter(|subject| !mcp_mutation_secret(subject));
+            let subject = mcp_paste::subject_of(&command, &args);
             let extra = args.len() - usize::from(subject.is_some());
             summary.subject = subject.map(|value| redact_subject(&value));
             summary.extra_arg_count = extra;
@@ -1268,7 +1344,11 @@ fn server_summary(spec: &McpServerSpec) -> ServerSummary {
 }
 
 fn mcp_mutation_secret(value: &str) -> bool {
-    engine::has_common_secret_prefix(value) || engine::is_sensitive_assignment(value)
+    engine::has_common_secret_prefix(value)
+        // `mcp-remote https://host/mcp/sk-…`: a key as a part of an address.
+        || value.contains("://") && value.split('/').any(engine::has_common_secret_prefix)
+        || engine::is_sensitive_assignment(value)
+        || mcp_secrets::carries_credentials(value)
 }
 
 /// The URL with any account part, any query or fragment, and any path
@@ -1315,6 +1395,14 @@ pub(crate) fn masked_url(url: &str) -> String {
 /// key-like path segment.
 fn url_has_secret(url: &str) -> bool {
     masked_url(url) != url
+}
+
+/// Whether SkillHub sends this service a key of its own.
+pub(crate) fn sends_credentials(spec: &McpServerSpec) -> bool {
+    spec.headers
+        .iter()
+        .any(|header| header.storage != SecretStorage::Literal)
+        || spec.url.as_deref().is_some_and(url_has_secret)
 }
 
 fn target_display(summary: &ServerSummary) -> String {
@@ -1865,9 +1953,12 @@ fn unknown_keys_text(client: ClientId, entry: &Node) -> Option<String> {
 // Spec from a client entry (import, "采用文件中的版本")
 // ---------------------------------------------------------------------------
 
-fn looks_like_secret_arg(args: &[String], index: usize) -> bool {
+pub(crate) fn looks_like_secret_arg(args: &[String], index: usize) -> bool {
     let value = &args[index];
-    if engine::has_common_secret_prefix(value) || engine::is_sensitive_assignment(value) {
+    if engine::is_variable_reference(value) {
+        return false;
+    }
+    if mcp_mutation_secret(value) {
         return true;
     }
     index > 0
@@ -2021,7 +2112,9 @@ fn env_from_value(client: ClientId, name: &str, value: &str) -> SpecEnv {
     }
     let expression = crate::mcp_center::env_reference_name(value).is_some();
     let secret = !expression
-        && (mcp_paste::name_looks_secret(name) || engine::has_common_secret_prefix(value));
+        && (mcp_paste::name_looks_secret(name)
+            || engine::has_common_secret_prefix(value)
+            || mcp_secrets::carries_credentials(value));
     SpecEnv {
         name: name.to_string(),
         secret,
@@ -2337,6 +2430,9 @@ pub(crate) struct McpEnvVarConfirmation {
     exists: bool,
     #[serde(rename = "createdBySkillHub")]
     created_by_skillhub: bool,
+    /// Other MCPs that read the same variable.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    used_by: Vec<String>,
     action: String,
 }
 
@@ -2376,13 +2472,6 @@ pub(crate) enum McpWriteOutcome {
 }
 
 impl McpWriteOutcome {
-    pub(crate) fn operation_id(&self) -> Option<&str> {
-        match self {
-            McpWriteOutcome::Done { operation_id, .. } => Some(operation_id),
-            _ => None,
-        }
-    }
-
     fn noop(reason: &str) -> Self {
         McpWriteOutcome::Noop {
             reason: reason.to_string(),
@@ -3089,14 +3178,7 @@ fn compute_cell(ctx: &McpLibraryContext, key: &[u8; 32], input: CellInput<'_>) -
         set(&mut cell, "readonly", Some("codex-managed"));
         return cell;
     }
-    if client == ClientId::Codex
-        && input
-            .state
-            .read
-            .structured_env
-            .iter()
-            .any(|name| name == &input.server.name)
-    {
+    if client == ClientId::Codex && input.state.read.is_structured_env(&input.server.name) {
         set(&mut cell, "readonly", Some("codex-structured-env"));
         return cell;
     }
@@ -3118,6 +3200,10 @@ fn compute_cell(ctx: &McpLibraryContext, key: &[u8; 32], input: CellInput<'_>) -
         return cell;
     }
     match (enabled, entry) {
+        (true, None) if input.row.is_some_and(|row| row.left_behind(ctx)) => {
+            set(&mut cell, "on", None);
+            cell.out_of_date = true;
+        }
         (true, None) => set(&mut cell, "changed-outside", Some("entry-removed-outside")),
         (false, Some(file)) => {
             if client == ClientId::Codex && codex_disabled(file) {
@@ -3566,8 +3652,9 @@ pub(crate) fn library_snapshot(ctx: &McpLibraryContext) -> Result<McpLibrarySnap
 fn count_interrupted(connection: &Connection) -> usize {
     connection
         .query_row(
-            "SELECT COUNT(*) FROM mcp_operations WHERE state = 'interrupted'",
-            [],
+            "SELECT COUNT(*) FROM mcp_operations WHERE state = 'interrupted'
+                OR (state = 'applying' AND CAST(created_at AS INTEGER) < CAST(?1 AS INTEGER))",
+            params![ns_text(program_start())],
             |row| row.get::<_, i64>(0),
         )
         .map(|count| count.max(0) as usize)
@@ -3832,6 +3919,7 @@ pub(crate) fn import_from_clients(
             row.last_seen_hash = entry_hash(&key, source.client, &source.entry);
             row.last_written_hash = String::new();
             row.inline_consent = server_needs_inline(&server.spec, source.client);
+            row.note_folder(ctx);
             save_row(&connection, &row)?;
         }
         write_preference(&connection, PREF_INITIALIZED, "1")?;
@@ -3930,6 +4018,10 @@ struct UndoTarget {
     workspace_id: String,
     snapshot_id: Option<String>,
     applied_sha256: String,
+    /// The file that was written (`target_path_binding`); empty in undo data
+    /// of earlier versions.
+    #[serde(default)]
+    path_binding: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -3956,6 +4048,48 @@ struct UndoBlob {
     entries: Vec<UndoEntry>,
     targets: Vec<UndoTarget>,
     env_before: Vec<EnvBefore>,
+}
+
+impl UndoBlob {
+    fn note_entry(
+        &mut self,
+        target: &TargetPlan,
+        name: &str,
+        before: Option<&Node>,
+        after: Option<&Node>,
+    ) {
+        if engine::nodes_equivalent(before, after) {
+            return;
+        }
+        self.entries.push(UndoEntry {
+            client: target.client,
+            scope: target.scope,
+            workspace_id: target.workspace_id.clone(),
+            name: name.to_string(),
+            before: before.map(Node::to_compact_string),
+            after: after.map(Node::to_compact_string),
+        });
+    }
+
+    fn note_target(
+        &mut self,
+        target: &TargetPlan,
+        snapshot_id: Option<String>,
+        applied_sha256: String,
+        dry: &Option<Result<DryRunView, String>>,
+    ) {
+        self.targets.push(UndoTarget {
+            client: target.client,
+            scope: target.scope,
+            workspace_id: target.workspace_id.clone(),
+            snapshot_id,
+            applied_sha256,
+            path_binding: match dry {
+                Some(Ok(view)) => view.path_binding.clone(),
+                _ => String::new(),
+            },
+        });
+    }
 }
 
 fn insert_operation(
@@ -4063,7 +4197,8 @@ fn prune_operations(connection: &Connection) -> Result<(), McpError> {
 }
 
 /// Operations left in `applying` by a crash become `interrupted` at the
-/// next write (§4.5). The cells always come from the files.
+/// next write (§4.5); until then `load_operations` shows them as such. The
+/// cells always come from the files.
 fn mark_interrupted(connection: &Connection) -> Result<(), McpError> {
     connection
         .execute(
@@ -4094,11 +4229,16 @@ fn load_operations(connection: &Connection) -> Result<Vec<OperationRow>, McpErro
         .map_err(db_error)?;
     let rows = statement
         .query_map([], |row| {
+            let created_at = parse_ns(&row.get::<_, String>(1)?);
+            let mut state: String = row.get(3)?;
+            if state == "applying" && created_at < program_start() {
+                state = "interrupted".to_string();
+            }
             Ok(OperationRow {
                 id: row.get(0)?,
-                created_at: parse_ns(&row.get::<_, String>(1)?),
+                created_at,
                 kind: row.get(2)?,
-                state: row.get(3)?,
+                state,
                 summary: serde_json::from_str(&row.get::<_, String>(4)?).unwrap_or_default(),
                 undone_by: row.get(7)?,
                 has_undo: row.get::<_, bool>(5)?,
@@ -4166,7 +4306,9 @@ fn later_overlapping<'a>(
     target: &OperationRow,
 ) -> Vec<&'a OperationRow> {
     let mut later: Vec<&OperationRow> = Vec::new();
-    let mut inverses = HashSet::new();
+    // An undo that left something behind does not stand in the way of trying
+    // again: undoing the same operation once more covers it.
+    let mut inverses = HashSet::from([target.undone_by.as_str()]);
     for other in operations
         .iter()
         .rev()
@@ -4176,11 +4318,13 @@ fn later_overlapping<'a>(
         if inverses.remove(other.id.as_str()) {
             continue;
         }
+        inverses.insert(other.undone_by.as_str());
         if other.state == "undone" {
-            inverses.insert(other.undone_by.as_str());
             continue;
         }
-        if !matches!(other.state.as_str(), "applied" | "partial") || other.kind == "import" {
+        let in_effect = matches!(other.state.as_str(), "applied" | "partial")
+            || (other.state == "interrupted" && other.has_undo);
+        if !in_effect || other.kind == "import" {
             continue;
         }
         if overlaps(&target.summary, &other.summary)
@@ -4209,7 +4353,10 @@ fn undo_unavailable_reason(
     if operation.state == "expired" || now > operation.expires_at || !operation.has_undo {
         return Some("expired");
     }
-    if !matches!(operation.state.as_str(), "applied" | "partial") {
+    if !matches!(
+        operation.state.as_str(),
+        "applied" | "partial" | "interrupted"
+    ) {
         return Some("expired");
     }
     if !later_overlapping(operations, operation).is_empty() {
@@ -4268,8 +4415,8 @@ struct TargetPlan {
     items: Vec<PlanItem>,
     /// Undo: restore this snapshot's bytes when the file is untouched since.
     restore_snapshot: Option<String>,
-    /// Undo: entries changed after the operation (reported, not touched).
-    conflicts: Vec<String>,
+    /// Undo: entries that stay as they are, each with the reason.
+    conflicts: Vec<(&'static str, String)>,
 }
 
 enum EnvOp {
@@ -4422,9 +4569,7 @@ fn entry_preview(client: ClientId, entry: &Node) -> McpEntryPreview {
     let target_display = match transport {
         Transport::Stdio => {
             let runner = engine::command_stem(&command);
-            match mcp_paste::subject_of(&command, &args)
-                .filter(|subject| !mcp_mutation_secret(subject))
-            {
+            match mcp_paste::subject_of(&command, &args) {
                 Some(subject) => format!("{runner} · {}", redact_subject(&subject)),
                 None => runner,
             }
@@ -4502,9 +4647,25 @@ fn changed_fields(client: ClientId, before: Option<&Node>, after: Option<&Node>)
 // ---------------------------------------------------------------------------
 
 struct DryRunView {
-    current_sha256: String,
     before: Vec<(String, Option<Node>)>,
     after: Vec<(String, Option<Node>)>,
+    path: PathBuf,
+    path_binding: String,
+}
+
+impl DryRunView {
+    /// What a confirmation is bound to: the entries it is about. The rest of
+    /// the file is left out, because Claude Code rewrites its own
+    /// `~/.claude.json` all the time.
+    fn entries_text(&self) -> Vec<u8> {
+        let entries = self
+            .before
+            .iter()
+            .chain(&self.after)
+            .map(|(name, node)| (name, node.as_ref().map(Node::to_value)))
+            .collect::<Vec<_>>();
+        serde_json::to_vec(&entries).unwrap_or_default()
+    }
 }
 
 fn entry_changes(target: &TargetPlan) -> Vec<EntryChange> {
@@ -4567,6 +4728,120 @@ fn apply_target_with_retry(
     }
 }
 
+/// A Windows variable before it is replaced, deleted or compared. What cannot
+/// be read is never treated as missing: nothing is changed then.
+fn env_value(ctx: &McpLibraryContext, name: &str) -> Result<Option<String>, McpError> {
+    ctx.env.get(name).map_err(|()| {
+        McpError::new(
+            "env-write-failed",
+            "读不到当前用户环境变量，没有改动任何内容。",
+        )
+    })
+}
+
+/// A new key also goes to the other MCPs that read the same variable, where
+/// an AI tool holds the value itself (Claude Desktop) with the user's consent.
+fn update_shared_keys(
+    ctx: &McpLibraryContext,
+    connection: &Connection,
+    key: &[u8; 32],
+    plan: &mut WritePlan,
+) -> Result<(), McpError> {
+    let changed = plan
+        .env_ops
+        .iter()
+        .filter(|op| matches!(op, EnvOp::Set { .. }))
+        .map(|op| op.name().to_ascii_uppercase())
+        .collect::<HashSet<_>>();
+    if plan.undo_restore.is_some() || changed.is_empty() {
+        return Ok(());
+    }
+    // A value kept in SkillHub only looks like the variable of that name.
+    let is_variable = |storage| matches!(storage, SecretStorage::UserEnv | SecretStorage::External);
+    let holds_value = |spec: &McpServerSpec, client: ClientId| {
+        spec.env.iter().any(|item| {
+            is_variable(item.storage)
+                && env_needs_literal(item, client)
+                && changed.contains(&item.variable().to_ascii_uppercase())
+        }) || spec.headers.iter().any(|header| {
+            is_variable(header.storage)
+                && header_needs_literal(header, client)
+                && header
+                    .env_var
+                    .as_ref()
+                    .is_some_and(|name| changed.contains(&name.to_ascii_uppercase()))
+        })
+    };
+    // An entry the user took out of the file stays out.
+    let taken_out = |name: &str, row: &RowKey| {
+        resolve_read(ctx, row.client, row.scope, &row.workspace_id).is_some_and(|read| {
+            read_status_reason(read.status).is_none() && read.entry(name).is_none()
+        })
+    };
+    let planning = ctx.with_pending_env(&plan.env_ops);
+    let states = client_states(ctx, Some(connection));
+    let rows = load_rows(connection)?;
+    for server in load_servers(connection, false)? {
+        if plan.servers_after.iter().any(|other| other.id == server.id)
+            || plan.servers_soft_deleted.contains(&server.id)
+            || plan.servers_hard_deleted.contains(&server.id)
+        {
+            continue;
+        }
+        let rows = rows
+            .iter()
+            .filter(|row| {
+                row.key.server_id == server.id
+                    && row.enabled
+                    && holds_value(&server.spec, row.key.client)
+                    && !taken_out(&server.name, &row.key)
+                    && project_at(
+                        &planning,
+                        &server.name,
+                        &server.spec,
+                        row.key.client,
+                        row.key.scope,
+                    )
+                    .is_ok()
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if rows.is_empty() {
+            continue;
+        }
+        plan.note_server(&server.name);
+        reproject_enabled(
+            ctx,
+            key,
+            plan,
+            &server,
+            &server,
+            &states,
+            &rows,
+            ItemAction::Update,
+            "changed-outside",
+            &[],
+        );
+    }
+    Ok(())
+}
+
+/// Why an undo left an entry as it is.
+fn kept_error(client: ClientId, reason: &str, names: &str) -> McpError {
+    let label = client.label();
+    let message = match reason {
+        "undo-conflict" => format!("{label} 里的 {names} 之后又被改过，没有撤销这一项。"),
+        "undo-moved" => format!("{label} 现在用另一个配置文件，没有撤销 {names}。"),
+        "undo-together" => {
+            format!("{names} 的密钥后来又改过，或者在别处没能撤销。{label} 里的先保持不变，免得地址和密钥对不上。")
+        }
+        _ => format!("现在读不了 {label} 的配置文件，没有撤销 {names}。"),
+    };
+    McpError::new(reason, message)
+        .with_client(client)
+        .param("server", names)
+}
+
 fn execute_plan(
     ctx: &McpLibraryContext,
     connection: &Connection,
@@ -4575,6 +4850,7 @@ fn execute_plan(
     digest: &[u8],
 ) -> Result<McpWriteOutcome, McpError> {
     let key = hash_key(ctx)?;
+    update_shared_keys(ctx, connection, &key, &mut plan)?;
     // 1. Compute everything first, without writing.
     let mut dry_runs: Vec<Option<Result<DryRunView, String>>> = Vec::new();
     for target in &plan.targets {
@@ -4584,10 +4860,13 @@ fn execute_plan(
             continue;
         }
         dry_runs.push(Some(
-            engine::dry_run_entry_changes(&ctx.mutation, &changes).map(|dry| DryRunView {
-                current_sha256: dry.current_sha256.clone(),
-                before: dry.before,
-                after: dry.after,
+            engine::dry_run_entry_changes(&ctx.mutation, &changes).and_then(|dry| {
+                Ok(DryRunView {
+                    path: dry.target.path().to_path_buf(),
+                    path_binding: engine::target_path_binding(dry.target.path())?,
+                    before: dry.before,
+                    after: dry.after,
+                })
             }),
         ));
     }
@@ -4639,9 +4918,26 @@ fn execute_plan(
         ];
         for dry in dry_runs.iter().flatten() {
             parts.push(match dry {
-                Ok(view) => view.current_sha256.clone().into_bytes(),
+                Ok(view) => view.entries_text(),
                 Err(error) => error.clone().into_bytes(),
             });
+        }
+        // The value a question is about, never shown: when it changed since,
+        // the question is asked again.
+        let variables = plan
+            .env_confirm
+            .iter()
+            .map(|variable| variable.name.as_str())
+            .chain(
+                plan.env_ops
+                    .iter()
+                    .filter(|op| matches!(op, EnvOp::Set { .. }))
+                    .map(EnvOp::name),
+            )
+            .collect::<BTreeSet<_>>();
+        for name in variables {
+            let value = env_value(ctx, name)?.unwrap_or_default();
+            parts.push(hmac_hex(&key, &[b"env", name.as_bytes(), value.as_bytes()]).into_bytes());
         }
         parts.push(digest.to_vec());
         let refs = parts.iter().map(Vec::as_slice).collect::<Vec<_>>();
@@ -4666,7 +4962,26 @@ fn execute_plan(
         return Ok(McpWriteOutcome::noop("already-in-state"));
     }
 
-    // 3. Operation row first (state `applying`).
+    // The files already read a key that is replaced here. One that cannot be
+    // written would send the new key to its old address: change nothing then.
+    let replaces_key = replaces_key(ctx, &plan)?;
+    for (target, dry) in plan.targets.iter().zip(&dry_runs) {
+        let error = match dry {
+            Some(Err(error)) if replaces_key => classify_engine_error(error),
+            Some(Ok(view))
+                if replaces_key
+                    && view.before != view.after
+                    && !engine::can_replace(&view.path) =>
+            {
+                McpError::new("config-busy", "配置文件正被占用，什么都没有改。")
+            }
+            _ => continue,
+        };
+        return Err(error.with_client(target.client));
+    }
+
+    // 3. Operation row first (state `applying`), with everything an undo
+    // needs.
     let operation_id = format!("mcp-op-{}", uuid::Uuid::new_v4().simple());
     let all_servers = load_servers(connection, true)?;
     let mut whole = BTreeSet::new();
@@ -4713,16 +5028,6 @@ fn execute_plan(
         failed_client_ids: Vec::new(),
         env_var_names: plan.env_var_names.clone(),
     };
-    insert_operation(
-        connection,
-        &operation_id,
-        plan.kind,
-        "applying",
-        &summary,
-        &[],
-        None,
-    )?;
-
     // Capture the library and env state before anything changes.
     let all_rows = load_rows(connection)?;
     let mut touched_servers = BTreeSet::new();
@@ -4778,18 +5083,45 @@ fn execute_plan(
         env_before: plan
             .env_ops
             .iter()
-            .map(|op| EnvBefore {
-                name: op.name().to_string(),
-                value: ctx.env.get(op.name()).ok().flatten(),
-                created_by_skillhub: env_var_created_by_skillhub(connection, op.name()),
-                after: match op {
-                    EnvOp::Set { value, .. } => Some(value.clone()),
-                    EnvOp::Delete { .. } => None,
-                },
-                after_recorded: true,
+            .map(|op| {
+                Ok(EnvBefore {
+                    name: op.name().to_string(),
+                    value: env_value(ctx, op.name())?,
+                    created_by_skillhub: env_var_created_by_skillhub(connection, op.name()),
+                    after: match op {
+                        EnvOp::Set { value, .. } => Some(value.clone()),
+                        EnvOp::Delete { .. } => None,
+                    },
+                    after_recorded: true,
+                })
             })
-            .collect(),
+            .collect::<Result<_, McpError>>()?,
     };
+    // Until the files are written this holds what they are going to contain:
+    // after a stop halfway, an undo takes back what was done by then.
+    for (target, dry) in plan.targets.iter().zip(&dry_runs) {
+        let Some(Ok(view)) = dry else { continue };
+        blob.note_target(target, None, String::new(), dry);
+        for item in target.items.iter().filter(|item| item.op.is_some()) {
+            blob.note_entry(
+                target,
+                &item.server_name,
+                lookup(&view.before, &item.server_name),
+                lookup(&view.after, &item.server_name),
+            );
+        }
+    }
+    insert_operation(
+        connection,
+        &operation_id,
+        plan.kind,
+        "applying",
+        &summary,
+        &[],
+        plan.undoable.then_some(&blob),
+    )?;
+    blob.targets.clear();
+    blob.entries.clear();
 
     // 4. Environment variables (HKCU) before any config references them.
     if !plan.env_ops.is_empty() {
@@ -4906,6 +5238,7 @@ fn execute_plan(
                 }
                 if item.op.is_none() {
                     // The file already holds the desired state.
+                    row.note_folder(ctx);
                     row.last_error_code.clear();
                     row.last_error_message.clear();
                 }
@@ -4952,10 +5285,31 @@ fn execute_plan(
     let mut file_targets = 0usize;
     let mut failed_targets = 0usize;
     let undo_kind = matches!(plan.kind, "undo" | "rollback");
+    // Entries that only stay because of another one are named after it.
+    let mut kept_along = Vec::new();
     for (index, target) in plan.targets.iter().enumerate() {
         if !target.conflicts.is_empty() {
             summary.failed_client_ids.push(target.client);
-            results.push(McpClientResult {
+        }
+        let reasons = target
+            .conflicts
+            .iter()
+            .map(|(reason, _)| *reason)
+            .collect::<BTreeSet<_>>();
+        for reason in reasons {
+            let names = target
+                .conflicts
+                .iter()
+                .filter(|(other, _)| *other == reason)
+                .map(|(_, name)| name.as_str())
+                .collect::<Vec<_>>()
+                .join("、");
+            let list = if reason == "undo-together" {
+                &mut kept_along
+            } else {
+                &mut results
+            };
+            list.push(McpClientResult {
                 retry_cells: Vec::new(),
                 client_id: target.client,
                 scope: target.scope,
@@ -4963,18 +5317,7 @@ fn execute_plan(
                 server_ids: Vec::new(),
                 status: "failed".to_string(),
                 skipped_reason: None,
-                error: Some(
-                    McpError::new(
-                        "undo-conflict",
-                        format!(
-                            "{} 里的 {} 之后又被改过，没有撤销这一项。",
-                            target.client.label(),
-                            target.conflicts.join("、")
-                        ),
-                    )
-                    .with_client(target.client)
-                    .param("server", target.conflicts.join("、")),
-                ),
+                error: Some(kept_error(target.client, reason, &names)),
                 restart_hint: false,
             });
         }
@@ -4994,24 +5337,14 @@ fn execute_plan(
                     let now = reread
                         .as_ref()
                         .and_then(|read| read.entry(&item.server_name));
-                    if !engine::nodes_equivalent(previous, now) {
-                        blob.entries.push(UndoEntry {
-                            client: target.client,
-                            scope: target.scope,
-                            workspace_id: target.workspace_id.clone(),
-                            name: item.server_name.clone(),
-                            before: previous.map(Node::to_compact_string),
-                            after: now.map(Node::to_compact_string),
-                        });
-                    }
+                    blob.note_entry(target, &item.server_name, previous, now);
                 }
-                blob.targets.push(UndoTarget {
-                    client: target.client,
-                    scope: target.scope,
-                    workspace_id: target.workspace_id.clone(),
-                    snapshot_id: None,
-                    applied_sha256: reread.map(|read| read.sha256).unwrap_or_default(),
-                });
+                blob.note_target(
+                    target,
+                    None,
+                    reread.map(|read| read.sha256).unwrap_or_default(),
+                    &dry_runs[index],
+                );
                 results.push(McpClientResult {
                     retry_cells: Vec::new(),
                     client_id: target.client,
@@ -5074,26 +5407,16 @@ fn execute_plan(
                 if let Some(snapshot_id) = &outcome.snapshot_id {
                     snapshot_ids.push(snapshot_id.clone());
                 }
-                blob.targets.push(UndoTarget {
-                    client: target.client,
-                    scope: target.scope,
-                    workspace_id: target.workspace_id.clone(),
-                    snapshot_id: outcome.snapshot_id.clone(),
-                    applied_sha256: outcome.applied_sha256.clone(),
-                });
+                blob.note_target(
+                    target,
+                    outcome.snapshot_id.clone(),
+                    outcome.applied_sha256.clone(),
+                    &dry_runs[index],
+                );
                 for item in target.items.iter().filter(|item| item.op.is_some()) {
                     let before = lookup(&outcome.before, &item.server_name);
                     let after = lookup(&outcome.after, &item.server_name);
-                    if !engine::nodes_equivalent(before, after) {
-                        blob.entries.push(UndoEntry {
-                            client: target.client,
-                            scope: target.scope,
-                            workspace_id: target.workspace_id.clone(),
-                            name: item.server_name.clone(),
-                            before: before.map(Node::to_compact_string),
-                            after: after.map(Node::to_compact_string),
-                        });
-                    }
+                    blob.note_entry(target, &item.server_name, before, after);
                     let key_row = RowKey {
                         server_id: item.server_id.clone(),
                         client: target.client,
@@ -5113,6 +5436,7 @@ fn execute_plan(
                         .unwrap_or_default();
                     row.last_written_hash = hash.clone();
                     row.last_seen_hash = hash;
+                    row.note_folder(ctx);
                     row.last_error_code.clear();
                     row.last_error_message.clear();
                     row.last_operation_id = operation_id.clone();
@@ -5161,14 +5485,58 @@ fn execute_plan(
         }
         results.push(result);
     }
+    results.append(&mut kept_along);
 
+    // A program reads variables when it starts: an AI tool needs a restart
+    // to see the new value, also when its file stays the same.
+    if !plan.env_ops.is_empty() {
+        let rows = load_rows(connection)?;
+        for server in load_servers(connection, false)? {
+            let variables = referenced_variables(&server.spec, true);
+            let affected = plan.env_ops.iter().any(|op| {
+                variables
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(op.name()))
+            });
+            for row in rows
+                .iter()
+                .filter(|row| affected && row.enabled && row.key.server_id == server.id)
+            {
+                let client = row.key.client;
+                mark_client_written(client);
+                if let Some(result) = results.iter_mut().find(|result| {
+                    result.client_id == client
+                        && matches!(result.status.as_str(), "written" | "undone" | "unchanged")
+                }) {
+                    result.restart_hint = true;
+                    continue;
+                }
+                results.push(McpClientResult {
+                    retry_cells: Vec::new(),
+                    client_id: client,
+                    scope: row.key.scope,
+                    project_label: None,
+                    server_ids: vec![server.id.clone()],
+                    status: "unchanged".to_string(),
+                    skipped_reason: None,
+                    error: None,
+                    restart_hint: true,
+                });
+            }
+        }
+    }
+
+    let conflicted = plan
+        .targets
+        .iter()
+        .any(|target| !target.conflicts.is_empty());
     let state = if file_targets > 0 && failed_targets == file_targets && !any_written {
         if plan.servers_after.is_empty() && plan.env_ops.is_empty() {
             "failed"
         } else {
             "partial"
         }
-    } else if failed_targets > 0 {
+    } else if failed_targets > 0 || conflicted {
         "partial"
     } else {
         "applied"
@@ -5196,6 +5564,38 @@ fn execute_plan(
 // ---------------------------------------------------------------------------
 // Write entry point helpers
 // ---------------------------------------------------------------------------
+
+/// Does this write give a variable that has a value another one?
+fn replaces_key(ctx: &McpLibraryContext, plan: &WritePlan) -> Result<bool, McpError> {
+    for op in &plan.env_ops {
+        if let EnvOp::Set { name, value } = op {
+            if env_value(ctx, name)?.is_some_and(|now| &now != value) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// A file that cannot be read keeps its old address, and would get a replaced
+/// key for it (`execute_plan` asks the same about the files it can read).
+fn refuse_unreadable(ctx: &McpLibraryContext, plan: &WritePlan) -> Result<(), McpError> {
+    let unreadable = plan.skipped.iter().find_map(|result| {
+        let reason = result.skipped_reason.as_deref()?;
+        reason
+            .starts_with("config-")
+            .then(|| (result.client_id, reason.to_string()))
+    });
+    if let Some((client, reason)) = unreadable {
+        if replaces_key(ctx, plan)? {
+            let mut error =
+                McpError::new("config-unreadable", "配置文件现在读不了，什么都没有改。");
+            error.code = reason;
+            return Err(error.with_client(client));
+        }
+    }
+    Ok(())
+}
 
 /// Runs inside every write command, under the locks: finish or park
 /// interrupted transactions (never fatal) and mark crashed operations.
@@ -5464,13 +5864,7 @@ pub(crate) fn set_cell(
     if !place.writable {
         return Ok(McpWriteOutcome::noop("nothing-selected"));
     }
-    if request.client_id == ClientId::Codex
-        && place
-            .read
-            .structured_env
-            .iter()
-            .any(|name| name == &server.name)
-    {
+    if request.client_id == ClientId::Codex && place.read.is_structured_env(&server.name) {
         return Ok(McpWriteOutcome::noop("nothing-selected"));
     }
     let mut working = server.clone();
@@ -5545,13 +5939,7 @@ pub(crate) fn set_row(
             );
             continue;
         }
-        if state.client == ClientId::Codex
-            && state
-                .read
-                .structured_env
-                .iter()
-                .any(|name| name == &server.name)
-        {
+        if state.client == ClientId::Codex && state.read.is_structured_env(&server.name) {
             plan.skip(
                 state.client,
                 Scope::User,
@@ -5608,13 +5996,7 @@ pub(crate) fn set_column(
                 continue;
             }
         }
-        if state.client == ClientId::Codex
-            && state
-                .read
-                .structured_env
-                .iter()
-                .any(|name| name == &server.name)
-        {
+        if state.client == ClientId::Codex && state.read.is_structured_env(&server.name) {
             continue;
         }
         let row = find_row(&rows, &server.id, state.client);
@@ -5685,7 +6067,8 @@ pub(crate) fn set_column(
 // ---------------------------------------------------------------------------
 
 struct SpecBuild {
-    env_assignments: Vec<(String, String)>,
+    /// (variable, name of the key, value)
+    env_assignments: Vec<(String, String, String)>,
     spec: McpServerSpec,
     env_ops: Vec<EnvOp>,
     env_created: Vec<String>,
@@ -5742,10 +6125,62 @@ fn derived_variable(server_name: &str, header: &str, bearer: bool) -> String {
     }
 }
 
+struct EnvWrite {
+    op: EnvOp,
+    created: bool,
+    confirm: Option<McpEnvVarConfirmation>,
+}
+
+/// Saving a key in a Windows variable; `None` when it already holds this
+/// value. Replacing another value asks first when SkillHub did not create the
+/// variable, or when another MCP reads it too.
+fn plan_env_write(
+    ctx: &McpLibraryContext,
+    connection: &Connection,
+    servers: &[ServerRecord],
+    server_id: Option<&str>,
+    variable: &str,
+    value: String,
+) -> Result<Option<EnvWrite>, McpError> {
+    let current = env_value(ctx, variable)?;
+    if current.as_deref() == Some(value.as_str()) {
+        return Ok(None);
+    }
+    let created_by_skillhub = env_var_created_by_skillhub(connection, variable) == Some(true);
+    let used_by = servers
+        .iter()
+        .filter(|server| server.deleted_at.is_none() && Some(server.id.as_str()) != server_id)
+        .filter(|server| {
+            referenced_variables(&server.spec, true)
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(variable))
+        })
+        .map(|server| server.name.clone())
+        .collect::<Vec<_>>();
+    let replaces = current.as_ref().is_some_and(|current| !current.is_empty());
+    Ok(Some(EnvWrite {
+        created: current.is_none(),
+        confirm: (replaces && (!created_by_skillhub || !used_by.is_empty())).then(|| {
+            McpEnvVarConfirmation {
+                name: variable.to_string(),
+                exists: true,
+                created_by_skillhub,
+                used_by,
+                action: "set".to_string(),
+            }
+        }),
+        op: EnvOp::Set {
+            name: variable.to_string(),
+            value,
+        },
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spec_from_input(
     ctx: &McpLibraryContext,
     connection: &Connection,
+    servers: &[ServerRecord],
     input: &McpServerInput,
     existing: Option<&ServerRecord>,
     paste_handle: Option<&str>,
@@ -5805,6 +6240,11 @@ fn spec_from_input(
                     .collect(),
                 (None, None) => Vec::new(),
             };
+            if engine::is_client_add_command(command, &args) {
+                return Err(McpError::invalid(
+                    "这是一条安装命令，不是 MCP 的启动命令。请把整行粘贴到「粘贴配置」的大框里，会自动识别。",
+                ));
+            }
             if args.len() > mcp_paste::MAX_ARGS {
                 return Err(McpError::invalid("参数最多 64 个。"));
             }
@@ -5865,10 +6305,22 @@ fn spec_from_input(
                 mcp_secrets::validate_env_name(&item.name).map_err(|_| {
                     McpError::invalid(format!("{} 不是有效的环境变量名。", item.name))
                 })?;
-                if item.value.chars().count() > 8192 || item.value.contains(['\0', '\r', '\n']) {
+                // A stored value sent back as it is stays.
+                let unchanged = old_stdio.is_some_and(|old| {
+                    old.env.iter().any(|stored| {
+                        !stored.secret
+                            && stored.name == item.name
+                            && stored.value.as_ref() == Some(&item.value)
+                    })
+                });
+                let value = item.value.clone();
+                if value.chars().count() > 8192 || value.contains(['\0', '\r', '\n']) {
                     return Err(McpError::invalid(format!("{} 的值无效。", item.name)));
                 }
-                if engine::has_common_secret_prefix(&item.value) {
+                if !unchanged
+                    && (engine::has_common_secret_prefix(&value)
+                        || mcp_secrets::carries_credentials(&value))
+                {
                     return Err(McpError::invalid(format!(
                         "{} 的值像是密钥；请把它填到 API Key 里。",
                         item.name
@@ -5886,7 +6338,7 @@ fn spec_from_input(
                     secret: false,
                     storage: SecretStorage::Literal,
                     env_var: None,
-                    value: Some(item.value.clone()),
+                    value: Some(value),
                     inline_clients: Vec::new(),
                     required: false,
                 });
@@ -5984,98 +6436,108 @@ fn spec_from_input(
             .map(|item| item.inline_clients.clone())
             .or_else(|| previous_header.map(|item| item.inline_clients.clone()))
             .unwrap_or_default();
-        let (storage, stored_value, variable, inline_clients) =
-            match secret.mode.as_str() {
-                "inline" => {
-                    let value = match value.clone() {
-                        Some(value) => Some(value),
-                        None => previous_env
-                            .and_then(|item| item.value.clone())
-                            .or_else(|| previous_header.and_then(|item| item.value.clone())),
-                    };
-                    let value =
-                        value.ok_or_else(|| secret_error("secret-value-invalid", &secret.name))?;
-                    let clients = if inline_requested.is_empty() {
-                        target_clients.to_vec()
-                    } else {
-                        inline_requested.clone()
-                    };
-                    if value_changed(previous_env, previous_header, &value)
-                        || clients != previous_inline
-                    {
-                        build.kinds.push("inline-secret");
-                    }
-                    (SecretStorage::Library, Some(value), None, clients)
+        let (storage, stored_value, variable, inline_clients) = match secret.mode.as_str() {
+            "inline" => {
+                let value = match value.clone() {
+                    Some(value) => Some(value),
+                    None => previous_env
+                        .and_then(|item| item.value.clone())
+                        .or_else(|| previous_header.and_then(|item| item.value.clone())),
+                };
+                let value =
+                    value.ok_or_else(|| secret_error("secret-value-invalid", &secret.name))?;
+                let clients = if inline_requested.is_empty() {
+                    target_clients.to_vec()
+                } else {
+                    inline_requested.clone()
+                };
+                if value_changed(previous_env, previous_header, &value)
+                    || clients != previous_inline
+                {
+                    build.kinds.push("inline-secret");
                 }
-                "user_env" => {
-                    let variable = secret
-                        .env_var
-                        .clone()
-                        .filter(|name| !name.trim().is_empty())
-                        .or_else(|| previous_header.and_then(|item| item.env_var.clone()))
-                        // Prefill-safe (M1-7): an env secret that references
-                        // a differently named variable (`"KEY": "${OTHER}"`)
-                        // keeps that reference when the edit omits envVar.
-                        .or_else(|| previous_env.and_then(|item| item.env_var.clone()))
-                        .unwrap_or_else(|| {
-                            if header {
-                                derived_variable(&input.name, &secret.name, bearer)
-                            } else {
-                                secret.name.clone()
-                            }
-                        });
-                    // The variable lands in client files as `${NAME}` /
-                    // `bearer_token_env_var`: it must be a valid name even
-                    // when no value is saved now.
-                    mcp_secrets::validate_env_name(&variable)
-                        .map_err(|code| secret_error(code, &variable))?;
-                    if !inline_requested.is_empty() && inline_requested != previous_inline {
-                        build.kinds.push("inline-secret");
-                    }
-                    match value {
-                        Some(value) => {
-                            mcp_secrets::validate_secret_name(&variable)
-                                .map_err(|code| secret_error(code, &variable))?;
-                            build
-                                .env_assignments
-                                .push((variable.clone(), value.clone()));
-                            let current = ctx.env.get(&variable).ok().flatten();
-                            let created = env_var_created_by_skillhub(connection, &variable);
-                            if current.as_deref() != Some(value.as_str()) {
-                                if current.as_ref().is_some_and(|current| !current.is_empty())
-                                    && created != Some(true)
-                                {
-                                    build.kinds.push("overwrite-env-var");
-                                    build.env_confirm.push(McpEnvVarConfirmation {
-                                        name: variable.clone(),
-                                        exists: true,
-                                        created_by_skillhub: false,
-                                        action: "set".to_string(),
-                                    });
-                                }
-                                if current.is_none() {
-                                    build.env_created.push(variable.clone());
-                                }
-                                build.env_ops.push(EnvOp::Set {
-                                    name: variable.clone(),
-                                    value,
-                                });
-                            }
-                            build.env_var_names.push(variable.clone());
-                            (
-                                SecretStorage::UserEnv,
-                                None,
-                                Some(variable),
-                                inline_requested,
-                            )
+                (SecretStorage::Library, Some(value), None, clients)
+            }
+            "user_env" => {
+                let variable = secret
+                    .env_var
+                    .clone()
+                    .filter(|name| !name.trim().is_empty())
+                    .or_else(|| previous_header.and_then(|item| item.env_var.clone()))
+                    // Prefill-safe (M1-7): an env secret that references
+                    // a differently named variable (`"KEY": "${OTHER}"`)
+                    // keeps that reference when the edit omits envVar.
+                    .or_else(|| previous_env.and_then(|item| item.env_var.clone()))
+                    .unwrap_or_else(|| {
+                        if header {
+                            derived_variable(&input.name, &secret.name, bearer)
+                        } else {
+                            secret.name.clone()
                         }
-                        None => {
-                            let previous_storage = previous_env
-                                .map(|item| item.storage)
-                                .or_else(|| previous_header.map(|item| item.storage));
-                            match previous_storage {
-                                // Omitted value keeps the stored value (§3.2).
-                                Some(SecretStorage::Library) => (
+                    });
+                // The variable lands in client files as `${NAME}` /
+                // `bearer_token_env_var`: it must be a valid name even
+                // when no value is saved now.
+                mcp_secrets::validate_env_name(&variable)
+                    .map_err(|code| secret_error(code, &variable))?;
+                if !inline_requested.is_empty() && inline_requested != previous_inline {
+                    build.kinds.push("inline-secret");
+                }
+                match value {
+                    Some(value) => {
+                        mcp_secrets::validate_secret_name(&variable)
+                            .map_err(|code| secret_error(code, &variable))?;
+                        let same_variable = build
+                            .env_assignments
+                            .iter()
+                            .find(|(name, _, _)| name.eq_ignore_ascii_case(&variable));
+                        let write = match same_variable {
+                            Some((_, first, other)) if *other != value => {
+                                return Err(env_conflict(first, &secret.name, &variable));
+                            }
+                            Some(_) => None,
+                            None => plan_env_write(
+                                ctx,
+                                connection,
+                                servers,
+                                existing.map(|server| server.id.as_str()),
+                                &variable,
+                                value.clone(),
+                            )?,
+                        };
+                        build
+                            .env_assignments
+                            .push((variable.clone(), secret.name.clone(), value));
+                        if let Some(write) = write {
+                            if write.created {
+                                build.env_created.push(variable.clone());
+                            }
+                            if let Some(confirm) = write.confirm {
+                                build.kinds.push("overwrite-env-var");
+                                build.env_confirm.push(confirm);
+                            }
+                            build.env_ops.push(write.op);
+                        }
+                        build.env_var_names.push(variable.clone());
+                        (
+                            SecretStorage::UserEnv,
+                            None,
+                            Some(variable),
+                            if secret.inline_clients.is_none() {
+                                previous_inline.clone()
+                            } else {
+                                inline_requested
+                            },
+                        )
+                    }
+                    None => {
+                        let previous_storage = previous_env
+                            .map(|item| item.storage)
+                            .or_else(|| previous_header.map(|item| item.storage));
+                        match previous_storage {
+                            // Omitted value keeps the stored value (§3.2).
+                            Some(SecretStorage::Library) => {
+                                (
                                     SecretStorage::Library,
                                     previous_env.and_then(|item| item.value.clone()).or_else(
                                         || previous_header.and_then(|item| item.value.clone()),
@@ -6086,29 +6548,30 @@ fn spec_from_input(
                                     } else {
                                         inline_requested
                                     },
-                                ),
-                                Some(storage) => (
-                                    storage,
-                                    None,
-                                    Some(variable),
-                                    if inline_requested.is_empty() {
-                                        previous_inline.clone()
-                                    } else {
-                                        inline_requested
-                                    },
-                                ),
-                                None => (
-                                    SecretStorage::External,
-                                    None,
-                                    Some(variable),
-                                    inline_requested,
-                                ),
+                                )
                             }
+                            Some(storage) => (
+                                storage,
+                                None,
+                                Some(variable),
+                                if inline_requested.is_empty() {
+                                    previous_inline.clone()
+                                } else {
+                                    inline_requested
+                                },
+                            ),
+                            None => (
+                                SecretStorage::External,
+                                None,
+                                Some(variable),
+                                inline_requested,
+                            ),
                         }
                     }
                 }
-                _ => return Err(McpError::invalid("密钥保存方式无效。")),
-            };
+            }
+            _ => return Err(McpError::invalid("密钥保存方式无效。")),
+        };
         if header {
             if spec
                 .headers
@@ -6199,6 +6662,17 @@ fn spec_from_input(
     build.kinds.dedup();
     build.spec = spec;
     Ok(build)
+}
+
+/// One variable holds one value, in an edit as in a batch.
+fn env_conflict(first: &str, second: &str, name: &str) -> McpError {
+    McpError::new(
+        "batch-env-conflict",
+        format!("{first} 和 {second} 为 {name} 填了不同的值。请给其中一个换个变量名，或选择直接写入配置文件。"),
+    )
+    .param("first", first)
+    .param("second", second)
+    .param("name", name)
 }
 
 fn value_changed(env: Option<&SpecEnv>, header: Option<&SpecHeader>, value: &str) -> bool {
@@ -6361,6 +6835,7 @@ pub(crate) fn add_servers(
     let mut plan = WritePlan::new("add");
     let mut seen_names = HashSet::new();
     let mut assignments = HashMap::new();
+    let mut overwrites = false;
     for candidate in &request.candidates {
         let input = &candidate.input;
         if !mcp_paste::is_valid_library_name(&input.name) {
@@ -6404,19 +6879,18 @@ pub(crate) fn add_servers(
         let mut build = spec_from_input(
             ctx,
             &connection,
+            &all_servers,
             input,
             existing.filter(|_| overwrite),
             request.paste_handle.as_deref(),
             &request.client_ids,
         )?;
-        for (name, value) in build.env_assignments.drain(..) {
+        for (name, _, value) in build.env_assignments.drain(..) {
             let (first, previous) = assignments
                 .entry(name.to_ascii_uppercase())
                 .or_insert_with(|| (input.name.as_str(), value.clone()));
             if *previous != value {
-                return Err(McpError::new("batch-env-conflict", format!(
-                    "{first} 和 {} 为 {name} 填了不同的值。请给其中一个换个变量名，或选择直接写入配置文件。", input.name))
-                    .param("first", *first).param("second", input.name.clone()).param("name", name));
+                return Err(env_conflict(first, &input.name, &name));
             }
         }
         merge_build(&mut plan, &mut build);
@@ -6458,7 +6932,7 @@ pub(crate) fn add_servers(
                 );
                 continue;
             }
-            if *client == ClientId::Codex && place.read.structured_env.contains(&record.name) {
+            if *client == ClientId::Codex && place.read.is_structured_env(&record.name) {
                 plan.skip(*client, place.scope, &record.id, "codex-structured-env");
                 continue;
             }
@@ -6534,6 +7008,7 @@ pub(crate) fn add_servers(
             });
         }
         if let Some(existing) = existing.filter(|_| overwrite) {
+            overwrites |= existing.spec.without_extras() != record.spec.without_extras();
             // Overwriting keeps every other enabled AI 工具 in step.
             reproject_enabled(
                 ctx,
@@ -6550,6 +7025,9 @@ pub(crate) fn add_servers(
         }
         record.updated_at = ns_text(now_ns());
         plan.servers_after.push(record);
+    }
+    if overwrites {
+        refuse_unreadable(ctx, &plan)?;
     }
     let digest = request_digest(&request);
     let outcome = execute_plan(
@@ -6588,6 +7066,21 @@ fn reproject_cell(
     action: ItemAction,
     confirm_kind: &'static str,
 ) {
+    // An entry somebody else changed is only replaced or removed after a yes.
+    let confirm = entry.and_then(|file| {
+        let file_hash = entry_hash(key, client, file);
+        if file_hash == row.last_written_hash {
+            return None;
+        }
+        let expected_old = project_at(ctx, &old.name, &old.spec, client, scope)
+            .ok()
+            .map(|projected| projected_node(client, &projected, Some(file)));
+        let matches_old = expected_old.is_some_and(|old_entry| {
+            file_hash == entry_hash(key, client, &old_entry)
+                || semantic_equal(client, file, &old_entry)
+        });
+        (!matches_old).then_some(confirm_kind)
+    });
     match project_at(planning, &new.name, &new.spec, client, scope) {
         Ok(mut projected) => {
             if client == ClientId::Codex {
@@ -6600,20 +7093,6 @@ fn reproject_cell(
             }) {
                 return;
             }
-            let confirm = entry.and_then(|file| {
-                let file_hash = entry_hash(key, client, file);
-                if file_hash == row.last_written_hash {
-                    return None;
-                }
-                let expected_old = project_at(ctx, &old.name, &old.spec, client, scope)
-                    .ok()
-                    .map(|projected| projected_node(client, &projected, Some(file)));
-                let matches_old = expected_old.is_some_and(|old_entry| {
-                    file_hash == entry_hash(key, client, &old_entry)
-                        || semantic_equal(client, file, &old_entry)
-                });
-                (!matches_old).then_some(confirm_kind)
-            });
             plan.target_mut(client, scope, workspace_id, label)
                 .items
                 .push(PlanItem {
@@ -6629,7 +7108,15 @@ fn reproject_cell(
                 });
         }
         Err(ProjectError::Unsupported(reason)) => {
-            if entry.is_some() && client.is_json() {
+            if let Some(file) = entry.filter(|_| client.is_json()) {
+                // Fields somebody added themselves would go with the entry.
+                let known = old
+                    .spec
+                    .client_extra
+                    .get(client.as_str())
+                    .and_then(|extra| Node::from_json_text(extra))
+                    .and_then(|extra| unknown_keys_text(client, &extra));
+                let own_fields = unknown_keys_text(client, file) != known;
                 plan.target_mut(client, scope, workspace_id, label)
                     .items
                     .push(PlanItem {
@@ -6638,7 +7125,7 @@ fn reproject_cell(
                         action: ItemAction::Remove,
                         op: Some(EntryOp::Remove),
                         desired_enabled: Some(false),
-                        confirm: None,
+                        confirm: confirm.or(own_fields.then_some(confirm_kind)),
                         consent: None,
                         confirm_also: None,
                         row_override: None,
@@ -6801,6 +7288,7 @@ pub(crate) fn update_server(
     let mut build = spec_from_input(
         ctx,
         &connection,
+        &servers,
         &request.input,
         Some(server),
         None,
@@ -6818,7 +7306,8 @@ pub(crate) fn update_server(
         },
         ..server.clone()
     };
-    if spec_changed {
+    // A new key needs a new test, like in `set_secret`.
+    if spec_changed || !plan.env_ops.is_empty() {
         updated.spec_revision += 1;
     }
     if !spec_changed && updated.display_name == server.display_name && plan.env_ops.is_empty() {
@@ -6837,6 +7326,9 @@ pub(crate) fn update_server(
         "changed-outside",
         &[],
     );
+    if spec_changed {
+        refuse_unreadable(ctx, &plan)?;
+    }
     updated.updated_at = ns_text(now_ns());
     plan.servers_after.push(updated);
     let digest = request_digest(&request);
@@ -6874,6 +7366,64 @@ fn library_only_removal(
             })
 }
 
+/// The names in `${NAME}`, `${env:NAME}` and `${NAME:-default}`.
+fn names_in_text(text: &str) -> Vec<String> {
+    text.split("${")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('}'))
+        .map(|(name, _)| name.strip_prefix("env:").unwrap_or(name))
+        .map(|name| name.split_once(":-").map_or(name, |(name, _default)| name))
+        .filter(|name| mcp_secrets::validate_env_name(name).is_ok())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The variables a server reads: for its keys and key headers, and named in
+/// an argument (`${NAME}`, `-e NAME`), the address or a plain value.
+/// `include_external`: also those SkillHub did not save itself.
+fn referenced_variables(spec: &McpServerSpec, include_external: bool) -> Vec<String> {
+    let references = |storage| {
+        storage == SecretStorage::UserEnv
+            || (include_external && storage == SecretStorage::External)
+    };
+    let mut names = spec
+        .env
+        .iter()
+        .filter(|item| references(item.storage))
+        .map(|item| item.variable().to_string())
+        .collect::<Vec<_>>();
+    names.extend(
+        spec.headers
+            .iter()
+            .filter(|header| references(header.storage))
+            .filter_map(|header| header.env_var.clone()),
+    );
+    if include_external {
+        let texts = spec
+            .args
+            .iter()
+            .map(|arg| &arg.value)
+            .chain(spec.env.iter().filter_map(|item| item.value.as_ref()))
+            .chain(spec.headers.iter().filter_map(|item| item.value.as_ref()))
+            .chain(&spec.url);
+        names.extend(texts.flat_map(|text| names_in_text(text)));
+        // `docker run -e NAME` hands the variable of that name on.
+        let mut previous = "";
+        for arg in &spec.args {
+            let name = match previous {
+                "-e" | "--env" => Some(arg.value.as_str()),
+                _ => arg.value.strip_prefix("--env="),
+            };
+            names.extend(
+                name.filter(|name| mcp_secrets::validate_env_name(name).is_ok())
+                    .map(str::to_string),
+            );
+            previous = &arg.value;
+        }
+    }
+    names
+}
+
 /// SkillHub-created variables this server references that no other server
 /// uses.
 fn unused_owned_variables(
@@ -6881,32 +7431,13 @@ fn unused_owned_variables(
     server: &ServerRecord,
     servers: &[ServerRecord],
 ) -> Vec<String> {
-    let variables = |spec: &McpServerSpec, include_external: bool| {
-        let references = |storage| {
-            storage == SecretStorage::UserEnv
-                || (include_external && storage == SecretStorage::External)
-        };
-        let mut names = spec
-            .env
-            .iter()
-            .filter(|item| references(item.storage))
-            .map(|item| item.variable().to_string())
-            .collect::<Vec<_>>();
-        names.extend(
-            spec.headers
-                .iter()
-                .filter(|header| references(header.storage))
-                .filter_map(|header| header.env_var.clone()),
-        );
-        names
-    };
     let others = servers
         .iter()
         .filter(|other| other.id != server.id && other.deleted_at.is_none())
-        .flat_map(|other| variables(&other.spec, true))
+        .flat_map(|other| referenced_variables(&other.spec, true))
         .map(|name| name.to_ascii_uppercase())
         .collect::<HashSet<_>>();
-    let mut result = variables(&server.spec, false)
+    let mut result = referenced_variables(&server.spec, false)
         .into_iter()
         .filter(|name| !others.contains(&name.to_ascii_uppercase()))
         .filter(|name| env_var_created_by_skillhub(connection, name) == Some(true))
@@ -6937,7 +7468,7 @@ pub(crate) fn remove_server(
             for state in states.iter().filter(|state| !builtin && state.writable) {
                 if state.entry(&server.name).is_none()
                     || (state.client == ClientId::Codex
-                        && state.read.structured_env.contains(&server.name))
+                        && state.read.is_structured_env(&server.name))
                 {
                     continue;
                 }
@@ -7006,6 +7537,7 @@ pub(crate) fn remove_server(
                     name: name.clone(),
                     exists: mcp_secrets::env_var_present(&*ctx.env, name),
                     created_by_skillhub: true,
+                    used_by: Vec::new(),
                     action: "delete".to_string(),
                 });
             }
@@ -7144,27 +7676,22 @@ pub(crate) fn set_secret(
         "user_env" => {
             mcp_secrets::validate_secret_name(&variable)
                 .map_err(|code| secret_error(code, &variable))?;
-            let current = ctx.env.get(&variable).ok().flatten();
-            let created = env_var_created_by_skillhub(&connection, &variable);
-            if current.as_deref() != Some(value.as_str()) {
-                if current.as_ref().is_some_and(|current| !current.is_empty())
-                    && created != Some(true)
-                {
-                    plan.add_kind("overwrite-env-var");
-                    plan.env_confirm.push(McpEnvVarConfirmation {
-                        name: variable.clone(),
-                        exists: true,
-                        created_by_skillhub: false,
-                        action: "set".to_string(),
-                    });
-                }
-                if current.is_none() {
+            if let Some(write) = plan_env_write(
+                ctx,
+                &connection,
+                &servers,
+                Some(&server.id),
+                &variable,
+                value,
+            )? {
+                if write.created {
                     plan.env_created.push(variable.clone());
                 }
-                plan.env_ops.push(EnvOp::Set {
-                    name: variable.clone(),
-                    value,
-                });
+                if let Some(confirm) = write.confirm {
+                    plan.add_kind("overwrite-env-var");
+                    plan.env_confirm.push(confirm);
+                }
+                plan.env_ops.push(write.op);
             }
             let inline = if request.inline_clients.is_some() {
                 requested_inline.clone()
@@ -7260,7 +7787,7 @@ pub(crate) fn resync(
             {
                 continue;
             }
-            if state.client == ClientId::Codex && state.read.structured_env.contains(&server.name) {
+            if state.client == ClientId::Codex && state.read.is_structured_env(&server.name) {
                 continue;
             }
             let row = find_row(&rows, &server.id, state.client);
@@ -7283,6 +7810,24 @@ pub(crate) fn resync(
                         let file_hash = entry_hash(&key, state.client, file);
                         let disabled = state.client == ClientId::Codex && codex_disabled(file);
                         if file_hash == entry_hash(&key, state.client, &wanted) && !disabled {
+                            if row.is_some_and(|row| row.left_behind(ctx)) {
+                                // Claude Desktop took the entry along: only
+                                // note that it is in the new file now.
+                                plan.note_server(&server.name);
+                                plan.target_mut(state.client, Scope::User, "", None)
+                                    .items
+                                    .push(PlanItem {
+                                        server_id: server.id.clone(),
+                                        server_name: server.name.clone(),
+                                        action: ItemAction::Update,
+                                        op: None,
+                                        desired_enabled: Some(true),
+                                        confirm: None,
+                                        consent: None,
+                                        confirm_also: None,
+                                        row_override: None,
+                                    });
+                            }
                             continue;
                         }
                         // Out-of-date (SkillHub's own write) and Windows fix
@@ -7293,6 +7838,8 @@ pub(crate) fn resync(
                             Some("changed-outside")
                         }
                     }
+                    // Claude Desktop reads another file now: just write there.
+                    None if row.is_some_and(|row| row.left_behind(ctx)) => None,
                     None => Some("resync"),
                 };
                 plan.note_server(&server.name);
@@ -7367,6 +7914,74 @@ pub(crate) fn resync(
         request.confirm_token.as_deref(),
         &digest,
     )
+}
+
+/// A file that holds the same key as before only differs in other fields:
+/// the key stays where SkillHub keeps it (a Windows variable, say), instead
+/// of becoming a plain value for every AI tool.
+fn keep_key_storage(
+    ctx: &McpLibraryContext,
+    client: ClientId,
+    old: &McpServerSpec,
+    new: &mut McpServerSpec,
+) {
+    let same_key = |old: (SecretStorage, Option<&str>, &Option<String>),
+                    new: (SecretStorage, Option<&str>, &Option<String>)| {
+        match new.0 {
+            SecretStorage::External => {
+                old.0 == SecretStorage::UserEnv && old.1.is_some() && old.1 == new.1
+            }
+            SecretStorage::Library => {
+                let stored = match old.0 {
+                    SecretStorage::UserEnv | SecretStorage::External => old
+                        .1
+                        .and_then(|name| mcp_secrets::resolve_env_value(&*ctx.env, name)),
+                    SecretStorage::Library | SecretStorage::Literal => old.2.clone(),
+                };
+                stored.is_some() && stored == *new.2
+            }
+            _ => false,
+        }
+    };
+    let keep_inline = |clients: &mut Vec<ClientId>, in_file: bool| {
+        if in_file && !clients.contains(&client) {
+            clients.push(client);
+        }
+    };
+    for item in &mut new.env {
+        let previous = old.env.iter().find(|previous| {
+            previous.secret
+                && previous.name == item.name
+                && same_key(
+                    (previous.storage, Some(previous.variable()), &previous.value),
+                    (item.storage, Some(item.variable()), &item.value),
+                )
+        });
+        if let Some(previous) = previous {
+            let in_file = item.storage == SecretStorage::Library;
+            *item = previous.clone();
+            keep_inline(&mut item.inline_clients, in_file);
+        }
+    }
+    for header in &mut new.headers {
+        let previous = old.headers.iter().find(|previous| {
+            previous.name.eq_ignore_ascii_case(&header.name)
+                && previous.template == header.template
+                && same_key(
+                    (
+                        previous.storage,
+                        previous.env_var.as_deref(),
+                        &previous.value,
+                    ),
+                    (header.storage, header.env_var.as_deref(), &header.value),
+                )
+        });
+        if let Some(previous) = previous {
+            let in_file = header.storage == SecretStorage::Library;
+            *header = previous.clone();
+            keep_inline(&mut header.inline_clients, in_file);
+        }
+    }
 }
 
 pub(crate) fn resolve_changed_outside(
@@ -7468,6 +8083,7 @@ pub(crate) fn resolve_changed_outside(
                             spec.client_extra.insert(client.clone(), extra.clone());
                         }
                     }
+                    keep_key_storage(ctx, request.client_id, &server.spec, &mut spec);
                     let mut updated = server.clone();
                     updated.spec = spec;
                     updated.spec_revision += 1;
@@ -7476,6 +8092,7 @@ pub(crate) fn resolve_changed_outside(
                         !(request.client_id == ClientId::Codex && codex_disabled(file));
                     adopted.last_written_hash = entry_hash(&key, request.client_id, file);
                     adopted.last_seen_hash = adopted.last_written_hash.clone();
+                    adopted.note_folder(ctx);
                     adopted.last_error_code.clear();
                     adopted.last_error_message.clear();
                     adopted.inline_consent = server_needs_inline(&updated.spec, request.client_id);
@@ -7637,9 +8254,172 @@ fn chain_name_reused(
     Ok(None)
 }
 
+/// Why nothing in a file can be undone now: the AI tool uses another file
+/// than the one that was written, or the file cannot be read. An entry that
+/// cannot be seen is never treated as gone.
+fn undo_blocked(
+    ctx: &McpLibraryContext,
+    target: &UndoTarget,
+    read: Option<&TargetRead>,
+) -> Option<&'static str> {
+    let moved = if target.path_binding.is_empty() {
+        target.client == ClientId::ClaudeDesktop
+            && ctx.mutation.claude_desktop_folder() == engine::CLAUDE_DESKTOP_DATA
+    } else {
+        engine::resolve_target(
+            &ctx.mutation,
+            target.client.host_id(),
+            target.scope.as_str(),
+            (!target.workspace_id.is_empty()).then_some(target.workspace_id.as_str()),
+        )
+        .and_then(|now| engine::target_path_binding(now.path()))
+        .is_ok_and(|now| now != target.path_binding)
+    };
+    if moved {
+        return Some("undo-moved");
+    }
+    match read {
+        Some(read) => read_status_reason(read.status),
+        None => Some("config-unreadable"),
+    }
+}
+
+/// One entry of an undo.
+struct UndoStep {
+    target: usize,
+    row: RowKey,
+    entry: UndoEntry,
+    /// Already as it was before the operation.
+    done: bool,
+    /// Stays as it is, for this reason.
+    kept: Option<&'static str>,
+}
+
+/// What cannot be undone stays complete: the entry, its record and the keys
+/// it reads. An operation that changed a record or a key is therefore undone
+/// for the whole server or not at all, so an earlier address never meets a
+/// newer key. Marks the entries that stay along, and takes what stays out of
+/// the undo data. `changed_keys`: variables that were changed again since.
+fn keep_together(
+    servers: &[ServerRecord],
+    steps: &mut [UndoStep],
+    changed_keys: &HashSet<String>,
+    blob: &mut UndoBlob,
+) {
+    let keys = |server: &ServerRecord| {
+        referenced_variables(&server.spec, true)
+            .into_iter()
+            .map(|name| name.to_ascii_uppercase())
+            .collect::<HashSet<_>>()
+    };
+    let now = |id: &str| {
+        servers
+            .iter()
+            .find(|server| server.id == id && server.deleted_at.is_none())
+    };
+    let touched = blob
+        .env_before
+        .iter()
+        .map(|before| before.name.to_ascii_uppercase())
+        .chain(changed_keys.iter().cloned())
+        .collect::<HashSet<_>>();
+    // Servers whose record and keys go back with all their entries, also one
+    // that was removed and would read its keys again.
+    let tied = blob
+        .servers_before
+        .iter()
+        .filter_map(|(id, before)| {
+            let (before, now) = (before.as_ref()?, now(id));
+            let mut reads = keys(before);
+            reads.extend(now.into_iter().flat_map(keys));
+            reads.retain(|name| touched.contains(name));
+            let edited = now.is_some_and(|now| now.spec_revision != before.spec_revision);
+            (edited || !reads.is_empty()).then(|| (id.clone(), reads))
+        })
+        .collect::<HashMap<_, _>>();
+    let steps_of = |id: &str| {
+        steps
+            .iter()
+            .filter(|step| step.row.server_id == id)
+            .collect::<Vec<_>>()
+    };
+    // A removed server comes back when at least one of its entries does.
+    let mut stays = steps
+        .iter()
+        .filter(|step| step.kept.is_some())
+        .map(|step| step.row.server_id.clone())
+        .filter(|id| now(id).is_some() || steps_of(id).iter().all(|step| step.kept.is_some()))
+        .collect::<HashSet<_>>();
+    stays.extend(
+        tied.iter()
+            .filter(|(_, reads)| !reads.is_disjoint(changed_keys))
+            .map(|(id, _)| id.clone()),
+    );
+    let held = loop {
+        let held = stays
+            .iter()
+            .filter_map(|id| {
+                now(id).or_else(|| {
+                    blob.servers_before
+                        .iter()
+                        .find(|(other, _)| other == id)
+                        .and_then(|(_, before)| before.as_ref())
+                })
+            })
+            .flat_map(keys)
+            .collect::<HashSet<_>>();
+        let more = tied
+            .iter()
+            .filter(|(id, reads)| !stays.contains(*id) && !reads.is_disjoint(&held))
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        if more.is_empty() {
+            break held;
+        }
+        stays.extend(more);
+    };
+    for step in steps.iter_mut().filter(|step| !step.done) {
+        if stays.contains(&step.row.server_id) && tied.contains_key(&step.row.server_id) {
+            step.kept.get_or_insert("undo-together");
+        }
+    }
+    // A key another MCP has started to read is not deleted either.
+    let in_use = servers
+        .iter()
+        .filter(|server| server.deleted_at.is_none())
+        .filter(|server| !blob.servers_before.iter().any(|(id, _)| id == &server.id))
+        .flat_map(keys)
+        .collect::<HashSet<_>>();
+    blob.env_before.retain(|before| {
+        let name = before.name.to_ascii_uppercase();
+        !held.contains(&name) && (before.value.is_some() || !in_use.contains(&name))
+    });
+    blob.rows_before.retain(|(key, _)| {
+        let id = &key.server_id;
+        let whole = stays.contains(id) && (tied.contains_key(id) || now(id).is_none());
+        !whole
+            && !steps
+                .iter()
+                .any(|step| step.kept.is_some() && &step.row == key)
+    });
+    let names = stays
+        .iter()
+        .filter_map(|id| now(id))
+        .map(|server| server.name.to_ascii_lowercase())
+        .collect::<HashSet<_>>();
+    blob.servers_before.retain(|(id, before)| {
+        // An older record of the same name cannot come back beside it.
+        !stays.contains(id)
+            && !before
+                .as_ref()
+                .is_some_and(|before| names.contains(&before.name.to_ascii_lowercase()))
+    });
+}
+
 /// Builds the plan that undoes one operation: byte restore when the file is
 /// untouched since, otherwise entry-level restore of exactly the touched
-/// entries; anything changed after the operation is a per-client conflict.
+/// entries. What cannot be undone stays complete (`keep_together`) and is
+/// reported per client.
 fn build_undo_plan(
     ctx: &McpLibraryContext,
     connection: &Connection,
@@ -7663,9 +8443,17 @@ fn build_undo_plan(
     // A variable changed after the operation (by the user or another program)
     // is left as it is: undo never overwrites or deletes a value SkillHub did
     // not write.
-    blob.env_before.retain(|before| {
-        !before.after_recorded || ctx.env.get(&before.name).ok().flatten() == before.after
-    });
+    let mut changed_keys = HashSet::new();
+    let mut env_before = Vec::new();
+    for before in std::mem::take(&mut blob.env_before) {
+        let current = env_value(ctx, &before.name)?;
+        if !before.after_recorded || current == before.after {
+            env_before.push(before);
+        } else if current != before.value {
+            changed_keys.insert(before.name.to_ascii_uppercase());
+        }
+    }
+    blob.env_before = env_before;
     let servers = load_servers(connection, true)?;
     // Checked before any write: restoring a record whose name another record
     // holds now would fail on the unique name with a generic database error,
@@ -7679,9 +8467,14 @@ fn build_undo_plan(
         .param("server", name));
     }
     let server_id_for = |name: &str| -> String {
-        blob.servers_before
+        servers
             .iter()
-            .filter_map(|(_, server)| server.as_ref())
+            .filter(|server| server.deleted_at.is_none())
+            .chain(
+                blob.servers_before
+                    .iter()
+                    .filter_map(|(_, server)| server.as_ref()),
+            )
             .chain(servers.iter())
             .find(|server| server.name.eq_ignore_ascii_case(name))
             .map(|server| server.id.clone())
@@ -7690,17 +8483,6 @@ fn build_undo_plan(
     let mut plan = WritePlan::new(kind);
     plan.server_names = operation.summary.server_names.clone();
     plan.env_var_names = operation.summary.env_var_names.clone();
-    for before in &blob.env_before {
-        plan.env_ops.push(match &before.value {
-            Some(value) => EnvOp::Set {
-                name: before.name.clone(),
-                value: value.clone(),
-            },
-            None => EnvOp::Delete {
-                name: before.name.clone(),
-            },
-        });
-    }
     let mut targets: Vec<UndoTarget> = Vec::new();
     for target in blob.targets.iter().cloned() {
         match targets.iter_mut().find(|existing| {
@@ -7730,52 +8512,74 @@ fn build_undo_plan(
                 workspace_id: entry.workspace_id.clone(),
                 snapshot_id: None,
                 applied_sha256: String::new(),
+                path_binding: String::new(),
             });
         }
     }
-    for undo_target in &targets {
-        let entries = blob
-            .entries
-            .iter()
-            .filter(|entry| {
-                entry.client == undo_target.client
-                    && entry.scope == undo_target.scope
-                    && entry.workspace_id == undo_target.workspace_id
-            })
-            .collect::<Vec<_>>();
-        if entries.is_empty() {
-            continue;
-        }
+    let mut steps = Vec::new();
+    let mut files = Vec::new();
+    for (index, undo_target) in targets.iter().enumerate() {
         let read = resolve_read(
             ctx,
             undo_target.client,
             undo_target.scope,
             &undo_target.workspace_id,
         );
+        let blocked = undo_blocked(ctx, undo_target, read.as_ref());
+        for entry in blob.entries.iter().filter(|entry| {
+            entry.client == undo_target.client
+                && entry.scope == undo_target.scope
+                && entry.workspace_id == undo_target.workspace_id
+        }) {
+            let current = read.as_ref().and_then(|read| read.entry(&entry.name));
+            let holds = |text: &Option<String>| {
+                let node = text.as_deref().and_then(Node::from_json_text);
+                engine::nodes_equivalent(current, node.as_ref())
+            };
+            let untouched = holds(&entry.after);
+            let done = blocked.is_none() && !untouched && holds(&entry.before);
+            steps.push(UndoStep {
+                target: index,
+                row: RowKey {
+                    server_id: server_id_for(&entry.name),
+                    client: undo_target.client,
+                    scope: undo_target.scope,
+                    workspace_id: undo_target.workspace_id.clone(),
+                },
+                entry: entry.clone(),
+                done,
+                kept: blocked.or((!untouched && !done).then_some("undo-conflict")),
+            });
+        }
+        files.push(read.map(|read| read.sha256).unwrap_or_default());
+    }
+    let recorded = blob.servers_before.len();
+    keep_together(&servers, &mut steps, &changed_keys, &mut blob);
+    let held_back = blob.servers_before.len() < recorded;
+    for (index, undo_target) in targets.iter().enumerate() {
+        if !steps.iter().any(|step| step.target == index) {
+            continue;
+        }
         let mut target_items = Vec::new();
         let mut conflicts = Vec::new();
-        for entry in &entries {
-            let before = entry.before.as_deref().and_then(Node::from_json_text);
-            let after = entry.after.as_deref().and_then(Node::from_json_text);
-            let current = read.as_ref().and_then(|read| read.entry(&entry.name));
-            if !engine::nodes_equivalent(current, after.as_ref()) {
-                conflicts.push(entry.name.clone());
+        for step in steps
+            .iter()
+            .filter(|step| step.target == index && !step.done)
+        {
+            let entry = &step.entry;
+            if let Some(reason) = step.kept {
+                conflicts.push((reason, entry.name.clone()));
                 continue;
             }
-            let server_id = server_id_for(&entry.name);
-            let row_key = RowKey {
-                server_id: server_id.clone(),
-                client: undo_target.client,
-                scope: undo_target.scope,
-                workspace_id: undo_target.workspace_id.clone(),
-            };
+            let before = entry.before.as_deref().and_then(Node::from_json_text);
+            let after = entry.after.as_deref().and_then(Node::from_json_text);
             let row_before = blob
                 .rows_before
                 .iter()
-                .find(|(key, _)| key == &row_key)
+                .find(|(key, _)| key == &step.row)
                 .map(|(_, row)| row.clone());
             target_items.push(PlanItem {
-                server_id,
+                server_id: step.row.server_id.clone(),
                 server_name: entry.name.clone(),
                 action: match (&before, &after) {
                     (None, _) => ItemAction::Remove,
@@ -7795,9 +8599,8 @@ fn build_undo_plan(
         }
         let byte_restore = conflicts.is_empty()
             && undo_target.snapshot_id.is_some()
-            && read.as_ref().is_some_and(|read| {
-                !read.sha256.is_empty() && read.sha256 == undo_target.applied_sha256
-            });
+            && !files[index].is_empty()
+            && files[index] == undo_target.applied_sha256;
         // One transaction holds at most 64 changes: a larger undo (a column
         // change over many servers) is split into several, in order.
         let mut items = target_items.into_iter().peekable();
@@ -7827,23 +8630,89 @@ fn build_undo_plan(
             }
         }
     }
+    let kept_step = steps
+        .iter()
+        .filter(|step| step.kept.is_some())
+        .min_by_key(|step| step.kept == Some("undo-together"));
+    if kept_step.is_some() || held_back {
+        // Nothing would change: say why instead of noting an empty undo.
+        let listed = |id: &str| {
+            servers
+                .iter()
+                .any(|server| server.id == id && server.deleted_at.is_none())
+        };
+        let rows = load_rows(connection)?;
+        let changes = !blob.env_before.is_empty()
+            || steps.iter().any(|step| step.kept.is_none() && !step.done)
+            || blob.servers_before.iter().any(|(id, before)| {
+                let wanted = before
+                    .as_ref()
+                    .is_some_and(|server| server.deleted_at.is_none());
+                wanted != listed(id)
+            })
+            || blob.rows_before.iter().any(|(key, before)| {
+                let current = rows.iter().find(|row| &row.key == key);
+                current.map(|row| row.enabled) != before.as_ref().map(|row| row.enabled)
+            });
+        if !changes {
+            return Err(match kept_step {
+                Some(step) => kept_error(
+                    step.row.client,
+                    step.kept.unwrap_or_default(),
+                    &step.entry.name,
+                ),
+                // No AI tool has it: only its record stays.
+                None => McpError::new("undo-together", "这个 MCP 的密钥后来又改过，没有撤销。"),
+            });
+        }
+    }
+    for before in &blob.env_before {
+        plan.env_ops.push(match &before.value {
+            Some(value) => EnvOp::Set {
+                name: before.name.clone(),
+                value: value.clone(),
+            },
+            None => EnvOp::Delete {
+                name: before.name.clone(),
+            },
+        });
+    }
     plan.undo_restore = Some(blob);
     Ok((plan, operation.summary.clone()))
 }
 
+/// Marks an operation as undone. When something could not be undone, it stays
+/// undoable, so the user can try again.
 fn finish_undo(
     connection: &Connection,
     undone: &str,
     outcome: &McpWriteOutcome,
 ) -> Result<(), McpError> {
-    if let Some(new_id) = outcome.operation_id() {
-        connection
-            .execute(
-                "UPDATE mcp_operations SET state = 'undone', undone_by = ?2 WHERE id = ?1",
-                params![undone, new_id],
-            )
-            .map_err(db_error)?;
-    }
+    let McpWriteOutcome::Done {
+        operation_id,
+        results,
+        ..
+    } = outcome
+    else {
+        return Ok(());
+    };
+    // An earlier try that left something behind is covered by this one.
+    connection
+        .execute(
+            "UPDATE mcp_operations SET state = 'undone', undone_by = ?2
+             WHERE state != 'undone'
+               AND id = (SELECT undone_by FROM mcp_operations WHERE id = ?1)",
+            params![undone, operation_id],
+        )
+        .map_err(db_error)?;
+    let complete = !results.iter().any(|result| result.status == "failed");
+    connection
+        .execute(
+            "UPDATE mcp_operations SET undone_by = ?2,
+                 state = CASE WHEN ?3 THEN 'undone' ELSE state END WHERE id = ?1",
+            params![undone, operation_id, complete],
+        )
+        .map_err(db_error)?;
     Ok(())
 }
 
@@ -7993,7 +8862,7 @@ pub(crate) fn rollback(
         .param("server", name));
     }
     let mut descriptor_items = Vec::new();
-    let mut shas = Vec::new();
+    let mut current_entries = Vec::new();
     for id in &chain {
         let blob = load_undo_blob(&connection, id)?
             .ok_or_else(|| McpError::new("undo-unavailable", "这条记录已经不能撤销。"))?;
@@ -8019,7 +8888,8 @@ pub(crate) fn rollback(
                 changed_fields: changed_fields(entry.client, after.as_ref(), before.as_ref()),
             });
             if let Some(read) = resolve_read(ctx, entry.client, entry.scope, &entry.workspace_id) {
-                shas.push(read.sha256);
+                let current = read.entry(&entry.name).map(Node::to_value);
+                current_entries.push(serde_json::to_vec(&current).unwrap_or_default());
             }
         }
     }
@@ -8028,7 +8898,7 @@ pub(crate) fn rollback(
         chain.join("|").into_bytes(),
         serde_json::to_vec(&descriptor_items).unwrap_or_default(),
     ];
-    parts.extend(shas.into_iter().map(String::into_bytes));
+    parts.extend(current_entries);
     parts.push(digest);
     let refs = parts.iter().map(Vec::as_slice).collect::<Vec<_>>();
     let token = hmac_hex(&key, &refs);
@@ -8051,19 +8921,45 @@ pub(crate) fn rollback(
     let mut combined: Option<McpWriteOutcome> = None;
     let mut all_results = Vec::new();
     for id in &chain {
-        let (plan, _) = build_undo_plan(ctx, &connection, id, "rollback")?;
-        let outcome = execute_plan(ctx, &connection, plan, None, &[])?;
-        if id != &operation_id
-            && matches!(&outcome, McpWriteOutcome::Done { results, .. } if results.iter().any(|r| r.status == "failed"))
-        {
-            // Keep the original record while a later client still needs it.
-            return Ok(outcome);
-        }
+        let step = build_undo_plan(ctx, &connection, id, "rollback")
+            .and_then(|(plan, _)| execute_plan(ctx, &connection, plan, None, &[]));
+        let outcome = match step {
+            Ok(outcome) => outcome,
+            // Later changes are undone already: report those, and what stopped
+            // the rest.
+            Err(error) if combined.is_some() => {
+                let client = error
+                    .client_id
+                    .or_else(|| operation.summary.client_ids.first().copied());
+                let Some(client_id) = client else {
+                    return Err(error);
+                };
+                all_results.push(McpClientResult {
+                    retry_cells: Vec::new(),
+                    client_id,
+                    scope: Scope::User,
+                    project_label: None,
+                    server_ids: Vec::new(),
+                    status: "failed".to_string(),
+                    skipped_reason: None,
+                    error: Some(error),
+                    restart_hint: false,
+                });
+                break;
+            }
+            Err(error) => return Err(error),
+        };
         finish_undo(&connection, id, &outcome)?;
+        let mut stopped = false;
         if let McpWriteOutcome::Done { results, .. } = &outcome {
+            stopped = results.iter().any(|result| result.status == "failed");
             all_results.extend(results.clone());
         }
         combined = Some(outcome);
+        if stopped {
+            // Keep the original record while a later client still needs it.
+            break;
+        }
     }
     match combined {
         Some(McpWriteOutcome::Done {
@@ -8469,6 +9365,8 @@ pub(crate) struct McpCandidate {
     differs_in: Vec<ClientId>,
     secrets: Vec<McpCandidateSecret>,
     warnings: Vec<String>,
+    /// Positions in `args` that hold an example path the user has to replace.
+    path_args: Vec<usize>,
     variants: Vec<McpCandidateVariant>,
 }
 
@@ -8512,6 +9410,7 @@ fn path_placeholder(arg: &str) -> bool {
         || (arg.starts_with('<') && arg.ends_with('>'))
         || lower.contains("/users/username")
         || lower.contains("your/")
+        || lower.contains("${workspacefolder}")
 }
 
 pub(crate) fn candidates_from(
@@ -8771,7 +9670,10 @@ pub(crate) fn candidates_from(
             .iter()
             .map(|warning| warning.to_string())
             .collect::<Vec<_>>();
-        if parsed.args.iter().any(|arg| path_placeholder(arg)) {
+        let path_args = (0..parsed.args.len())
+            .filter(|index| path_placeholder(&parsed.args[*index]))
+            .collect::<Vec<_>>();
+        if !path_args.is_empty() {
             warnings.push("needs-folder-path".to_string());
         }
         if source.readme {
@@ -8803,6 +9705,7 @@ pub(crate) fn candidates_from(
             differs_in,
             secrets: secrets_view,
             warnings,
+            path_args,
             variants: Vec::new(),
         });
     }

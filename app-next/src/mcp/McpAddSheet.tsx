@@ -23,15 +23,19 @@ import {
   argsContainCredential,
   clientAvailability,
   errorText,
+  headerTemplateFor,
   isRemoteTarget,
   joinCommandLine,
+  looksLikeGithub,
   normalizeCommand,
+  plainEnvNameProblem,
+  plainEnvValueProblem,
   splitCommandLine,
   validateEnvName,
   validateRemoteUrl,
   validateServerName
 } from "./mcpLogic";
-import { Glyph, Overlay, Spinner, t } from "./mcpUi";
+import { Glyph, Overlay, Spinner, t, useDiscardQuestion } from "./mcpUi";
 
 export type AddSubmitResult = { status: "done" } | { status: "cancelled" } | { status: "failed"; error: McpError };
 
@@ -70,9 +74,16 @@ type CandidateChoice = {
   name: string;
   values: Record<string, string>;
   later: Record<string, boolean>;
+  /** Keys this MCP does not need here; they are left out of the request. */
+  unused: Record<string, boolean>;
   replace: Record<string, boolean>;
+  /** Example paths replaced by the user, by their position in the arguments. */
+  paths: Record<number, string>;
   activeKey: string;
 };
+
+/** What belongs to one variant of a pasted MCP: another variant starts without it. */
+const NOTHING_CHOSEN = { values: {}, later: {}, unused: {}, replace: {}, paths: {} };
 
 let templateCache: McpTemplate[] | null = null;
 let rowCounter = 0;
@@ -81,12 +92,6 @@ const nextId = () => {
   return rowCounter;
 };
 
-const GITHUB_SOURCE = /^(?:https:\/\/github\.com\/)?[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\.git)?(?:\/(?:tree|blob)\/\S+)?\/?$/i;
-
-function looksLikeGithub(text: string) {
-  const value = text.trim();
-  return value.length > 2 && !/[{}\[\]=\n]/.test(value) && GITHUB_SOURCE.test(value) && !/^https?:\/\/(?!github\.com)/i.test(value);
-}
 
 function emptySecret(kind: "env" | "header" = "env"): SecretRow {
   return {
@@ -176,7 +181,6 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
   // ---------- flow ----------
   const [attempted, setAttempted] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [submitError, setSubmitError] = useState("");
 
   const candidates = result?.candidates ?? [];
@@ -246,6 +250,7 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
       return problem ? `mcp.add.err.url.${problem}` : "";
     }
     if (remote) return "mcp.add.err.remoteAsLocal";
+    if (commandCheck?.kind === "client-add") return "mcp.add.err.clientAdd";
     if (!commandCheck || commandCheck.kind === "shell") return "mcp.add.err.shell";
     if (argsContainCredential(commandCheck.args)) return "mcp.add.err.argSecret";
     return "";
@@ -266,7 +271,8 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
     if (!secretProblems.has(row.id) && row.required && !row.value.trim() && !row.later) secretProblems.set(row.id, "mcp.add.err.secretValue");
     if (!secretProblems.has(row.id) && /[\r\n]/.test(row.value)) secretProblems.set(row.id, "mcp.add.err.secretNewline");
   }
-  const envProblem = envRows.some(row => row.name.trim() && validateEnvName(row.name)) ? "mcp.add.err.plainEnv" : "";
+  const envProblem = envRows.some(row => plainEnvNameProblem(row.name)) ? "mcp.add.err.plainEnv"
+    : envRows.some(row => plainEnvValueProblem(row.value)) ? "mcp.add.err.plainEnvSecret" : "";
   const manualValid = !nameProblem && !targetProblem && !folderProblem && secretProblems.size === 0 && !envProblem;
 
   // ---------- paste candidates ----------
@@ -305,7 +311,9 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
   const pickedIds = (picked ?? defaultPicked).filter(id => availability.find(item => item.client.id === id)?.available);
   const targetCount = pickedIds.length;
 
-  const hasSecrets = pasteActive ? sentCandidates.some(item => item.candidate.secrets.length > 0) : activeSecrets.length > 0;
+  const hasSecrets = pasteActive
+    ? sentCandidates.some(item => item.candidate.secrets.some(secret => !item.choice.unused[secret.name]))
+    : activeSecrets.length > 0;
   const desktopNeedsConsent = hasSecrets && pickedIds.includes("claude-desktop");
 
   const candidateProblems = new Map<string, string>();
@@ -319,6 +327,7 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
     for (const secret of item.candidate.secrets) {
       const typed = item.choice.values[secret.name] ?? "";
       const replacing = item.choice.replace[secret.name];
+      if (item.choice.unused[secret.name]) continue;
       if (secret.hasPastedValue && !replacing) continue;
       if (!typed.trim() && !item.choice.later[secret.name]) candidateProblems.set(`${item.group[0].key}:${secret.name}`, "mcp.add.err.secretValue");
     }
@@ -329,6 +338,7 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
   const addCount = sentCandidates.length;
 
   const dirty = Boolean(pasteText.trim() || name.trim() || target.trim() || secrets.some(row => row.value) || envRows.length > 0);
+  const discard = useDiscardQuestion(dirty, onClose);
 
   // ---------- actions ----------
   function schedulePaste(text: string, immediate = false) {
@@ -358,9 +368,7 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
         include: true,
         onConflict: candidate.exists === "different" ? "skip" : "overwrite",
         name: candidate.name,
-        values: {},
-        later: {},
-        replace: {},
+        ...NOTHING_CHOSEN,
         activeKey: next.candidates.some(item => item.key === preferred) ? (preferred as string) : candidate.key
       };
     }
@@ -453,12 +461,7 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
   }
 
   function requestClose() {
-    if (submitting) return;
-    if (dirty && !confirmDiscard) {
-      setConfirmDiscard(true);
-      return;
-    }
-    onClose();
+    if (!submitting) discard.requestClose();
   }
 
   function manualInput(): McpServerInput {
@@ -492,7 +495,7 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
   }
 
   function candidateInput(candidate: McpCandidate, choice: CandidateChoice): McpServerInput {
-    const secretsIn: McpSecretInput[] = (candidate.input.secrets ?? []).map(secret => {
+    const secretsIn: McpSecretInput[] = (candidate.input.secrets ?? []).filter(secret => !choice.unused[secret.name]).map(secret => {
       const typed = choice.values[secret.name] ?? "";
       const replacing = choice.replace[secret.name];
       const keepPasted = Boolean(secret.pasteValueHandle) && !replacing;
@@ -504,7 +507,8 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
         inlineClients: inlineDesktop && pickedIds.includes("claude-desktop") ? ["claude-desktop"] : secret.inlineClients
       };
     });
-    return { ...candidate.input, name: choice.name.trim(), secrets: secretsIn };
+    const args = candidate.input.args?.map((arg, index) => (candidate.pathArgs.includes(index) && choice.paths[index]?.trim()) || arg);
+    return { ...candidate.input, name: choice.name.trim(), args, secrets: secretsIn };
   }
 
   function buildRequest(): McpAddRequest {
@@ -552,19 +556,15 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
           setSubmitError(errorText(outcome.error, t, clients));
           return;
         }
-        const byName = new Map(fresh.candidates.map(item => [item.name.toLowerCase(), item]));
-        const request = buildRequest();
-        request.pasteHandle = fresh.pasteHandle ?? undefined;
-        request.candidates = request.candidates.map(entry => {
-          const match = byName.get(entry.input.name.toLowerCase());
-          if (!match) return entry;
-          const secretsIn = (entry.input.secrets ?? []).map(secret => {
-            const freshSecret = match.input.secrets?.find(item => item.name === secret.name && item.kind === secret.kind);
-            return secret.pasteValueHandle && freshSecret?.pasteValueHandle ? { ...secret, pasteValueHandle: freshSecret.pasteValueHandle } : secret;
-          });
-          return { ...entry, input: { ...entry.input, secrets: secretsIn } };
-        });
-        outcome = await onSubmit(request);
+        if (JSON.stringify(fresh.candidates) !== JSON.stringify(result?.candidates)) {
+          // Another version on GitHub now: the numbers of its keys can mean other keys.
+          setParsed({ text: pasteText, result: fresh });
+          resetChoices(fresh);
+          setAttempted(false);
+          setSubmitError(t("mcp.add.chooseAgain"));
+          return;
+        }
+        outcome = await onSubmit({ ...buildRequest(), pasteHandle: fresh.pasteHandle ?? undefined });
       }
       if (outcome.status === "done") {
         onClose();
@@ -593,6 +593,8 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
     }
     if (!result) return null;
     if (result.format === "unrecognized") return <span className="mcp-field-error" role="alert">{t("mcp.err.paste-unrecognized")}</span>;
+    // Nothing usable in it: no green tick, the reason below says why.
+    if (candidates.length === 0 && result.skipped.length > 0) return null;
     return (
       <span className="mcp-paste-ok">
         <Glyph name="check" />
@@ -624,7 +626,7 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
             <input
               aria-invalid={Boolean(problem && problem.includes(".env.")) || undefined}
               autoComplete="off"
-              onChange={event => setSecrets(rows => rows.map(item => (item.id === row.id ? { ...item, name: event.target.value } : item)))}
+              onChange={event => setSecrets(rows => rows.map(item => (item.id === row.id ? { ...item, name: event.target.value, headerTemplate: headerTemplateFor(event.target.value) } : item)))}
               placeholder={row.kind === "header" ? "Authorization" : "CONTEXT7_API_KEY"}
               spellCheck={false}
               value={row.name}
@@ -763,7 +765,7 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
             <span className="mcp-muted">{t("mcp.add.variants")}</span>
             <select
               onChange={event => {
-                if (group.some(item => item.key === event.target.value)) updateChoice(head.key, { activeKey: event.target.value });
+                if (group.some(item => item.key === event.target.value)) updateChoice(head.key, { activeKey: event.target.value, ...NOTHING_CHOSEN });
               }}
               value={candidate.key}
             >
@@ -780,6 +782,19 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
             {candidate.warnings.map(warning => <li key={warning}>{t(`mcp.add.warn.${warning}`)}</li>)}
           </ul>
         )}
+        {choice.include && candidate.pathArgs.map(index => (
+          <label className="mcp-variant" key={index}>
+            <span className="mcp-muted">{t("mcp.add.ownPath")}</span>
+            <input
+              autoComplete="off"
+              onChange={event => updateChoice(head.key, { paths: { ...choice.paths, [index]: event.target.value } })}
+              placeholder={candidate.input.args?.[index]}
+              spellCheck={false}
+              type="text"
+              value={choice.paths[index] ?? ""}
+            />
+          </label>
+        ))}
         {choice.include && candidate.secrets.length > 0 && (
           <div className="mcp-candidate-secrets">
             {candidate.secrets.map(secret => {
@@ -803,9 +818,9 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
                     aria-invalid={Boolean(problem) || undefined}
                     aria-label={t("mcp.add.secretValueFor", { name: secret.envVar ?? secret.name })}
                     autoComplete="off"
-                    disabled={Boolean(choice.later[secret.name])}
+                    disabled={Boolean(choice.later[secret.name] || choice.unused[secret.name])}
                     onChange={event => updateChoice(head.key, { values: { ...choice.values, [secret.name]: event.target.value } })}
-                    placeholder={choice.later[secret.name] ? t("mcp.add.later") : t("mcp.add.secretPlaceholder")}
+                    placeholder={choice.unused[secret.name] ? t("mcp.add.notNeeded") : choice.later[secret.name] ? t("mcp.add.later") : t("mcp.add.secretPlaceholder")}
                     spellCheck={false}
                     type="password"
                     value={choice.values[secret.name] ?? ""}
@@ -813,10 +828,24 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
                   <label className="mcp-check">
                     <input
                       checked={Boolean(choice.later[secret.name])}
-                      onChange={event => updateChoice(head.key, { later: { ...choice.later, [secret.name]: event.target.checked }, values: { ...choice.values, [secret.name]: "" } })}
+                      onChange={event => updateChoice(head.key, { later: { ...choice.later, [secret.name]: event.target.checked }, unused: { ...choice.unused, [secret.name]: false }, values: { ...choice.values, [secret.name]: "" } })}
                       type="checkbox"
                     />
                     {t("mcp.add.fillLater")}
+                  </label>
+                  <label className="mcp-check">
+                    <input
+                      checked={Boolean(choice.unused[secret.name])}
+                      onChange={event => updateChoice(head.key, {
+                        unused: { ...choice.unused, [secret.name]: event.target.checked },
+                        // Needed after all: a key that came with the paste is back.
+                        replace: { ...choice.replace, [secret.name]: event.target.checked },
+                        later: { ...choice.later, [secret.name]: false },
+                        values: { ...choice.values, [secret.name]: "" }
+                      })}
+                      type="checkbox"
+                    />
+                    {t("mcp.add.notNeeded")}
                   </label>
                   {problem && <p className="mcp-field-error">{t(problem)}</p>}
                 </div>
@@ -887,7 +916,7 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
             </>
           )}
           {result && result.skipped.length > 0 && (
-            <details className="mcp-skipped">
+            <details className="mcp-skipped" open={candidates.length === 0}>
               <summary>{t("mcp.add.skippedCount", { n: result.skipped.length })}</summary>
               <ul>
                 {result.skipped.map((item, index) => (
@@ -1099,10 +1128,10 @@ export function McpAddSheet({ snapshot, initialText = "", initialTemplate, initi
             </label>
           )}
         </div>
-        {confirmDiscard ? (
+        {discard.asking ? (
           <div className="mcp-discard" role="alert">
             <span>{t("mcp.add.discardAsk")}</span>
-            <button className="mcp-btn quiet" onClick={() => setConfirmDiscard(false)} type="button">{t("mcp.add.keepEditing")}</button>
+            <button autoFocus className="mcp-btn quiet" onClick={discard.keepEditing} type="button">{t("mcp.add.keepEditing")}</button>
             <button className="mcp-btn solid danger" onClick={onClose} type="button">{t("mcp.add.discard")}</button>
           </div>
         ) : (

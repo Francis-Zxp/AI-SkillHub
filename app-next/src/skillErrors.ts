@@ -22,7 +22,7 @@ export const LEGACY_ERROR_PATTERNS: readonly Pattern[] = [
   { test: /导入已取消/, code: "CANCELLED", action: null },
   { test: /Agent Skill allowlist contains/i, code: "DELIVERY_POLICY_INVALID", action: "export-report" },
   { test: /name and description|没有可读的 SKILL\.md/i, code: "MANIFEST_INVALID", action: "open-folder" },
-  { test: /系统 Git|\bgit\b.*(not found|not recognized|找不到)|(not found|找不到).*\bgit\b/i, code: "GIT_MISSING", action: "install-git" }
+  { test: /系统 Git 不可用|git executable not found/i, code: "GIT_MISSING", action: "install-git" }
 ];
 
 const KNOWN_CODES = new Set<string>([
@@ -140,11 +140,16 @@ export function explainedErrorDetail(error: Pick<SkillHubError, "code" | "detail
   return clip(text, MAX_SHOWN_DETAIL);
 }
 
+/** The backend writes Chinese, so text with Chinese in it only fits the Chinese UI. */
+export function hasChinese(text: string): boolean {
+  return /\p{Script=Han}/u.test(text);
+}
+
 /** Message the UI should show: the localized t(`err.${code}`) when it exists, else the backend text. */
 export function skillHubErrorText(error: SkillHubError, translate: (key: string, vars?: Record<string, string | number>) => string): string {
   const key = `err.${error.code}`;
   const localized = translate(key, { agent: error.agentId ?? "", path: error.path ?? "" });
   if (localized !== key && error.code !== "INTERNAL") return localized;
-  if (error.message.trim()) return error.message;
-  return localized !== key ? localized : translate("err.INTERNAL");
+  const general = localized !== key ? localized : translate("err.INTERNAL");
+  return error.message.trim() && (!hasChinese(error.message) || hasChinese(general)) ? error.message : general;
 }

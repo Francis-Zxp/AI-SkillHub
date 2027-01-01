@@ -1024,10 +1024,10 @@ fn remove_requires_confirmation_and_token_is_content_bound() {
     let token = confirmation(&first).confirm_token.clone();
     assert_eq!(confirmation(&first).kinds, ["remove-from-library"]);
     assert_eq!(confirmation(&first).items[0].action, "remove");
-    // External edit after the dialog opened.
+    // External edit of this entry after the dialog opened.
     fs::write(
         fixture.codex(),
-        "[mcp_servers.context7]\ncommand = \"npx\"\nargs = [\"-y\", \"@upstash/context7-mcp\"]\n# edited\n",
+        "[mcp_servers.context7]\ncommand = \"npx\"\nargs = [\"-y\", \"@upstash/context7-mcp\", \"--edited\"]\n",
     )
     .unwrap();
     let second = fixture.write_op(remove_server(&fixture.ctx, request(Some(token))));
@@ -3693,4 +3693,1455 @@ fn audit_d9_project_failure_returns_replayable_cell_request() {
     assert_eq!(done(&outcome).1[0].status, "written");
     assert_eq!(json_file(&path)["mcpServers"]["demo"]["command"], "npx");
     assert_eq!(sha(&fixture.claude()), user_before);
+}
+
+// ---------------------------------------------------------------------------
+// 3.4.0
+// ---------------------------------------------------------------------------
+
+/// Claude Desktop moved its data: the newest folder that exists is used. An
+/// entry from before the move is written there by the next sync, without a
+/// question; the other settings and the old file stay as they are.
+#[test]
+fn claude_desktop_uses_the_newest_folder_and_the_next_sync_delivers_there() {
+    let fixture = Fixture::new("desktop-moved");
+    fixture.import();
+    let desktop = [ClientId::ClaudeDesktop];
+    done(&add(
+        &fixture,
+        stdio_input("docs", "npx", &["docs"]),
+        &desktop,
+    ));
+    let old_file = fixture.desktop();
+    let old_sha = sha(&old_file);
+    assert!(json_file(&old_file)["mcpServers"].get("docs").is_some());
+
+    let local = fixture.home().join("AppData/Local");
+    let packaged = local.join("Packages/Claude_pzs8sxrjxfjjc/LocalCache/Roaming/Claude");
+    fs::create_dir_all(&packaged).unwrap();
+    assert_eq!(fixture.ctx.mutation.claude_desktop_dir(), packaged);
+    let current = local.join("Claude-Data/claude_pzs8sxrjxfjjc");
+    fs::create_dir_all(&current).unwrap();
+    assert_eq!(fixture.ctx.mutation.claude_desktop_dir(), current);
+    let new_file = current.join("claude_desktop_config.json");
+    fs::write(
+        &new_file,
+        r#"{"coworkUserFilesPath":"D:/papers","preferences":{"theme":"dark"}}"#,
+    )
+    .unwrap();
+
+    let cell = fixture.cell("docs", ClientId::ClaudeDesktop);
+    assert_eq!((cell.state.as_str(), cell.out_of_date), ("on", true));
+    let synced = fixture.write_op(resync(
+        &fixture.ctx,
+        McpResyncRequest {
+            client_ids: None,
+            server_ids: None,
+            confirm_token: None,
+        },
+    ));
+    assert_eq!(done(&synced).1[0].status, "written");
+    let file = json_file(&new_file);
+    assert!(file["mcpServers"].get("docs").is_some());
+    assert_eq!(file["coworkUserFilesPath"], "D:/papers");
+    assert_eq!(file["preferences"], json!({"theme":"dark"}));
+    assert_eq!(sha(&old_file), old_sha);
+    let cell = fixture.cell("docs", ClientId::ClaudeDesktop);
+    assert_eq!((cell.state.as_str(), cell.out_of_date), ("on", false));
+
+    // From now on a missing entry was removed by somebody, and that is asked.
+    fs::write(&new_file, "{}").unwrap();
+    assert_eq!(
+        fixture.cell("docs", ClientId::ClaudeDesktop).state,
+        "changed-outside"
+    );
+
+    // The new folder alone is enough to see Claude Desktop as installed.
+    fs::remove_dir_all(old_file.parent().unwrap()).unwrap();
+    fs::remove_dir_all(&packaged).unwrap();
+    let snapshot = fixture.snapshot();
+    assert!(snapshot
+        .clients
+        .iter()
+        .any(|client| client.id == ClientId::ClaudeDesktop && client.detected));
+}
+
+/// A library of an earlier version has no folder column yet.
+#[test]
+fn a_library_of_an_earlier_version_gets_the_folder_column() {
+    let connection = Connection::open_in_memory().unwrap();
+    ensure_schema(&connection).unwrap();
+    connection
+        .execute_batch("ALTER TABLE mcp_server_clients DROP COLUMN config_folder")
+        .unwrap();
+    ensure_schema(&connection).unwrap();
+    ensure_schema(&connection).unwrap();
+    assert!(load_rows(&connection).unwrap().is_empty());
+}
+
+/// A stdio server that reads one key from a Windows variable.
+fn keyed(name: &str, variable: &str, value: Option<&str>) -> McpServerInput {
+    let mut input = stdio_input(name, "npx", &["-y", &format!("{name}-mcp")]);
+    input.secrets = Some(vec![env_secret(variable, value, None)]);
+    input
+}
+
+fn set_key(
+    fixture: &Fixture,
+    server: &str,
+    variable: &str,
+    value: &str,
+) -> Result<McpWriteOutcome, McpError> {
+    set_secret(
+        &fixture.ctx,
+        McpSetSecretRequest {
+            server_id: fixture.server_id(server),
+            name: variable.to_string(),
+            value: value.to_string(),
+            mode: "user_env".to_string(),
+            inline_clients: None,
+            confirm_token: None,
+        },
+    )
+}
+
+fn undo_of(fixture: &Fixture, outcome: &McpWriteOutcome) -> McpWriteOutcome {
+    let undo_token = done(outcome).2.clone().unwrap();
+    fixture.write_op(undo(&fixture.ctx, McpUndoRequest { undo_token }))
+}
+
+fn edit_args(path: &Path, name: &str) {
+    let mut file = json_file(path);
+    file["mcpServers"][name]["args"] = json!(["edited-elsewhere"]);
+    fs::write(path, file.to_string()).unwrap();
+}
+
+/// A key that another MCP reads is never replaced without a question, also
+/// when SkillHub saved it itself. The only user of a key is not asked.
+#[test]
+fn a_key_shared_with_another_server_is_replaced_only_after_a_question() {
+    let fixture = Fixture::new("shared-key");
+    fixture.import();
+    let cursor = [ClientId::Cursor];
+    done(&add(
+        &fixture,
+        keyed("first", "SEARCH_API_KEY", Some("value-1")),
+        &cursor,
+    ));
+    // Nobody else reads it yet.
+    done(&fixture.write_op(set_key(&fixture, "first", "SEARCH_API_KEY", "value-2")));
+    let asked = add(
+        &fixture,
+        keyed("second", "SEARCH_API_KEY", Some("value-3")),
+        &cursor,
+    );
+    assert_eq!(confirmation(&asked).kinds, ["overwrite-env-var"]);
+    let variable = &confirmation(&asked).env_vars.as_ref().unwrap()[0];
+    assert_eq!(variable.used_by, ["first"]);
+    assert!(variable.created_by_skillhub);
+    assert_eq!(
+        fixture.env.get("SEARCH_API_KEY").unwrap().as_deref(),
+        Some("value-2")
+    );
+    // The same key again needs no question.
+    done(&add(
+        &fixture,
+        keyed("second", "SEARCH_API_KEY", Some("value-2")),
+        &cursor,
+    ));
+    let asked = fixture.write_op(set_key(&fixture, "first", "SEARCH_API_KEY", "value-4"));
+    let variable = &confirmation(&asked).env_vars.as_ref().unwrap()[0];
+    assert_eq!(variable.used_by, ["second"]);
+    assert_eq!(
+        fixture.env.get("SEARCH_API_KEY").unwrap().as_deref(),
+        Some("value-2")
+    );
+}
+
+/// Undoing an add leaves an entry that was changed since in its file; what
+/// that entry needs (key, record, row) stays with it.
+#[test]
+fn undo_conflict_keeps_the_key_and_the_record_of_the_kept_entry() {
+    let fixture = Fixture::new("undo-kept");
+    fixture.import();
+    let both = [ClientId::ClaudeCode, ClientId::Cursor];
+    let added = add(
+        &fixture,
+        keyed("brave", "BRAVE_API_KEY", Some("value-1")),
+        &both,
+    );
+    edit_args(&fixture.cursor(), "brave");
+    let undone = undo_of(&fixture, &added);
+    let (operation_id, results, _) = done(&undone);
+    assert!(results
+        .iter()
+        .any(|result| result.status == "failed" && result.client_id == ClientId::Cursor));
+    assert!(!fs::read_to_string(fixture.claude())
+        .unwrap_or_default()
+        .contains("brave"));
+    assert_eq!(
+        fixture.env.get("BRAVE_API_KEY").unwrap().as_deref(),
+        Some("value-1")
+    );
+    assert_eq!(
+        fixture.cell("brave", ClientId::Cursor).state,
+        "changed-outside"
+    );
+    let connection = open_db(&fixture.ctx).unwrap();
+    let operations = load_operations(&connection).unwrap();
+    let operation = operations.iter().find(|row| &row.id == operation_id);
+    assert_eq!(operation.unwrap().state, "partial");
+
+    // Without a conflict the same undo removes all of it.
+    let fixture = Fixture::new("undo-clean");
+    fixture.import();
+    let added = add(
+        &fixture,
+        keyed("brave", "BRAVE_API_KEY", Some("value-1")),
+        &both,
+    );
+    undo_of(&fixture, &added);
+    assert_eq!(fixture.env.get("BRAVE_API_KEY").unwrap(), None);
+    assert!(fixture.snapshot().servers.is_empty());
+}
+
+/// A key another MCP has started to read stays when the add is undone.
+#[test]
+fn undo_keeps_a_key_another_server_reads_by_now() {
+    let fixture = Fixture::new("undo-shared");
+    fixture.import();
+    let added = add(
+        &fixture,
+        keyed("first", "SEARCH_API_KEY", Some("value-1")),
+        &[ClientId::ClaudeCode],
+    );
+    fs::write(
+        fixture.cursor(),
+        r#"{"mcpServers":{"second":{"command":"npx","args":["second"],"env":{"SEARCH_API_KEY":"${env:SEARCH_API_KEY}"}}}}"#,
+    )
+    .unwrap();
+    fixture.import();
+    undo_of(&fixture, &added);
+    assert_eq!(
+        fixture.env.get("SEARCH_API_KEY").unwrap().as_deref(),
+        Some("value-1")
+    );
+}
+
+/// Claude Desktop cannot hold a remote address: after a switch its entry is
+/// removed, but one that somebody edited only after a question.
+#[test]
+fn transport_switch_asks_before_removing_an_edited_entry() {
+    for edited in ["nothing", "args", "a field of their own"] {
+        let fixture = Fixture::new("switch");
+        fixture.import();
+        let desktop = [ClientId::ClaudeDesktop];
+        done(&add(
+            &fixture,
+            stdio_input("docs", "npx", &["docs"]),
+            &desktop,
+        ));
+        match edited {
+            "args" => edit_args(&fixture.desktop(), "docs"),
+            "nothing" => {}
+            _ => {
+                let mut file = json_file(&fixture.desktop());
+                file["mcpServers"]["docs"]["customFlag"] = json!(true);
+                fs::write(fixture.desktop(), file.to_string()).unwrap();
+            }
+        }
+        let before = sha(&fixture.desktop());
+        let mut input = stdio_input("docs", "", &[]);
+        input.transport = Transport::Http;
+        input.command = None;
+        input.args = None;
+        input.url = Some("https://docs.example.test/mcp".to_string());
+        let outcome = fixture.write_op(update_server(
+            &fixture.ctx,
+            McpUpdateRequest {
+                server_id: fixture.server_id("docs"),
+                input,
+                expected_revision: 1,
+                confirm_token: None,
+            },
+        ));
+        if edited != "nothing" {
+            assert_eq!(confirmation(&outcome).kinds, ["changed-outside"]);
+            assert_eq!(sha(&fixture.desktop()), before);
+        } else {
+            done(&outcome);
+            assert!(json_file(&fixture.desktop())["mcpServers"]
+                .get("docs")
+                .is_none());
+        }
+    }
+}
+
+/// Claude Code rewrites its own counters all the time: a confirmation stays
+/// valid as long as the entries it shows are the same.
+#[test]
+fn a_confirmation_survives_unrelated_changes_of_the_same_file() {
+    let fixture = Fixture::new("token-entries");
+    fixture.import();
+    let added = add(
+        &fixture,
+        stdio_input("docs", "npx", &["docs"]),
+        &[ClientId::ClaudeCode],
+    );
+    let bump = |value: u32| {
+        let mut file = json_file(&fixture.claude());
+        file["numStartups"] = json!(value);
+        fs::write(fixture.claude(), file.to_string()).unwrap();
+    };
+    let server_id = fixture.server_id("docs");
+    let remove = |token: Option<String>| {
+        remove_server(
+            &fixture.ctx,
+            McpRemoveRequest {
+                server_id: server_id.clone(),
+                from: McpRemoveFrom::Library,
+                delete_env_vars: None,
+                confirm_token: token,
+            },
+        )
+    };
+    let asked = fixture.write_op(remove(None));
+    bump(7);
+    done(&fixture.write_op(remove(Some(confirmation(&asked).confirm_token.clone()))));
+    let file = json_file(&fixture.claude());
+    assert!(file["mcpServers"].get("docs").is_none());
+    assert_eq!(file["numStartups"], 7);
+
+    // "回到这一步之前" has its own token.
+    let back = |token: Option<String>| {
+        rollback(
+            &fixture.ctx,
+            McpRollbackRequest {
+                operation_id: Some(done(&added).0.clone()),
+                legacy_snapshot_id: None,
+                confirm_token: token,
+            },
+        )
+    };
+    let asked = fixture.write_op(back(None));
+    bump(8);
+    done(&fixture.write_op(back(Some(confirmation(&asked).confirm_token.clone()))));
+}
+
+fn saved_key(fixture: &Fixture, variable: &str) -> Option<String> {
+    fixture.env.get(variable).unwrap()
+}
+
+fn holds_server(path: &Path, name: &str) -> bool {
+    fs::read_to_string(path).is_ok_and(|text| text.contains(name))
+}
+
+/// A file that cannot be read says nothing about its entries: what it may
+/// hold stays, with its key and record, and the undo can be tried again.
+#[test]
+fn undo_waits_for_a_file_that_cannot_be_read() {
+    let fixture = Fixture::new("undo-unreadable");
+    fixture.import();
+    let added = add(
+        &fixture,
+        keyed("brave", "BRAVE_API_KEY", Some("value-1")),
+        &[ClientId::ClaudeCode, ClientId::Cursor],
+    );
+    let undo_token = done(&added).2.clone().unwrap();
+    let try_undo = || {
+        undo(
+            &fixture.ctx,
+            McpUndoRequest {
+                undo_token: undo_token.clone(),
+            },
+        )
+    };
+    let good = fs::read_to_string(fixture.cursor()).unwrap();
+    fs::write(fixture.cursor(), "{\"mcpServers\": {").unwrap();
+    let first = try_undo().unwrap();
+    let failed = done(&first).1.iter().find(|item| item.status == "failed");
+    let failed = failed.unwrap();
+    assert_eq!(failed.client_id, ClientId::Cursor);
+    assert_eq!(failed.error.as_ref().unwrap().code, "config-parse-failed");
+    assert!(!holds_server(&fixture.claude(), "brave"));
+    assert_eq!(
+        saved_key(&fixture, "BRAVE_API_KEY").as_deref(),
+        Some("value-1")
+    );
+    // Nothing else is left to undo: the reason is told, nothing is noted.
+    let operations = |fixture: &Fixture| {
+        history(&fixture.ctx, McpHistoryRequest { limit: None })
+            .unwrap()
+            .len()
+    };
+    let noted = operations(&fixture);
+    assert_eq!(try_undo().unwrap_err().code, "config-parse-failed");
+    assert_eq!(operations(&fixture), noted);
+
+    fs::write(fixture.cursor(), good).unwrap();
+    done(&try_undo().unwrap());
+    assert!(!holds_server(&fixture.cursor(), "brave"));
+    assert_eq!(saved_key(&fixture, "BRAVE_API_KEY"), None);
+    assert!(fixture.snapshot().servers.is_empty());
+    assert_eq!(try_undo().unwrap_err().code, "undo-unavailable");
+}
+
+fn remote_input(url: &str, key: Option<&str>) -> McpServerInput {
+    let mut input = stdio_input("papers", "", &[]);
+    input.transport = Transport::Http;
+    input.command = None;
+    input.args = None;
+    input.url = Some(url.to_string());
+    input.secrets = Some(vec![McpSecretInput {
+        kind: "header".to_string(),
+        env_var: Some("PAPERS_TOKEN".to_string()),
+        header_template: Some("bearer".to_string()),
+        ..env_secret("Authorization", key, None)
+    }]);
+    input
+}
+
+const OLD_ADDRESS: &str = "https://old.example.test/mcp";
+const NEW_ADDRESS: &str = "https://new.example.test/mcp";
+
+/// Address and key change together, and go back together or not at all.
+#[test]
+fn a_new_address_never_meets_the_old_key() {
+    let fixture = Fixture::new("address-and-key");
+    fixture.import();
+    done(&add(
+        &fixture,
+        remote_input(OLD_ADDRESS, Some("old-value")),
+        &[ClientId::ClaudeCode, ClientId::Cursor],
+    ));
+    let change = || {
+        let current = library_server(&fixture, "papers");
+        fixture.write_op(update_server(
+            &fixture.ctx,
+            McpUpdateRequest {
+                server_id: current.id,
+                input: remote_input(NEW_ADDRESS, Some("new-value")),
+                expected_revision: current.spec_revision,
+                confirm_token: None,
+            },
+        ))
+    };
+    let state = || {
+        (
+            library_server(&fixture, "papers").spec.url.unwrap(),
+            saved_key(&fixture, "PAPERS_TOKEN").unwrap(),
+            holds_server(&fixture.claude(), NEW_ADDRESS),
+        )
+    };
+    let (old, new) = (
+        (OLD_ADDRESS.to_string(), "old-value".to_string(), false),
+        (NEW_ADDRESS.to_string(), "new-value".to_string(), true),
+    );
+    let changed = change();
+    assert_eq!(state(), new);
+    undo_of(&fixture, &changed);
+    assert_eq!(state(), old);
+
+    // One file was edited since: all of it stays.
+    let changed = change();
+    let mut file = json_file(&fixture.cursor());
+    file["mcpServers"]["papers"]["url"] = json!("https://mine.example.test/mcp");
+    fs::write(fixture.cursor(), file.to_string()).unwrap();
+    let undo_token = done(&changed).2.clone().unwrap();
+    let error = undo(&fixture.ctx, McpUndoRequest { undo_token }).unwrap_err();
+    assert_eq!(error.code, "undo-conflict");
+    assert_eq!(error.client_id, Some(ClientId::Cursor));
+    assert_eq!(state(), new);
+
+    // The same when only the key was changed again.
+    let changed = {
+        fs::write(
+            fixture.cursor(),
+            file.to_string().replace("mine.example", "new.example"),
+        )
+        .unwrap();
+        let fixture = &fixture;
+        undo_of(fixture, &changed);
+        change()
+    };
+    fixture.env.set("PAPERS_TOKEN", "newest-value").unwrap();
+    let undo_token = done(&changed).2.clone().unwrap();
+    let error = undo(&fixture.ctx, McpUndoRequest { undo_token }).unwrap_err();
+    assert_eq!(error.code, "undo-together");
+    assert_eq!(state().0, NEW_ADDRESS);
+}
+
+/// One AI tool's file cannot be written: it would keep the old address and get
+/// the new key. So nothing changes, forwards and back.
+#[cfg(windows)]
+#[test]
+fn a_new_key_waits_until_every_file_can_take_the_new_address() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let fixture = Fixture::new("address-key-busy");
+    fixture.import();
+    done(&add(
+        &fixture,
+        remote_input(OLD_ADDRESS, Some("old-value")),
+        &[ClientId::ClaudeCode, ClientId::Cursor],
+    ));
+    let current = library_server(&fixture, "papers");
+    let change = || {
+        update_server(
+            &fixture.ctx,
+            McpUpdateRequest {
+                server_id: current.id.clone(),
+                input: remote_input(NEW_ADDRESS, Some("new-value")),
+                expected_revision: current.spec_revision,
+                confirm_token: None,
+            },
+        )
+    };
+    let hold = |share| {
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(share)
+            .open(fixture.cursor())
+            .unwrap()
+    };
+    let state = || {
+        (
+            saved_key(&fixture, "PAPERS_TOKEN").unwrap(),
+            holds_server(&fixture.claude(), NEW_ADDRESS),
+            holds_server(&fixture.cursor(), NEW_ADDRESS),
+        )
+    };
+    // Readable but not replaceable, then not even readable.
+    for (share, code) in [(3, "config-busy"), (0, "config-unreadable")] {
+        let held = hold(share);
+        let error = change().unwrap_err();
+        assert_eq!(error.code, code);
+        assert_eq!(error.client_id, Some(ClientId::Cursor));
+        drop(held);
+        assert_eq!(state(), ("old-value".to_string(), false, false));
+    }
+    // Pasting it again over the old one asks the same.
+    let held = hold(0);
+    let error = add_servers(
+        &fixture.ctx,
+        McpAddRequest {
+            candidates: vec![McpAddCandidate {
+                input: remote_input(NEW_ADDRESS, Some("new-value")),
+                on_conflict: Some("overwrite".to_string()),
+            }],
+            client_ids: vec![ClientId::ClaudeCode],
+            placement: None,
+            paste_handle: None,
+            confirm_token: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "config-unreadable");
+    assert_eq!(error.client_id, Some(ClientId::Cursor));
+    drop(held);
+    assert_eq!(state(), ("old-value".to_string(), false, false));
+    let changed = change().unwrap();
+    assert_eq!(state(), ("new-value".to_string(), true, true));
+
+    let held = hold(3);
+    let undo_token = done(&changed).2.clone().unwrap();
+    let error = undo(&fixture.ctx, McpUndoRequest { undo_token }).unwrap_err();
+    assert_eq!(error.code, "config-busy");
+    assert_eq!(state(), ("new-value".to_string(), true, true));
+    drop(held);
+    undo_of(&fixture, &changed);
+    assert_eq!(state(), ("old-value".to_string(), false, false));
+}
+
+/// A file in use during the undo of an add keeps its entry, and the same undo
+/// takes it out later.
+#[cfg(windows)]
+#[test]
+fn undo_of_an_add_can_be_repeated_for_a_file_that_was_in_use() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let fixture = Fixture::new("undo-add-busy");
+    fixture.import();
+    let added = add(
+        &fixture,
+        remote_input(OLD_ADDRESS, Some("value")),
+        &[ClientId::ClaudeCode, ClientId::Cursor],
+    );
+    let undo_token = done(&added).2.clone().unwrap();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .open(fixture.cursor())
+        .unwrap();
+    let again = undo_token.clone();
+    let _ = undo(&fixture.ctx, McpUndoRequest { undo_token });
+    assert!(holds_server(&fixture.cursor(), OLD_ADDRESS));
+    drop(held);
+    undo(&fixture.ctx, McpUndoRequest { undo_token: again }).unwrap();
+    assert!(!holds_server(&fixture.claude(), OLD_ADDRESS));
+    assert!(!holds_server(&fixture.cursor(), OLD_ADDRESS));
+    assert_eq!(saved_key(&fixture, "PAPERS_TOKEN"), None);
+}
+
+/// Claude Desktop took its settings along to a new folder: an undo of an
+/// earlier write never changes the new file.
+#[test]
+fn undo_never_follows_claude_desktop_to_another_file() {
+    let fixture = Fixture::new("undo-moved");
+    fixture.import();
+    let added = add(
+        &fixture,
+        stdio_input("docs", "npx", &["docs"]),
+        &[ClientId::ClaudeDesktop],
+    );
+    let folder = fixture
+        .home()
+        .join("AppData/Local/Claude-Data/claude_pzs8sxrjxfjjc");
+    fs::create_dir_all(&folder).unwrap();
+    let new_file = folder.join("claude_desktop_config.json");
+    fs::copy(fixture.desktop(), &new_file).unwrap();
+    let before = (sha(&fixture.desktop()), sha(&new_file));
+    let undo_token = done(&added).2.clone().unwrap();
+    let error = undo(&fixture.ctx, McpUndoRequest { undo_token }).unwrap_err();
+    assert_eq!(error.code, "undo-moved");
+    assert_eq!((sha(&fixture.desktop()), sha(&new_file)), before);
+    assert_eq!(fixture.snapshot().servers.len(), 1);
+
+    // A sync notes that the entry came along. Deleting it there is then the
+    // user's decision, not something the move left behind.
+    done(&fixture.write_op(resync(
+        &fixture.ctx,
+        McpResyncRequest {
+            client_ids: None,
+            server_ids: None,
+            confirm_token: None,
+        },
+    )));
+    assert_eq!(sha(&new_file), before.1);
+    fs::write(&new_file, "{}").unwrap();
+    assert_eq!(
+        fixture.cell("docs", ClientId::ClaudeDesktop).state,
+        "changed-outside"
+    );
+}
+
+/// The undo data is complete before the first change. Kept here as it was
+/// stored at that moment, then put back as if the program had stopped later.
+struct KeepsUndoData(Arc<MemoryEnvStore>, PathBuf);
+
+impl EnvStore for KeepsUndoData {
+    fn get(&self, name: &str) -> Result<Option<String>, ()> {
+        self.0.get(name)
+    }
+    fn set(&self, name: &str, value: &str) -> Result<(), ()> {
+        self.0.set(name, value)
+    }
+    fn delete(&self, name: &str) -> Result<(), ()> {
+        self.0.delete(name)
+    }
+    fn machine_present(&self, name: &str) -> bool {
+        self.0.machine_present(name)
+    }
+    fn machine_get(&self, name: &str) -> Option<String> {
+        self.0.machine_get(name)
+    }
+    fn broadcast(&self) -> bool {
+        Connection::open(&self.1)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE kept AS SELECT id, undo_protected FROM mcp_operations
+                 WHERE state = 'applying'",
+            )
+            .unwrap();
+        true
+    }
+    fn include_process_env(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_write_that_was_cut_short_can_be_undone() {
+    // Stopped right after the new variable was saved.
+    let mut fixture = Fixture::new("cut-short-early");
+    fixture.import();
+    let store = fixture.ctx.env.clone();
+    fixture.ctx.env = Arc::new(StopsAfterWrite(fixture.env.clone()));
+    let request = keyed("brave", "BRAVE_API_KEY", Some("value-1"));
+    let both = [ClientId::ClaudeCode, ClientId::Cursor];
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        add(&fixture, request.clone(), &both)
+    }));
+    assert!(stopped.is_err());
+    fixture.ctx.env = store;
+    assert!(saved_key(&fixture, "BRAVE_API_KEY").is_some());
+    let as_after_a_restart = |fixture: &Fixture| {
+        open_db(&fixture.ctx)
+            .unwrap()
+            .execute(
+                "UPDATE mcp_operations SET created_at = '1' WHERE state = 'applying'",
+                [],
+            )
+            .unwrap();
+        // Shown without any other write first.
+        let listed = history(&fixture.ctx, McpHistoryRequest { limit: None }).unwrap();
+        let cut_short = listed.iter().find(|entry| entry.kind == "add").unwrap();
+        assert!(cut_short.undo_available);
+        cut_short.operation_id.clone()
+    };
+    let undo_token = as_after_a_restart(&fixture);
+    done(&undo(&fixture.ctx, McpUndoRequest { undo_token }).unwrap());
+    assert_eq!(saved_key(&fixture, "BRAVE_API_KEY"), None);
+
+    // Stopped after the library and both files were written.
+    let mut fixture = Fixture::new("cut-short-late");
+    fixture.import();
+    let store = fixture.ctx.env.clone();
+    fixture.ctx.env = Arc::new(KeepsUndoData(
+        fixture.env.clone(),
+        fixture.ctx.db_path.clone(),
+    ));
+    done(&add(&fixture, request, &both));
+    fixture.ctx.env = store;
+    open_db(&fixture.ctx)
+        .unwrap()
+        .execute_batch(
+            "UPDATE mcp_operations SET state = 'applying', undo_protected = kept.undo_protected
+             FROM kept WHERE kept.id = mcp_operations.id; DROP TABLE kept;",
+        )
+        .unwrap();
+    let undo_token = as_after_a_restart(&fixture);
+    done(&undo(&fixture.ctx, McpUndoRequest { undo_token }).unwrap());
+    assert_eq!(saved_key(&fixture, "BRAVE_API_KEY"), None);
+    for path in [fixture.claude(), fixture.cursor()] {
+        assert!(!holds_server(&path, "brave"));
+    }
+    assert!(fixture.snapshot().servers.is_empty());
+}
+
+/// Claude Desktop holds the key itself: a new value also reaches the other
+/// MCPs there that read the same variable, and an undo takes both back.
+#[test]
+fn a_new_key_reaches_every_file_that_holds_it() {
+    let fixture = Fixture::new("shared-literal");
+    fixture.import();
+    done(&add(
+        &fixture,
+        keyed("first", "SEARCH_API_KEY", Some("value-1")),
+        &[ClientId::Cursor],
+    ));
+    let mut second = keyed("second", "SEARCH_API_KEY", None);
+    second.secrets = Some(vec![env_secret(
+        "SEARCH_API_KEY",
+        None,
+        Some(vec![ClientId::ClaudeDesktop]),
+    )]);
+    done(&confirmed(&fixture, |token| {
+        add_servers(
+            &fixture.ctx,
+            McpAddRequest {
+                candidates: vec![McpAddCandidate {
+                    input: second.clone(),
+                    on_conflict: None,
+                }],
+                client_ids: vec![ClientId::ClaudeDesktop],
+                placement: None,
+                paste_handle: None,
+                confirm_token: token,
+            },
+        )
+    }));
+    let in_desktop =
+        || json_file(&fixture.desktop())["mcpServers"]["second"]["env"]["SEARCH_API_KEY"].clone();
+    assert_eq!(in_desktop(), "value-1");
+    let server_id = fixture.server_id("first");
+    let replace = |token: Option<String>| {
+        set_secret(
+            &fixture.ctx,
+            McpSetSecretRequest {
+                server_id: server_id.clone(),
+                name: "SEARCH_API_KEY".to_string(),
+                value: "value-3".to_string(),
+                mode: "user_env".to_string(),
+                inline_clients: None,
+                confirm_token: token,
+            },
+        )
+    };
+    let asked = fixture.write_op(replace(None));
+    let old_token = confirmation(&asked).confirm_token.clone();
+    // The value changed while the question was open: it is asked again.
+    fixture.env.set("SEARCH_API_KEY", "value-2").unwrap();
+    let asked = fixture.write_op(replace(Some(old_token)));
+    assert_eq!(
+        saved_key(&fixture, "SEARCH_API_KEY").as_deref(),
+        Some("value-2")
+    );
+    let replaced = fixture.write_op(replace(Some(confirmation(&asked).confirm_token.clone())));
+    assert_eq!(in_desktop(), "value-3");
+    undo_of(&fixture, &replaced);
+    assert_eq!(in_desktop(), "value-1");
+    assert_eq!(
+        saved_key(&fixture, "SEARCH_API_KEY").as_deref(),
+        Some("value-2")
+    );
+}
+
+/// Only an entry that is there and reads the variable gets the new value: one
+/// the user deleted stays out, and a key kept in SkillHub under the same name
+/// is another key.
+#[test]
+fn a_new_key_leaves_deleted_entries_and_other_keys_alone() {
+    let fixture = Fixture::new("shared-not");
+    fixture.import();
+    done(&add(
+        &fixture,
+        keyed("first", "SEARCH_API_KEY", Some("value-1")),
+        &[ClientId::Cursor],
+    ));
+    for (name, value, mode) in [
+        ("deleted", None, "user_env"),
+        ("own-key", Some("own-value"), "inline"),
+    ] {
+        let mut input = keyed(name, "SEARCH_API_KEY", None);
+        input.secrets = Some(vec![McpSecretInput {
+            mode: mode.to_string(),
+            ..env_secret("SEARCH_API_KEY", value, Some(vec![ClientId::ClaudeDesktop]))
+        }]);
+        done(&confirmed(&fixture, |token| {
+            add_servers(
+                &fixture.ctx,
+                McpAddRequest {
+                    candidates: vec![McpAddCandidate {
+                        input: input.clone(),
+                        on_conflict: None,
+                    }],
+                    client_ids: vec![ClientId::ClaudeDesktop],
+                    placement: None,
+                    paste_handle: None,
+                    confirm_token: token,
+                },
+            )
+        }));
+    }
+    let mut file = json_file(&fixture.desktop());
+    file["mcpServers"]
+        .as_object_mut()
+        .unwrap()
+        .remove("deleted");
+    file["mcpServers"]["own-key"]["args"] = json!(["edited-elsewhere"]);
+    fs::write(fixture.desktop(), file.to_string()).unwrap();
+    let before = sha(&fixture.desktop());
+    let server_id = fixture.server_id("first");
+    let replace = |token: Option<String>| {
+        set_secret(
+            &fixture.ctx,
+            McpSetSecretRequest {
+                server_id: server_id.clone(),
+                name: "SEARCH_API_KEY".to_string(),
+                value: "value-2".to_string(),
+                mode: "user_env".to_string(),
+                inline_clients: None,
+                confirm_token: token,
+            },
+        )
+    };
+    let asked = fixture.write_op(replace(None));
+    assert_eq!(confirmation(&asked).kinds, ["overwrite-env-var"]);
+    done(&fixture.write_op(replace(Some(confirmation(&asked).confirm_token.clone()))));
+    assert_eq!(
+        saved_key(&fixture, "SEARCH_API_KEY").as_deref(),
+        Some("value-2")
+    );
+    assert_eq!(sha(&fixture.desktop()), before);
+}
+
+/// Every way a server can name a variable counts as using it.
+#[test]
+fn variables_in_arguments_and_addresses_count_as_used() {
+    let mut spec = McpServerSpec::empty(Transport::Stdio);
+    spec.args = [
+        "run",
+        "-e",
+        "ONE",
+        "--env",
+        "TWO",
+        "--env=THREE",
+        "-e",
+        "MODE=x",
+        "${FOUR:-none}",
+        "--key=${env:FIVE}",
+        "${input:x}",
+    ]
+    .iter()
+    .map(|value| SpecArg {
+        value: value.to_string(),
+        secret: false,
+    })
+    .collect();
+    spec.url = Some("https://example.test/${SIX}/mcp".to_string());
+    let mut names = referenced_variables(&spec, true);
+    names.sort();
+    assert_eq!(names, ["FIVE", "FOUR", "ONE", "SIX", "THREE", "TWO"]);
+    assert!(referenced_variables(&spec, false).is_empty());
+}
+
+/// A password inside a connection address is refused where it would be kept
+/// as plain text, and never part of what is shown about an MCP.
+#[test]
+fn a_connection_password_is_not_kept_as_plain_text() {
+    let address = "postgresql://reader:hunter22@db";
+    let fixture = Fixture::new("plain-password");
+    fixture.import();
+    let try_add = |input: McpServerInput| {
+        add_servers(
+            &fixture.ctx,
+            McpAddRequest {
+                candidates: vec![McpAddCandidate {
+                    input,
+                    on_conflict: None,
+                }],
+                client_ids: vec![ClientId::Cursor],
+                placement: None,
+                paste_handle: None,
+                confirm_token: None,
+            },
+        )
+    };
+    assert!(try_add(stdio_input("db", "docker", &["run", "db-mcp", address])).is_err());
+    let mut plain = stdio_input("db", "npx", &["db-mcp"]);
+    plain.env = Some(vec![McpNameValueInput {
+        name: "DATABASE_URL".to_string(),
+        value: address.to_string(),
+    }]);
+    assert!(try_add(plain).is_err());
+
+    for entry in [
+        json!({"command":"docker","args":["run","db-mcp",address]}),
+        json!({"command":"db-mcp","args":[address]}),
+        json!({"command":"node","args":[address]}),
+        json!({"command":"npx","args":[format!("http://a.test/x,{address}")]}),
+        json!({"command":"npx","args":["--token","hunter22","db-mcp"]}),
+    ] {
+        let node = Node::from_json_text(&entry.to_string()).unwrap();
+        let spec = spec_from_entry(ClientId::Cursor, &node).unwrap();
+        let shown = serde_json::to_string(&server_summary(&spec)).unwrap()
+            + &serde_json::to_string(&entry_preview(ClientId::Cursor, &node)).unwrap();
+        assert!(!shown.contains("hunter22"), "{shown}");
+    }
+}
+
+/// A password an older version saved as a plain value counts as a key now:
+/// the AI tool that has it keeps it, another one gets it only after a yes.
+#[test]
+fn an_old_plain_password_asks_before_it_reaches_another_tool() {
+    let fixture = Fixture::new("old-password");
+    fixture.import();
+    done(&add(
+        &fixture,
+        stdio_input("db", "npx", &["db-mcp", "x"]),
+        &[ClientId::Cursor],
+    ));
+    let mut old = library_server(&fixture, "db");
+    let address = "postgresql://reader:hunter22@db";
+    old.spec.args[1].value = address.to_string();
+    old.spec.env.push(SpecEnv {
+        name: "DATABASE_URL".to_string(),
+        secret: false,
+        storage: SecretStorage::Literal,
+        env_var: None,
+        value: Some(address.to_string()),
+        inline_clients: Vec::new(),
+        required: false,
+    });
+    save_server(&open_db(&fixture.ctx).unwrap(), &old).unwrap();
+
+    let server = library_server(&fixture, "db");
+    let kept = projected_json(&fixture, &server, ClientId::Cursor);
+    assert_eq!(kept["env"]["DATABASE_URL"], address);
+    assert_eq!(kept["args"][1], address);
+    let detail = get_server(
+        &fixture.ctx,
+        McpGetServerRequest {
+            server_id: server.id.clone(),
+        },
+    )
+    .unwrap();
+    assert!(!serde_json::to_string(&detail).unwrap().contains("hunter22"));
+    let asked = fixture.write_op(set_cell(
+        &fixture.ctx,
+        McpSetCellRequest {
+            placement: None,
+            server_id: server.id,
+            client_id: ClientId::ClaudeCode,
+            enabled: true,
+            allow_inline: None,
+            confirm_token: None,
+        },
+    ));
+    assert_eq!(confirmation(&asked).kinds, ["inline-secret"]);
+}
+
+/// A confirmed test stands for one script with one set of arguments: another
+/// folder, or another value behind the dots, is asked about again.
+#[test]
+fn a_test_confirmation_covers_the_folder_and_the_hidden_arguments() {
+    let fixture = Fixture::new("test-folder");
+    fixture.import();
+    let (first, second) = (fixture.root.join("first"), fixture.root.join("second"));
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    done(&add(
+        &fixture,
+        stdio_input("local", "node", &["server.js", "x"]),
+        &[ClientId::Cursor],
+    ));
+    let mut server = library_server(&fixture, "local");
+    let mut preview = |cwd: &Path, value: &str| {
+        server.spec.cwd = Some(cwd.to_string_lossy().to_string());
+        server.spec.args[1] = SpecArg {
+            value: value.to_string(),
+            secret: true,
+        };
+        save_server(&open_db(&fixture.ctx).unwrap(), &server).unwrap();
+        let preview = crate::mcp_probe::test_preview(&fixture.ctx, &server.id).unwrap();
+        serde_json::to_value(preview).unwrap()
+    };
+    let shown = preview(&first, "one");
+    assert!(shown["cwd"].as_str().unwrap().ends_with("first"));
+    assert_eq!(
+        preview(&first, "one")["previewToken"],
+        shown["previewToken"]
+    );
+    for other in [preview(&second, "one"), preview(&first, "two")] {
+        assert_eq!(other["commandLine"], shown["commandLine"]);
+        assert_ne!(other["previewToken"], shown["previewToken"]);
+    }
+
+    // `python -m docs` is other code with another PYTHONPATH.
+    let token = |folder: &str| {
+        let mut server = library_server(&fixture, "local");
+        server.spec.env = vec![SpecEnv {
+            name: "PYTHONPATH".to_string(),
+            secret: false,
+            storage: SecretStorage::Literal,
+            env_var: None,
+            value: Some(folder.to_string()),
+            inline_clients: Vec::new(),
+            required: false,
+        }];
+        save_server(&open_db(&fixture.ctx).unwrap(), &server).unwrap();
+        let preview = crate::mcp_probe::test_preview(&fixture.ctx, &server.id).unwrap();
+        serde_json::to_value(preview).unwrap()["previewToken"].clone()
+    };
+    assert_eq!(token("D:/A"), token("D:/A"));
+    assert_ne!(token("D:/A"), token("D:/B"));
+    // So is what a launcher finds on another PATH.
+    let before = token("D:/A");
+    fixture.ctx.env.set("Path", "D:/helpers").unwrap();
+    assert_ne!(token("D:/A"), before);
+}
+
+/// Two headers that read one variable cannot get two values, and the same
+/// value is saved once, so an undo finds what was written.
+#[test]
+fn one_variable_gets_one_value_in_an_edit() {
+    let fixture = Fixture::new("one-variable");
+    fixture.import();
+    done(&add(
+        &fixture,
+        remote_input(OLD_ADDRESS, Some("old-value")),
+        &[ClientId::ClaudeCode],
+    ));
+    let change = |second: &str| {
+        let current = library_server(&fixture, "papers");
+        let mut input = remote_input(NEW_ADDRESS, Some("new-value"));
+        let mut secrets = input.secrets.take().unwrap();
+        secrets.push(McpSecretInput {
+            kind: "header".to_string(),
+            env_var: Some("papers_token".to_string()),
+            ..env_secret("X-Api-Key", Some(second), None)
+        });
+        input.secrets = Some(secrets);
+        update_server(
+            &fixture.ctx,
+            McpUpdateRequest {
+                server_id: current.id,
+                input,
+                expected_revision: current.spec_revision,
+                confirm_token: None,
+            },
+        )
+    };
+    let error = change("another-value").unwrap_err();
+    assert_eq!(error.code, "batch-env-conflict");
+    let params = error.params.unwrap();
+    assert_eq!(params["first"], "Authorization");
+    assert_eq!(params["second"], "X-Api-Key");
+    assert_eq!(
+        saved_key(&fixture, "PAPERS_TOKEN").as_deref(),
+        Some("old-value")
+    );
+
+    let changed = fixture.write_op(change("new-value"));
+    undo_of(&fixture, &changed);
+    assert_eq!(
+        saved_key(&fixture, "PAPERS_TOKEN").as_deref(),
+        Some("old-value")
+    );
+    assert!(holds_server(&fixture.claude(), OLD_ADDRESS));
+}
+
+/// A removed MCP does not come back to read a key another program saved
+/// under that name since.
+#[test]
+fn undo_of_a_removal_never_hands_over_a_key_saved_since() {
+    let fixture = Fixture::new("undo-removal-key");
+    fixture.import();
+    done(&add(
+        &fixture,
+        keyed("brave", "BRAVE_API_KEY", Some("value-1")),
+        &[ClientId::ClaudeCode, ClientId::Cursor],
+    ));
+    let server_id = fixture.server_id("brave");
+    let removed = confirmed(&fixture, |token| {
+        remove_server(
+            &fixture.ctx,
+            McpRemoveRequest {
+                server_id: server_id.clone(),
+                from: McpRemoveFrom::Library,
+                delete_env_vars: Some(vec!["BRAVE_API_KEY".to_string()]),
+                confirm_token: token,
+            },
+        )
+    });
+    assert_eq!(saved_key(&fixture, "BRAVE_API_KEY"), None);
+    fixture.env.set("BRAVE_API_KEY", "theirs").unwrap();
+    let undo_token = done(&removed).2.clone().unwrap();
+    let try_undo = || {
+        undo(
+            &fixture.ctx,
+            McpUndoRequest {
+                undo_token: undo_token.clone(),
+            },
+        )
+    };
+    assert_eq!(try_undo().unwrap_err().code, "undo-together");
+    assert!(!holds_server(&fixture.claude(), "brave"));
+    assert!(fixture.snapshot().servers.is_empty());
+    assert_eq!(
+        saved_key(&fixture, "BRAVE_API_KEY").as_deref(),
+        Some("theirs")
+    );
+
+    // Without that key everything comes back.
+    fixture.env.delete("BRAVE_API_KEY").unwrap();
+    done(&try_undo().unwrap());
+    assert!(holds_server(&fixture.claude(), "brave"));
+    assert_eq!(fixture.snapshot().servers.len(), 1);
+    assert_eq!(
+        saved_key(&fixture, "BRAVE_API_KEY").as_deref(),
+        Some("value-1")
+    );
+}
+
+/// The same when no AI tool had it switched on: then only its record and key
+/// would come back.
+#[test]
+fn undo_of_a_removal_without_entries_waits_for_its_key_too() {
+    let fixture = Fixture::new("undo-removal-library");
+    fixture.import();
+    done(&add(
+        &fixture,
+        keyed("brave", "BRAVE_API_KEY", Some("value-1")),
+        &[],
+    ));
+    let server_id = fixture.server_id("brave");
+    let removed = confirmed(&fixture, |token| {
+        remove_server(
+            &fixture.ctx,
+            McpRemoveRequest {
+                server_id: server_id.clone(),
+                from: McpRemoveFrom::Library,
+                delete_env_vars: Some(vec!["BRAVE_API_KEY".to_string()]),
+                confirm_token: token,
+            },
+        )
+    });
+    fixture.env.set("BRAVE_API_KEY", "theirs").unwrap();
+    let undo_token = done(&removed).2.clone().unwrap();
+    let error = undo(&fixture.ctx, McpUndoRequest { undo_token }).unwrap_err();
+    assert_eq!(error.code, "undo-together");
+    assert!(fixture.snapshot().servers.is_empty());
+    fixture.env.delete("BRAVE_API_KEY").unwrap();
+    undo_of(&fixture, &removed);
+    assert_eq!(fixture.snapshot().servers.len(), 1);
+}
+
+/// A store whose program stops right after the variables were written.
+struct StopsAfterWrite(Arc<MemoryEnvStore>);
+
+impl EnvStore for StopsAfterWrite {
+    fn get(&self, name: &str) -> Result<Option<String>, ()> {
+        self.0.get(name)
+    }
+    fn set(&self, name: &str, value: &str) -> Result<(), ()> {
+        self.0.set(name, value)
+    }
+    fn delete(&self, name: &str) -> Result<(), ()> {
+        self.0.delete(name)
+    }
+    fn machine_present(&self, name: &str) -> bool {
+        self.0.machine_present(name)
+    }
+    fn machine_get(&self, name: &str) -> Option<String> {
+        self.0.machine_get(name)
+    }
+    fn broadcast(&self) -> bool {
+        panic!("simulated crash")
+    }
+    fn include_process_env(&self) -> bool {
+        false
+    }
+}
+
+/// The program stopped halfway through replacing a key: the old key can
+/// still be brought back from the history.
+#[test]
+fn interrupted_key_change_can_be_undone() {
+    let mut fixture = Fixture::new("interrupted-key");
+    fixture.import();
+    done(&add(
+        &fixture,
+        keyed("brave", "BRAVE_API_KEY", Some("old-value")),
+        &[ClientId::Cursor],
+    ));
+    let store = fixture.ctx.env.clone();
+    fixture.ctx.env = Arc::new(StopsAfterWrite(fixture.env.clone()));
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        set_key(&fixture, "brave", "BRAVE_API_KEY", "new-value")
+    }));
+    assert!(stopped.is_err());
+    fixture.ctx.env = store;
+    assert_eq!(
+        fixture.env.get("BRAVE_API_KEY").unwrap().as_deref(),
+        Some("new-value")
+    );
+    prepare_write(&fixture.ctx).unwrap();
+    let newest = history(&fixture.ctx, McpHistoryRequest { limit: Some(1) }).unwrap();
+    assert!(newest[0].undo_available);
+    done(&fixture.write_op(undo(
+        &fixture.ctx,
+        McpUndoRequest {
+            undo_token: newest[0].operation_id.clone(),
+        },
+    )));
+    assert_eq!(
+        fixture.env.get("BRAVE_API_KEY").unwrap().as_deref(),
+        Some("old-value")
+    );
+    assert_eq!(fixture.snapshot().servers.len(), 1);
+}
+
+/// `figma` in Codex and `Figma` in Cursor are one record; each file keeps
+/// its own spelling and never gets a second entry.
+#[test]
+fn names_that_differ_only_in_case_are_one_entry_per_file() {
+    let fixture = Fixture::new("case");
+    fs::write(
+        fixture.codex(),
+        "[mcp_servers.figma]\ncommand = \"npx\"\nargs = [\"figma-mcp\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.cursor(),
+        r#"{"mcpServers":{"Figma":{"command":"npx","args":["figma-mcp"]}}}"#,
+    )
+    .unwrap();
+    fixture.import();
+    assert_eq!(fixture.snapshot().servers.len(), 1);
+    assert_eq!(fixture.cell("figma", ClientId::Codex).state, "on");
+    assert_eq!(fixture.cell("figma", ClientId::Cursor).state, "on");
+    let off = fixture.write_op(set_cell(
+        &fixture.ctx,
+        McpSetCellRequest {
+            placement: None,
+            server_id: fixture.server_id("figma"),
+            client_id: ClientId::Cursor,
+            enabled: false,
+            allow_inline: None,
+            confirm_token: None,
+        },
+    ));
+    assert_eq!(json_file(&fixture.cursor())["mcpServers"], json!({}));
+    undo_of(&fixture, &off);
+    assert_eq!(
+        json_file(&fixture.cursor())["mcpServers"],
+        json!({"Figma":{"command":"npx","args":["figma-mcp"]}})
+    );
+}
+
+/// The file only holds `${env:NAME}`, so a new key changes nothing in it;
+/// the AI tool still has to be restarted to read the new key.
+#[test]
+fn a_changed_key_asks_for_a_restart_where_the_file_stays_the_same() {
+    let fixture = Fixture::new("restart-key");
+    fixture.import();
+    done(&add(
+        &fixture,
+        keyed("brave", "BRAVE_API_KEY", Some("value-1")),
+        &[ClientId::Cursor],
+    ));
+    let before = sha(&fixture.cursor());
+    let outcome = fixture.write_op(set_key(&fixture, "brave", "BRAVE_API_KEY", "value-2"));
+    assert_eq!(sha(&fixture.cursor()), before);
+    let result = done(&outcome)
+        .1
+        .iter()
+        .find(|result| result.client_id == ClientId::Cursor)
+        .unwrap();
+    assert_eq!(result.status, "unchanged");
+    assert!(result.restart_hint);
+}
+
+/// Claude Desktop holds the key itself. Taking its edited entry keeps the
+/// key in the Windows variable for the other AI tools.
+#[test]
+fn taking_the_file_version_keeps_where_the_key_is_stored() {
+    let fixture = Fixture::new("take-file");
+    fixture.import();
+    let mut input = keyed("brave", "BRAVE_API_KEY", None);
+    input.secrets = Some(vec![env_secret(
+        "BRAVE_API_KEY",
+        Some("value-1"),
+        Some(vec![ClientId::ClaudeDesktop]),
+    )]);
+    done(&confirmed(&fixture, |token| {
+        add_servers(
+            &fixture.ctx,
+            McpAddRequest {
+                candidates: vec![McpAddCandidate {
+                    input: input.clone(),
+                    on_conflict: None,
+                }],
+                client_ids: vec![ClientId::ClaudeDesktop, ClientId::Cursor],
+                placement: None,
+                paste_handle: None,
+                confirm_token: token,
+            },
+        )
+    }));
+    edit_args(&fixture.desktop(), "brave");
+    let server_id = fixture.server_id("brave");
+    done(&confirmed(&fixture, |token| {
+        resolve_changed_outside(
+            &fixture.ctx,
+            McpResolveChangeRequest {
+                server_id: server_id.clone(),
+                client_id: ClientId::ClaudeDesktop,
+                take: "file".to_string(),
+                confirm_token: token,
+            },
+        )
+    }));
+    let cursor = json_file(&fixture.cursor())["mcpServers"]["brave"].clone();
+    assert_eq!(cursor["args"], json!(["edited-elsewhere"]));
+    assert_eq!(cursor["env"]["BRAVE_API_KEY"], "${env:BRAVE_API_KEY}");
+    let cell = fixture.cell("brave", ClientId::ClaudeDesktop);
+    assert_eq!((cell.state.as_str(), cell.out_of_date), ("on", false));
+}
+
+/// A key that an edit leaves out is gone from the library and the files.
+#[test]
+fn a_key_left_out_of_an_edit_is_removed() {
+    let fixture = Fixture::new("drop-key");
+    fixture.import();
+    done(&add(
+        &fixture,
+        keyed("brave", "BRAVE_API_KEY", Some("value-1")),
+        &[ClientId::Cursor],
+    ));
+    let mut input = stdio_input("brave", "npx", &["-y", "brave-mcp"]);
+    input.secrets = Some(Vec::new());
+    done(&fixture.write_op(update_server(
+        &fixture.ctx,
+        McpUpdateRequest {
+            server_id: fixture.server_id("brave"),
+            input,
+            expected_revision: 1,
+            confirm_token: None,
+        },
+    )));
+    assert!(!fs::read_to_string(fixture.cursor())
+        .unwrap()
+        .contains("BRAVE_API_KEY"));
+    assert_eq!(fixture.cell("brave", ClientId::Cursor).state, "on");
+}
+
+/// `claude mcp add …` would install the server again at every start.
+#[test]
+fn an_install_command_is_not_a_start_command() {
+    let fixture = Fixture::new("install-command");
+    fixture.import();
+    let request = |args: &[&str]| {
+        add_servers(
+            &fixture.ctx,
+            McpAddRequest {
+                candidates: vec![McpAddCandidate {
+                    input: stdio_input("docs", "claude", args),
+                    on_conflict: None,
+                }],
+                client_ids: vec![ClientId::Cursor],
+                placement: None,
+                paste_handle: None,
+                confirm_token: None,
+            },
+        )
+    };
+    assert!(request(&["mcp", "add", "docs", "--", "npx", "docs"]).is_err());
+    done(&request(&["mcp", "serve"]).unwrap());
+}
+
+/// A password inside a connection address is a key: stored protected and
+/// masked in a copy.
+#[test]
+fn a_password_in_a_connection_address_is_treated_as_a_key() {
+    let address = "postgresql://reader:hunter22@db.example.test/papers";
+    let fixture = Fixture::new("url-password");
+    fs::write(
+        fixture.cursor(),
+        json!({"mcpServers":{"db":{
+            "command":"npx",
+            "args":["postgres-mcp", address],
+            "env":{"DATABASE_URL":address,"DOCS":"https://example.test/docs"}
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    fixture.import();
+    let export = export_json(
+        &fixture.ctx,
+        McpExportRequest {
+            server_ids: None,
+            format: "mcp-servers".to_string(),
+        },
+    )
+    .unwrap();
+    assert!(!export.text.contains("hunter22"), "{}", export.text);
+    assert!(export.text.contains("https://example.test/docs"));
+    assert_eq!(export.masked_secret_count, 2);
+    assert_eq!(fixture.cell("db", ClientId::Cursor).state, "on");
+}
+
+/// An example path in a pasted config is pointed out, so the page can offer a
+/// field for the user's own folder.
+#[test]
+fn example_paths_in_a_paste_are_pointed_out() {
+    let fixture = Fixture::new("example-path");
+    let text = json!({"mcpServers":{"files":{
+        "command":"npx",
+        "args":["-y","server-filesystem","${workspaceFolder}","/path/to/notes"]
+    }}})
+    .to_string();
+    let result = parse_paste(&fixture.ctx, McpParsePasteRequest { text }).unwrap();
+    assert_eq!(result.candidates[0].path_args, [2, 3]);
+    assert_eq!(result.candidates[0].warnings, ["needs-folder-path"]);
 }

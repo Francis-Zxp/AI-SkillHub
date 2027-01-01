@@ -60,7 +60,7 @@ test("decorative canvases stop when hidden, unfocused, or outside the viewport",
   assert.match(field, /if \(!reduceMotion\) \{[\s\S]*?window\.addEventListener\("pointermove", onPointerMove/);
   assert.match(field, /Math\.sqrt\(1_700_000 \/ Math\.max\(1, width \* height\)\)/);
 
-  const showcase = app.slice(app.indexOf("function SkillShowcase"), app.indexOf("function UsageInsightPanel"));
+  const showcase = app.slice(app.indexOf("function SkillShowcase"), app.indexOf("function isLightTheme"));
   assert.match(showcase, /const canRender = \(\) => !disposed && pageVisible && intersecting/);
   assert.match(showcase, /reducedMotion \|\| !focused \? 0 : time/);
   assert.match(showcase, /runtime\.requestDraw\(\)/);
@@ -159,7 +159,7 @@ test("source metadata and tags save through one compact background mutation", ()
   assert.ok(mutation.includes("if (result.snapshot) applySnapshot(result.snapshot, true)"));
   assert.ok(mutation.includes("sources: current.sources.map"));
   // The drawer never flips the library switch here; that goes through the security review gate.
-  assert.ok(mutation.includes("enabled: source.enabled"));
+  assert.ok(!mutation.includes("enabled:"), "saving notes must never write the library switch");
   assert.doesNotMatch(mutation, /"set_source_metadata"|"set_source_tags"|setLoading\(true\)/);
   assert.equal((mutation.match(/await invoke</g) ?? []).length, 1);
   const editorStart = app.indexOf("function SettingsTab");
@@ -174,7 +174,7 @@ test("source metadata and tags save through one compact background mutation", ()
 
 test("startup never locks the window and reports a failed verify with an action", () => {
   // v3.3 (I-4): startup enqueues a verify job; only the initial SQLite load counts as busy.
-  assert.ok(app.includes("const mutationBusy = loading || indexRefreshing || popularityRefreshing || Boolean(operation) || importInFlight;"));
+  assert.ok(app.includes("const mutationBusy = loading || indexRefreshing || Boolean(operation) || importInFlight;"));
   assert.doesNotMatch(app, /initialDeliveryBusy/);
   assert.doesNotMatch(app, /const mutationBusy =[^\n]*!startupVerified/);
   assert.ok(app.includes("indexRefreshInFlightRef.current"));
@@ -197,12 +197,16 @@ test("usage audit recording never reloads the complete snapshot", () => {
   assert.doesNotMatch(recording, /LegacySnapshot|setSnapshot/);
 });
 
-test("popularity refresh merges only compact cards and stays single-flight", () => {
+test("star counts refresh quietly: compact, single-flight, no lock and no message", () => {
   const start = app.indexOf("async function refreshSourcePopularity");
   const end = app.indexOf("async function reanalyzeLibraryMetadata", start);
   const refresh = app.slice(start, end);
   assert.match(refresh, /popularityRefreshInFlightRef\.current/);
-  assert.match(refresh, /invoke<SourcePopularityRefreshResult>\("refresh_source_popularity"\)/);
+  assert.match(refresh, /invoke<\{ sourcePopularity: SourcePopularityCard\[\] \}>\("refresh_source_popularity"\)/);
   assert.match(refresh, /sourcePopularity: result\.sourcePopularity/);
   assert.doesNotMatch(refresh, /invoke<LegacySnapshot>|applySnapshot|loadSnapshot/);
+  // It follows an update run: a toast here would replace the result the user is reading.
+  assert.doesNotMatch(refresh, /toastMessage|showError/);
+  const blocked = app.slice(app.indexOf("function mutationBlockedBySync"), app.indexOf("function scheduleInitialUpdateCheck"));
+  assert.doesNotMatch(blocked, /popularity/i);
 });

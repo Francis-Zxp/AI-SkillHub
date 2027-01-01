@@ -5,7 +5,7 @@
 
 .sec-group { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
 .sec-group > header { display: grid; gap: 2px; padding-top: 6px; }
-.sec-group > header span { color: var(--text-soft); font-size: 12.5px; line-height: 1.5; }
+.sec-group > header span { color: var(--text-soft); font-size: calc(12.5px * var(--ui-text-scale, 1)); line-height: 1.5; }
 
 .sec-pack { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-soft); }
 .sec-pack > summary {
@@ -22,21 +22,21 @@
 .sec-pack > summary .ui-icon { flex: none; width: 12px; height: 12px; color: var(--text-soft); transition: transform 120ms ease; }
 .sec-pack[open] > summary .ui-icon { transform: rotate(90deg); }
 .sec-pack-name { flex: 0 1 auto; min-width: 0; overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-.sec-pack-count { flex: 1 1 auto; min-width: 0; overflow: hidden; color: var(--text-soft); font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
+.sec-pack-count { flex: 1 1 auto; min-width: 0; overflow: hidden; color: var(--text-soft); font-size: calc(12.5px * var(--ui-text-scale, 1)); text-overflow: ellipsis; white-space: nowrap; }
 .sec-pack > summary button { flex: none; }
 .sec-pack[open] { background: transparent; }
 
 .sec-findings { display: grid; gap: 0; margin: 0; padding: 0 10px 6px; list-style: none; }
 .sec-finding { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 8px; padding: 8px 0; border-top: 1px solid var(--border); }
-.sec-level { align-self: start; font-size: 12px; font-weight: 600; color: var(--text-soft); }
+.sec-level { align-self: start; font-size: calc(12px * var(--ui-text-scale, 1)); font-weight: 600; color: var(--text-soft); }
 .sec-level.is-high { color: var(--danger); }
 .sec-level.is-medium { color: var(--warning-text, var(--warning)); }
 .sec-finding-body { display: grid; gap: 3px; min-width: 0; }
-.sec-path, .sec-evidence { font-family: var(--ui-mono); font-size: 12px; overflow-wrap: anywhere; }
+.sec-path, .sec-evidence { font-family: var(--ui-mono); font-size: calc(12px * var(--ui-text-scale, 1)); overflow-wrap: anywhere; }
 .sec-path { color: var(--text); }
-.sec-reason { font-size: 13px; line-height: 1.5; }
+.sec-reason { font-size: calc(13px * var(--ui-text-scale, 1)); line-height: 1.5; }
 .sec-evidence { color: var(--text-soft); line-height: 1.5; }
-.sec-more { padding: 0 10px 8px; font-size: 12.5px; }
+.sec-more { padding: 0 10px 8px; font-size: calc(12.5px * var(--ui-text-scale, 1)); }
 .sec-error { color: var(--danger); }
 
 /* The one-pack dialog has no <details>: its list sits directly in the body. */

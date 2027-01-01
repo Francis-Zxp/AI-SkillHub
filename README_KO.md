@@ -18,7 +18,7 @@
 
 Skills, Prompts, MCP 설정이 GitHub 저장소와 로컬 폴더, 여러 AI 도구에 흩어져 있으면 찾기 어렵습니다. Windows용 데스크톱 앱 AI SkillHub로 로컬 라이브러리 한곳에서 자료를 검색하고 소스를 업데이트하며 도구별로 스킬을 동기화할 수 있습니다.
 
-[**최신 정식 버전 v3.3.0**](CHANGELOG.md) · 도구별 스킬 동기화, MCP 관리 표, 섬 날씨 추가 및 좁은 창 개선. [문제 제보](https://github.com/Francis-Zxp/AI-SkillHub/issues)
+[**최신 정식 버전 v3.4.0**](CHANGELOG.md) · AI 도구별 스킬 보기, 키워드로 스킬 찾기, 사용 횟수 확인, 중단된 업데이트 자동 복구. [문제 제보](https://github.com/Francis-Zxp/AI-SkillHub/issues)
 
 ## 네 가지 탐색 방법
 
@@ -95,7 +95,7 @@ AI SkillHub는 Claude Code, Codex, Antigravity 등 지원하는 도구를 감지
 화면 언어는 한국어, 중국어, 영어 중에서 선택할 수 있습니다. 테마, 글자 크기, 아이콘 크기, 애니메이션, 절전 모드도 조절할 수 있습니다.
 
 > [!NOTE]
-> [v3.3.0 설치 파일](docs/release-notes/v3.3.0.md)에는 Windows 게시자 서명이 없습니다. 앱에서 업데이트할 때는 Tauri 서명을 확인합니다.
+> [v3.4.0 설치 파일](docs/release-notes/v3.4.0.md)에는 Windows 게시자 서명이 없습니다. 앱에서 업데이트할 때는 Tauri 서명을 확인합니다.
 
 ## Skills, Prompts와 MCP
 

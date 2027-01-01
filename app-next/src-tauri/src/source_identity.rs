@@ -1,7 +1,7 @@
 //! Repository identity and non-destructive metadata reconciliation.
 //! Filesystem promotion/removal and restoration remain the caller's responsibility.
 
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
 /// Accept repository identities only, never URLs with credentials, query strings,
@@ -115,21 +115,28 @@ fn folder(connection: &Connection, id: &str) -> rusqlite::Result<Option<(String,
         .optional()
 }
 
-/// Merge source-level metadata in one SQLite transaction, leaving both source
-/// rows, every child Skill, and the filesystem intact. Requires no outer transaction.
+/// Merge source-level metadata all or nothing, leaving both source rows, every child Skill,
+/// and the filesystem intact.
 pub(crate) fn merge_source_metadata(
-    connection: &mut Connection,
+    connection: &Connection,
+    primary_id: &str,
+    duplicate_id: &str,
+) -> Result<SourceMergeReport, String> {
+    crate::source_governance::atomically(connection, || {
+        merge_rows(connection, primary_id, duplicate_id)
+    })
+}
+
+fn merge_rows(
+    transaction: &Connection,
     primary_id: &str,
     duplicate_id: &str,
 ) -> Result<SourceMergeReport, String> {
     if primary_id.is_empty() || duplicate_id.is_empty() || primary_id == duplicate_id {
         return Err("合并需要两个不同且非空的来源 ID。".into());
     }
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|error| format!("无法开始来源合并事务：{error}"))?;
-    let primary = read_source(&transaction, primary_id)?;
-    let duplicate = read_source(&transaction, duplicate_id)?;
+    let primary = read_source(transaction, primary_id)?;
+    let duplicate = read_source(transaction, duplicate_id)?;
     let identity = canonical_github_identity(&primary.url)
         .ok_or_else(|| "主来源没有可核验的 GitHub 仓库身份。".to_string())?;
     if canonical_github_identity(&duplicate.url).as_deref() != Some(identity.as_str()) {
@@ -160,7 +167,7 @@ pub(crate) fn merge_source_metadata(
         } else {
             format!("{}\n\n{entry}", note.trim_end())
         };
-        if merged.len() <= 2000 {
+        if merged.chars().count() <= 2000 {
             note = merged;
             report.note_appended = true;
         } else {
@@ -205,8 +212,8 @@ pub(crate) fn merge_source_metadata(
             [primary_id],
         )
         .map_err(|error| format!("无法刷新合并标签：{error}"))?;
-    let primary_folder = folder(&transaction, primary_id).map_err(|error| error.to_string())?;
-    let duplicate_folder = folder(&transaction, duplicate_id).map_err(|error| error.to_string())?;
+    let primary_folder = folder(transaction, primary_id).map_err(|error| error.to_string())?;
+    let duplicate_folder = folder(transaction, duplicate_id).map_err(|error| error.to_string())?;
     report.primary_folder_name = primary_folder.as_ref().map(|(_, name)| name.clone());
     match (&primary_folder, &duplicate_folder) {
         (None, Some((folder_id, name))) => {
@@ -236,9 +243,6 @@ pub(crate) fn merge_source_metadata(
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| error.to_string())?;
     }
-    transaction
-        .commit()
-        .map_err(|error| format!("来源合并提交失败：{error}"))?;
     Ok(report)
 }
 
@@ -392,8 +396,8 @@ mod tests {
 
     #[test]
     fn merge_preserves_primary_and_duplicate_state_and_is_idempotent() {
-        let mut connection = fixture();
-        let report = merge_source_metadata(&mut connection, "primary", "duplicate").unwrap();
+        let connection = fixture();
+        let report = merge_source_metadata(&connection, "primary", "duplicate").unwrap();
         assert!(report.note_appended && report.inherited_rating);
         assert_eq!(report.additional_folder_name.as_deref(), Some("Research"));
         assert_eq!(report.duplicate_skill_override_ids, ["child"]);
@@ -437,21 +441,21 @@ mod tests {
                 .unwrap(),
             3
         );
-        let again = merge_source_metadata(&mut connection, "primary", "duplicate").unwrap();
+        let again = merge_source_metadata(&connection, "primary", "duplicate").unwrap();
         assert!(!again.note_appended && !again.inherited_rating);
         assert_eq!(again.added_tags + again.added_tag_overrides, 0);
     }
 
     #[test]
     fn mismatched_repo_and_midway_failure_leave_original_metadata() {
-        let mut connection = fixture();
+        let connection = fixture();
         connection
             .execute(
                 "UPDATE sources SET url='other/paperspine' WHERE id='duplicate'",
                 [],
             )
             .unwrap();
-        assert!(merge_source_metadata(&mut connection, "primary", "duplicate").is_err());
+        assert!(merge_source_metadata(&connection, "primary", "duplicate").is_err());
         connection
             .execute(
                 "UPDATE sources SET url='wubing2023/paperspine' WHERE id='duplicate'",
@@ -459,14 +463,14 @@ mod tests {
             )
             .unwrap();
         connection.execute_batch("CREATE TRIGGER fail_tags BEFORE INSERT ON source_tags WHEN NEW.source_id='primary' BEGIN SELECT RAISE(ABORT,'injected failure'); END;").unwrap();
-        assert!(merge_source_metadata(&mut connection, "primary", "duplicate").is_err());
+        assert!(merge_source_metadata(&connection, "primary", "duplicate").is_err());
         assert_eq!(read_source(&connection, "primary").unwrap().note, "My note");
         assert_eq!(read_source(&connection, "primary").unwrap().rating, 0);
     }
 
     #[test]
     fn missing_primary_folder_inherits_duplicate_and_long_notes_are_reported() {
-        let mut connection = fixture();
+        let connection = fixture();
         connection
             .execute(
                 "DELETE FROM source_folder_memberships WHERE source_id='primary'",
@@ -479,7 +483,7 @@ mod tests {
                 ["x".repeat(1990)],
             )
             .unwrap();
-        let report = merge_source_metadata(&mut connection, "primary", "duplicate").unwrap();
+        let report = merge_source_metadata(&connection, "primary", "duplicate").unwrap();
         assert!(report.inherited_folder);
         assert_eq!(report.primary_folder_name.as_deref(), Some("Research"));
         assert_eq!(

@@ -1,12 +1,13 @@
 // v3.3 app shell pieces (skills contract §6.1): sidebar with AI 工具 sub-items, the sync
 // indicator and its 问题 popover, the single error banner, global search results and
 // the small monogram used for every AI tool. Pure presentation; App owns the state.
-import { type CSSProperties, useEffect, useRef, useState } from "react";
+import { type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, useEffect, useRef, useState } from "react";
 import { Icon, type IconName } from "../icons";
 import { t } from "../i18n";
 import { type SyncIndicator } from "../deliveryView";
 import { skillHubErrorText } from "../skillErrors";
 import { problemText } from "../agentText";
+import { skillSummary } from "../appShared";
 import type { DeliveryProblem, ErrorAction, NavKey, SkillAgent, SkillCard, SkillHubError } from "../types";
 
 /* ---------- AI tool monogram ---------- */
@@ -135,15 +136,25 @@ function useElapsedSeconds(since: string): number {
 export function ProblemsPopover({
   problems,
   agents,
+  attention,
+  total,
+  busy,
   onAction,
   onClose,
+  onOpenAttention,
   onRemoveEntry,
   unitName
 }: {
   problems: DeliveryProblem[];
   agents: SkillAgent[];
+  /** Packs with something to settle that is not in `problems`: a safety check to look at, an incomplete SKILL.md. */
+  attention: number;
+  /** Packs and tools with a problem; a pack that fails in two tools has two rows below. */
+  total: number;
+  busy: boolean;
   onAction: (action: ErrorAction, problem: DeliveryProblem) => void;
   onClose: () => void;
+  onOpenAttention: () => void;
   /** Leftover entry of a tool that is gone (the backend sends no action for it): remove it. */
   onRemoveEntry: (problem: DeliveryProblem) => void;
   /** Library name of a unit id, for problems that mention a skill pack. */
@@ -172,10 +183,17 @@ export function ProblemsPopover({
     <div className="problems-popover" data-testid="problems-popover" ref={ref} role="dialog" aria-label={t("v33.problemsTitle")} tabIndex={-1}>
       <header>
         <strong>{t("v33.problemsTitle")}</strong>
-        <span>{problems.length > 0 ? t("v33.problemsCount", { n: problems.length }) : t("v33.problemsNone")}</span>
+        <span>{busy ? t("v34.syncUnfinished") : total > 0 ? t("v33.problemsCount", { n: total }) : t("v33.problemsNone")}</span>
       </header>
-      {problems.length > 0 && (
+      {problems.length + attention > 0 && (
         <ul>
+          {attention > 0 && (
+            <li data-testid="problem-attention">
+              <Icon name="shield" />
+              <p>{t("v34.attention", { n: attention })}</p>
+              <button className="ghost-action small" onClick={onOpenAttention} type="button">{t("v34.attentionOpen")}</button>
+            </li>
+          )}
           {problems.map(problem => (
             <li key={problem.id} data-testid={`problem-${problem.id}`}>
               {problem.agentId && <AgentGlyph agentId={problem.agentId} name={agentName(problem.agentId)} size="sm" />}
@@ -246,27 +264,51 @@ export function ErrorBanner({
 
 /* ---------- Global search results (§6.1) ---------- */
 
-export type SearchPackResult = { key: string; name: string; meta: string; kind: "pack" | "prompt" | "standalone" | "empty" };
+export type SearchPackResult = { key: string; name: string; description: string; meta: string };
 export type SearchSkillResult = { key: string; skill: SkillCard; meta: string };
 
 export function GlobalSearchResults({
+  packCount,
   packs,
+  skillCount,
   skills,
   query,
   onOpen,
   onCopySkill,
-  onClear
+  onClear,
+  onLeave
 }: {
+  packCount: number;
   packs: SearchPackResult[];
+  skillCount: number;
   skills: SearchSkillResult[];
   query: string;
-  onOpen: (key: string) => void;
+  onOpen: (key: string, skill?: SkillCard) => void;
   onCopySkill: (skill: SkillCard) => void;
   onClear: () => void;
+  /** Back to the search field. */
+  onLeave: () => void;
 }) {
-  const total = packs.length + skills.length;
+  const total = packCount + skillCount;
+  const shownOf = (shown: number, all: number) => (shown < all ? t("v34.searchShown", { shown, n: all }) : all);
+
+  function moveFocus(event: ReactKeyboardEvent<HTMLElement>) {
+    if (event.key === "Escape") {
+      event.stopPropagation();
+      onClear();
+      onLeave();
+      return;
+    }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    event.preventDefault();
+    const results = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[data-testid="search-result"]'));
+    const next = results.indexOf(document.activeElement as HTMLElement) + (event.key === "ArrowDown" ? 1 : -1);
+    if (next < 0) onLeave();
+    else results[Math.min(next, results.length - 1)]?.focus();
+  }
+
   return (
-    <section className="global-search-results" data-testid="global-search-results" role="region" aria-label={t("v33.searchResults")}>
+    <section className="global-search-results" data-testid="global-search-results" onKeyDown={moveFocus} role="region" aria-label={t("v33.searchResults")}>
       <div className="global-search-head">
         <strong>{t("v33.searchCount", { n: total, query: query.trim() })}</strong>
         <button className="ghost-action small" onClick={onClear} type="button">{t("search.clear")}</button>
@@ -277,25 +319,27 @@ export function GlobalSearchResults({
         <div className="global-search-columns">
           {packs.length > 0 && (
             <div>
-              <span className="search-column-title">{t("v33.searchPacks")} <em>{packs.length}</em></span>
+              <span className="search-column-title">{t("v33.searchPacks")} <em>{shownOf(packs.length, packCount)}</em></span>
               {packs.map(pack => (
                 <button className="search-result-item" data-testid="search-result" key={pack.key} onClick={() => onOpen(pack.key)} type="button">
                   <strong>{pack.name}</strong>
-                  <span>{pack.meta}</span>
+                  <span>{pack.description}</span>
+                  <small>{pack.meta}</small>
                 </button>
               ))}
             </div>
           )}
           {skills.length > 0 && (
             <div>
-              <span className="search-column-title">{t("v33.searchSkills")} <em>{skills.length}</em></span>
+              <span className="search-column-title">{t("v33.searchSkills")} <em>{shownOf(skills.length, skillCount)}</em></span>
               {skills.map(item => (
-                <div className="search-result-item search-result-skill" key={`${item.key}:${item.skill.folderName}`}>
-                  <button className="search-result-main" data-testid="search-result" onClick={() => onOpen(item.key)} type="button">
+                <div className="search-result-skill" key={`${item.key}:${item.skill.folderName}`}>
+                  <button className="search-result-item" data-testid="search-result" onClick={() => onOpen(item.key, item.skill)} type="button">
                     <strong>{item.skill.name}</strong>
-                    <span>{item.meta}</span>
+                    <span>{skillSummary(item.skill)}</span>
+                    <small>{item.meta}</small>
                   </button>
-                  <button className="search-result-copy" onClick={() => onCopySkill(item.skill)} title={t("search.copy")} type="button">
+                  <button className="search-result-copy" onClick={() => onCopySkill(item.skill)} title={t("v33.copyInvocation")} aria-label={t("v33.copyInvocationOf", { name: item.skill.name })} type="button">
                     <Icon name="copy" />
                   </button>
                 </div>

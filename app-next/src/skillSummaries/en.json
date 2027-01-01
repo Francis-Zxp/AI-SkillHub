@@ -1,0 +1,266 @@
+{
+ "academic-figure-generator--ligphidonk": {
+  "": "Turn paper content into AI image prompts for architecture diagrams, flowcharts and more",
+  "Academic Figure Prompt": "Write detailed AI image prompts for framework diagrams, flowcharts and comparison figures",
+  "Academic Figure Prompt — Modern ML Airy Style": "Write AI image prompts for airy, pastel, white-background figures in modern ML paper style"
+ },
+ "academic-research-skills--imbad0202": {
+  "": "Research, write, peer-review and revise academic papers, and screen studies for reviews",
+  "academic-paper": "Write and revise academic papers: outlines, abstracts, citation checks and reviewer replies",
+  "academic-paper-reviewer": "Simulate a five-person panel that reviews a paper from several angles and checks revisions",
+  "deep-research": "Research any topic rigorously, from literature reviews and fact-checks to systematic reviews"
+ },
+ "academic-research-skills-codex--imbad0202": {
+  "academic-research-suite": "Do literature reviews, meta-analysis, drafting, revision, citation checks and review in Codex"
+ },
+ "anti-defensive-writing-skill--adkid-zephyr": {
+  "anti-defensive-writing": "Keep papers focused on their main strength, not on volunteered weaknesses (Chinese version)"
+ },
+ "auto-claude-code-research-in-sleep--wanshuiyin": {
+  "auto-paper-improvement-loop": "Improve a drafted paper over two automatic rounds of GPT review, fixes and recompiling",
+  "claims-drafting": "Draft the patent claims that define the scope of protection for an invention",
+  "embodiment-description": "Write detailed patent embodiments that explain how to put an invention into practice",
+  "experiment-audit": "Audit experiments for fake ground truth, score fraud and phantom results before making claims",
+  "experiment-bridge": "Turn an experiment plan into code, run it on GPUs and collect the first results",
+  "figure-spec": "Draw precise, editable SVG architecture and workflow diagrams from a structured spec",
+  "grant-proposal": "Draft a grant proposal from ideas and literature for NSFC, NSF, KAKENHI, ERC and others",
+  "idea-discovery": "Go from a broad research direction to ideas that are validated and tried in pilot runs",
+  "idea-discovery-robot": "Find robotics and embodied AI ideas grounded in benchmarks and testable in simulation first",
+  "integrity-forensics": "Check a paper for integrity problems, list the evidence and give a block or warn verdict",
+  "interview-cheatsheet": "Write a Chinese interview prep guide on an ML or LLM topic with formulas, code and questions",
+  "meta-optimize": "Study this pack's usage logs and propose improvements to its skills, prompts and defaults",
+  "paper-claim-audit": "Check every number, comparison and scope claim in a paper against the raw result files",
+  "paper-illustration": "Draw paper architecture and method figures with Gemini, checked and refined by Claude",
+  "paper-slides": "Turn a finished paper into conference slides (PDF and editable PPTX) with a talk script",
+  "paper-talk": "Build a full conference talk from a paper: slides, page polish, claim and citation checks",
+  "paper-writing": "Take a narrative research report all the way to a polished, submission-ready paper PDF",
+  "patent-novelty-check": "Judge whether an invention is new and non-obvious enough to patent, given the prior art",
+  "patent-pipeline": "Draft a full patent application from an invention description for China, the US or Europe",
+  "prior-art-search": "Search patent databases and academic papers for prior art related to an invention",
+  "proof-writer": "Write rigorous proofs for ML theory, fill in missing steps or judge if a claim can be proved",
+  "qzcli": "Submit, list and stop GPU compute jobs on the Qizhi platform with the qzcli command",
+  "research-implement-feature": "Build a running prototype from a plain request, then add features and log every assumption",
+  "research-refine": "Refine a vague research idea into a focused, buildable method plan through repeated GPT review",
+  "slides-polish": "Check talk slides page by page with Codex and fix small fonts, text overflow and layout drift",
+  "specification-writing": "Write the full patent specification from the claims and the invention disclosure",
+  "wiki-enrich": "Fill in the empty sections left on paper pages in the research-wiki knowledge base"
+ },
+ "autoresearch--karpathy": {
+  "prompt-autoresearch": "Run repeated language-model training experiments on one GPU, only when called by name"
+ },
+ "awesome-ai-research-writing--leey21": {
+  "prompt-awesome-ai-research-writing": "Run one of 17 ready-made paper prompts, such as translation or polishing, only when named"
+ },
+ "awesome-design-md--voltagent": {
+  "prompt-awesome-design-md": "Load design style notes for 134 sites such as Airbnb and Airtable, only when you name one"
+ },
+ "cell--yrui-cmd": {
+  "": "Take a paper from topic, plan and review through figures, editing, mock review and submission",
+  "cell": "Pick the best Cell skill for a research task and run it when you are unsure which to use",
+  "cell-brainstorm": "Propose five distinct research topics with novelty checks, feasibility and a short written case",
+  "cell-cns-figure": "Turn text or a research figure into editable SVG, PPT or Illustrator art for 20 or 45 credits",
+  "cell-data-figure": "Recreate a published data figure in code, confirm it matches, then swap in your own data",
+  "cell-manuscript-editing": "Polish an existing Chinese or English paper: fix logic, trim AI-sounding prose, keep meaning",
+  "cell-paper-translation": "Translate English paper PDFs into Simplified Chinese image PDFs that keep the original layout",
+  "cell-plan": "Read 20 benchmark papers in full, then lay out your project's tasks, order and timeline",
+  "cell-review": "Write a full literature review to top-journal standards as a Word file with verified sources",
+  "cell-reviewer": "Act as a reviewer on an existing paper: list major and minor issues with the smallest fixes",
+  "cell-reviewer-response": "Answer reviewer comments in two Word drafts: flag extra work first, then reply point by point",
+  "cell-submission": "Package a finished paper for a target journal: formatting, cover letter and declarations",
+  "cell-visualization-code": "Write, refactor or audit Python and MATLAB plotting code to fit journal layout and size",
+  "cell_ppt": "Plan a full deck from your topic and files, confirm the quote, upload, then download the PPT",
+  "cell_reanalyse": "Apply one paper's methods to your own data: check them line by line, run the analysis, write up",
+  "cell_sci_magic": "Compare submission dates with a Chinese birth-chart reading, for fun only, not a prediction",
+  "cell_su8": "Rebuild a figure as editable art with stronger watermark removal when cell_su7 falls short"
+ },
+ "cell_cns_figure--yrui-cmd": {
+  "": "Convert research figures into editable vector or PowerPoint files, spending credits per run",
+  "cell_cns_figure": "Convert a research figure to editable SVG, PowerPoint or Illustrator for 20 or 45 credits"
+ },
+ "cell_no_ai--yrui-cmd": {
+  "": "Remove AI watermarks from images, or open OpenAI's official page to check an image yourself",
+  "cell_no_ai": "Remove AI watermarks from PNG/JPG via Xiaomiao's API (1 credit), or open OpenAI's check page"
+ },
+ "cell_su7--yrui-cmd": {
+  "cell_no_ai": "Open OpenAI's verification page to check images, or remove AI watermarks via Xiaomiao's API"
+ },
+ "claude-scholar--galaxy-dawn": {
+  "": "Support CS and AI researchers with literature notes, coding, experiment analysis and papers",
+  "nature-response": "Draft, check or revise point-by-point replies to reviewers for Nature-family journals",
+  "results-report": "Write up already analyzed experiments as a structured report that supports decisions"
+ },
+ "codex-plugin-repair-windows-skill--chrichuang218": {
+  "": "Fix Codex Desktop on Windows when its bundled plugins vanish or break after an app update",
+  "codex-plugin-repair-windows-skill": "Repair the Chrome and Computer Use plugins that break in Codex on Windows after an update"
+ },
+ "garden-skills--conardli": {
+  "": "Make web pages, figures, motion videos and sound, and search your local knowledge folders",
+  "beautiful-article": "Turn a URL, PDF, DOCX or notes into a designed single-file web article you can open offline",
+  "figure-studio": "Draw architecture, flow and method diagrams as interactive HTML, print art or editable PPTX",
+  "gpt-image-2": "Generate or edit images with GPT Image 2 using 80+ templates for posters, UI, comics and more",
+  "kb-retriever": "Answer questions by searching a local knowledge folder, including PDF and Excel files",
+  "motion-showreel": "Make graphic, text and UI animation videos with code, add music or voice-over, export MP4",
+  "sound-studio": "Create or find sound effects and short music, mix them and set loudness for each platform",
+  "web-video-presentation": "Turn an article or script into a click-through web presentation that looks like a video"
+ },
+ "gimi-illustration-skill--gimi-xiaomi": {
+  "gimi-illustration": "Illustrate Chinese articles in several styles, or register your own character to reuse"
+ },
+ "guizang-ppt-skill--op7418": {
+  "": "Make web presentations that flip sideways, in an e-magazine or Swiss design style",
+  "guizang-ppt-skill": "Build a one-file HTML slide deck that flips sideways, with presenter view and speaker notes"
+ },
+ "huashu-design--alchaincyf": {
+  "": "Create prototypes, landing pages, editable slides, animations and infographics",
+  "huashu-design": "Make prototypes, pages, slides and animations, starting with three drafts to choose from"
+ },
+ "humanizer-zh--op7418": {
+  "": "Edit existing Chinese writing so it reads naturally, without empty or formulaic phrases",
+  "humanizer-zh": "Cut filler, repetition and stock phrases from Chinese text while keeping facts and voice"
+ },
+ "ian-xiaohei-illustrations--helloianneo": {
+  "": "Draw Ian-style hand-drawn illustrations of Xiaohei for Chinese articles, blogs and docs",
+  "ian-xiaohei-illustrations": "Turn an article's ideas, steps or metaphors into white-background sketches with Xiaohei"
+ },
+ "lieflat-charts--larashero3-dotcom": {
+  "": "Turn data into HTML charts, slide decks or full-page reports from ready-made templates",
+  "lieflat-charts": "Build HTML charts, slides or full-page reports from templates, with colors chosen to fit"
+ },
+ "lieflat-less-ai-tone--larashero3-dotcom": {
+  "": "Find AI-sounding wording in finished Chinese text, report it first, then fix it with your OK",
+  "lieflat-less-ai-tone": "List AI-sounding lines in a finished Chinese draft, rewrite once you approve, then recheck"
+ },
+ "light-skills--light0305": {
+  "": "Carry a research project from literature and ideas through experiments, papers, and figures",
+  "light-analysis": "Analyze existing experiment results, explain errors and ablations, and decide the next step",
+  "light-chart": "Draw, refine, and check scientific data charts in Python or R from real data",
+  "light-design": "Turn a research idea into a runnable experiment plan with controls, sample size, and budget",
+  "light-diagram": "Manage a paper diagram from concept to AI image to an editable Illustrator, PPT, or Visio file",
+  "light-diagram-prompt": "Write AI image prompts for method, mechanism, and workflow diagrams from a paper",
+  "light-experiment": "Run planned computational experiments, keep logs and raw outputs, and diagnose failures",
+  "light-idea": "Propose paper ideas from prior literature, test their novelty, and rank them",
+  "light-illustrator-diagram": "Rebuild a reference research diagram as editable vector art in Adobe Illustrator",
+  "light-journal-select": "Shortlist and verify journals to submit to, based on your results, abstract, or manuscript",
+  "light-leader": "Coordinate a multi-stage research project and hand each stage to the right skill",
+  "light-memory": "Save research decisions and failed attempts in a Memory folder so later chats can resume",
+  "light-patent": "Draft and revise Chinese patent documents from papers or lab records, with prior-art checks",
+  "light-powerpoint-diagram": "Rebuild a reference research diagram in PowerPoint with editable shapes and text",
+  "light-review": "Review a near-final paper before submission, checking claims, evidence, and numbers",
+  "light-software-copyright": "Prepare Chinese software copyright filing materials, such as the manual and source-code deposit",
+  "light-visio-diagram": "Rebuild a reference research diagram as an editable Visio file and check lines and text",
+  "light-write": "Draft, polish, translate, or shorten a paper from the author's own evidence, without figures",
+  "literature-search": "Find and closely read papers, check citations, and keep a source-linked literature library"
+ },
+ "literature-mind--meishiwhy": {
+  "": "Turn your Zotero papers into a searchable knowledge base for Q&A, evidence and review drafts",
+  "litmind-analyzer": "Extract a paper's question, methods, statistics and findings from full text as structured data",
+  "litmind-chat": "Ask your paper knowledge base questions in plain language and get answers with sources",
+  "litmind-discussion": "Draft a cited Discussion section from your results and the evidence in your knowledge base",
+  "litmind-evidence": "Find papers for, against or neutral on a claim, and rate how strong the evidence is",
+  "litmind-knowledge": "Store, update and search knowledge extracted from papers, by keyword or by meaning",
+  "litmind-parser": "Extract a paper's text from PDF, strip headers and page numbers, and split it by section",
+  "litmind-review": "Draft a literature review on a topic from your knowledge base: consensus, disputes and gaps",
+  "litmind-zotero": "Export all items and standalone PDFs from your local Zotero library in one common format"
+ },
+ "mineru-ecosystem--opendatalab": {
+  "MinerU Document Extractor": "Convert PDFs, scans, Office files and web pages to Markdown, keeping tables and formulas"
+ },
+ "nature-paper-skills--boom5426": {
+  "": "Turn research drafts into well-argued journal papers, plus figures, citations and rebuttals",
+  "anti-defensive-writing": "Cut defensive, self-critical and progress-report wording from a paper, keeping its facts",
+  "nature-figure": "Draw, revise and check paper figures in Python or R to Nature-family journal standards",
+  "nature-paper-workflow": "Revise a whole paper or one section, check it before submission, and answer reviewers",
+  "paper-reviewer": "Write a referee report, list every reviewer request, and check that replies answer each one",
+  "paper-workflow": "Work out what a draft needs, then choose the right writing or checking steps for it",
+  "stats-reporting-audit": "Check and rewrite a paper's statistics: p values, confidence intervals, sample size, replicates"
+ },
+ "nature-skills--yuan1z0825": {
+  "nature-academic-search": "Search literature across sources, verify citations, and audit who has cited a paper",
+  "nature-citation": "Find and verify Nature, Science and Cell family papers that support each manuscript claim",
+  "nature-data": "Draft or check data and code availability statements and plan where to deposit the data",
+  "nature-experiment-log": "Turn photos, voice notes and text into standardized experiment logs in Markdown",
+  "nature-figure": "Create, revise and check manuscript figures in Python or R, or generate mechanism schematics",
+  "nature-gds-figure": "Turn GDS device layouts into editable 3D models, exploded views and fabrication figures",
+  "nature-image2ppt": "Rebuild slide screenshots, scanned PDFs or image-only decks as object-editable PowerPoint",
+  "nature-paper-card": "Make a structured reading card for one paper: methods, evidence, limits and research ideas",
+  "nature-paper-to-patent": "Turn papers or inventor materials into Chinese invention patent drafts and disclosures",
+  "nature-paper-trans": "Translate English paper PDFs page by page into Chinese image PDFs, keeping the layout",
+  "nature-paper-xray": "Explain one paper in depth: why it was designed so, how formulas work, how far evidence goes",
+  "nature-paper2ppt": "Turn a paper or reading notes into Chinese academic slides with figures and speaker notes",
+  "nature-paper2word": "Export a Markdown manuscript to Word that meets journal or university formatting rules",
+  "nature-polishing": "Polish, translate or tighten existing academic text without changing facts or terms",
+  "nature-reader": "Build a Chinese-English side-by-side reader of a paper with aligned figures and equations",
+  "nature-ref-verifier": "Cross-check the authors, year, volume and pages of every reference and flag errors",
+  "nature-response": "Draft point-by-point replies to reviewers, plus revision letters and marked-up manuscripts",
+  "nature-reviewer": "Run a mock peer review that lists a manuscript's major and minor problems",
+  "nature-rockmech": "Diagnose and rework papers for English rock mechanics and mining journals, not for Nature",
+  "nature-social-science": "Find topics, map literature, test feasibility and sharpen arguments in social science",
+  "nature-statistics": "Check and improve how a paper reports experimental units, replicates, uncertainty and tests",
+  "nature-writing": "Draft paper sections, rebuild arguments and prepare first-submission files from your evidence",
+  "researchwrite": "Write, revise and check research plans, thesis proposals and project applications"
+ },
+ "oil-ui--oil-oil": {
+  "": "Design websites and apps with AI coding tools: user flows, interfaces, and motion",
+  "oil-motion-effect": "Build and tune web and app motion, such as button feedback and page transitions",
+  "oil-ui": "Design, refine, and review website and app screens, comparing three directions on request",
+  "oil-ux": "Plan or simplify the user flow before UI work, including errors and interruptions"
+ },
+ "orange-line-illustration--orange2ai": {
+  "orange-line-illustration": "Draw minimalist black-line art with one orange accent for articles, covers, and HTML slides"
+ },
+ "origin-sci-pipeline-skills--jakiewbe": {
+  "origin-sci-pipeline": "Plot CSV or Excel data in OriginPro as editable figures and export them for papers or slides"
+ },
+ "paper-craft-skills--zsyggg": {
+  "": "Turn academic papers into visual method explainers, slide decks or in-depth articles",
+  "paper-analyzer": "Turn a paper into a long web article with formulas, diagrams and a look at its code",
+  "paper-comic": "Explain a paper's method in pictures, after you confirm the number, language and style",
+  "paper-deck": "Turn a paper or article into slides, each page an AI-generated image, saved as PPTX or PDF"
+ },
+ "paper-skill--clin-c": {
+  "paper-skill": "Read, write and translate papers, check citations, pick journals, answer reviewers and submit"
+ },
+ "paperspine--wubing2023": {
+  "": "Turn a research question, data or a draft into an editable paper with checkable evidence",
+  "paperFig": "Build or adapt paper figures from references or code, tracing each to its source and data"
+ },
+ "planning-with-files--othmanadi": {
+  "planning-with-files-zh": "Save plans, findings and progress of multi-step tasks to files, in Simplified Chinese",
+  "planning-with-files-zht": "Save plans, findings and progress of multi-step tasks to files, in Traditional Chinese"
+ },
+ "qinyan-academic-skills--leonchaox": {
+  "": "Query research databases, analyze data, and write, polish, review and plot Nature-style papers",
+  "nsfc-proposal": "Write NSFC (China) young-scientist grant proposals, Classes A, B and C, to the 2026 rules",
+  "nssfc-proposal": "Write annual NSSFC (China social science fund) proposals using the official 2025 template",
+  "qinyan-citation": "Find papers via Qinyan and format references in GB/T 7714, IEEE, APA, MLA and other styles",
+  "qinyan-nature-figures": "Plot data as single or multi-panel figures for Nature-level journals, with captions",
+  "qinyan-nature-polishing": "Translate Chinese papers or polish English for Nature-level journals, keeping the meaning",
+  "qinyan-nature-review": "Simulate peer review before a Nature-level submission, rating each issue with evidence",
+  "qinyan-nature-statistics": "Plan and check statistics for Nature-level papers and rewrite the statistical text",
+  "qinyan-nature-writing": "Draft or restructure Nature-level manuscripts from verified results, figures and notes",
+  "qinyan-paper-analysis": "Analyze one paper via Qinyan to extract its aims, methods, main findings and limitations",
+  "qinyan-paper-polish": "Polish Chinese or English papers, theses and reports when no specific journal is targeted",
+  "qinyan-paper-search": "Search Google Scholar, Wanfang, PubMed or arXiv, chosen by language and field",
+  "qinyan-topic-analysis": "Suggest research topics from literature searches, with their value, challenges and key papers",
+  "research-proposal": "Write a research proposal for a PhD application, in English or Chinese"
+ },
+ "research-figure-studio--mengyangnb": {
+  "": "Design overview, architecture and mechanism figures from a paper, then edit them part by part",
+  "research-figure-studio": "Draft three figure layouts from a paper, pick the best and let AI edit any part you select"
+ },
+ "scipilot-figure-skill--haojae": {
+  "": "Profile your data, recommend the right chart type, and draw journal-quality data figures",
+  "scipilot-figure-skill": "Advise on chart choice, catch common plotting mistakes, then draw paper figures in Python"
+ },
+ "skill--muye1112": {
+  "": "Search papers, find ideas, take reading notes, write papers and self-review before submitting",
+  "deep-read-zotero": "Critically read papers and batch-save notes with full translation and glossary into Zotero",
+  "litreview": "Turn a Chinese question into English searches and a review draft with verified citations"
+ },
+ "taste-skill--leonxlnx": {
+  "": "Have coding agents design and build distinctive websites, portfolios and dashboards"
+ },
+ "ui-ux-pro-max-skill--nextlevelbuilder": {
+  "": "Design web, mobile and desktop interfaces, plus brands, logos, banners and HTML slides"
+ }
+}

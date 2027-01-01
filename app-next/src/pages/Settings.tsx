@@ -29,7 +29,6 @@ import {
   formatFileSize,
   copyTextToClipboard
 } from "../appShared";
-import { normalizeSkillHubError } from "../skillErrors";
 import { DeferredSurface, SegmentedToggle, Spinner, ToggleSwitch } from "../components/ui";
 import "./settings.css";
 
@@ -203,6 +202,8 @@ export function Settings({
     return () => { cancelled = true; };
   }, []);
 
+  const gitResultText = (status: string) => t(status.endsWith("installed") ? "set.gitDone" : status === "restart-required" ? "set.gitRestart" : "set.gitFailed");
+
   async function installGitRuntime() {
     setGitInstallBusy(true);
     try {
@@ -210,7 +211,7 @@ export function Settings({
       setGitInstallResult(result);
       setGitRuntime(result.runtime);
       showUiToast(
-        result.summary,
+        gitResultText(result.status),
         result.status === "installed" || result.status === "already-installed"
           ? "ok"
           : result.status === "restart-required"
@@ -253,7 +254,7 @@ export function Settings({
       setCleanupCandidates(current => current.filter(item => item.id !== candidate.id));
       showUiToast(t("set.cleanupDone", { path: operation.backupPath }), "ok");
     } catch (error) {
-      showUiToast(t("set.cleanupFailed", { message: normalizeSkillHubError(error).message }), "error");
+      showUiToast(t("set.cleanupFailed", { message: messageFromError(error) }), "error");
     } finally {
       setCleanupBusyId("");
     }
@@ -458,7 +459,7 @@ export function Settings({
                 {t("set.gitOpenDownloadPage")}
               </button>
             </div>
-            {gitInstallResult && <p className="git-runtime-result">{gitInstallResult.summary}</p>}
+            {gitInstallResult && <p className="git-runtime-result">{gitResultText(gitInstallResult.status)}</p>}
           </div>
         )}
         {gitRuntime?.available && (

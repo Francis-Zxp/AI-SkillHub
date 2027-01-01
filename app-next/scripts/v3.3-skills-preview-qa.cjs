@@ -293,8 +293,7 @@ async function probe(page, text) {
     await openLibrary(page);
     const header = await page.getAttribute('[data-testid="library-count"]', "data-count");
     const chip = await page.getAttribute('[data-testid="folder-chip-all"]', "data-count");
-    const tape = (await page.textContent('[data-testid="tape-skill-count"]')).replace(/\D/g, "");
-    expect(home === header && header === chip && chip === tape, `counts home=${home} header=${header} chip=${chip} tape=${tape}`);
+    expect(home === header && header === chip, `counts home=${home} header=${header} chip=${chip}`);
     await page.click('[data-testid="nav-dashboard"]');
     await page.waitForTimeout(800);
     const islands = await page.evaluate(() => {

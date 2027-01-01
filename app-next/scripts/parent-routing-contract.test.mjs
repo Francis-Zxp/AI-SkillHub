@@ -56,7 +56,7 @@ test("primary library row omits maintenance-only evidence and revision hashes", 
   assert.doesNotMatch(app, /source-quality-panel/);
   // The parent rating stays on the row (DECISIONS.md:1097); health shows only as a problem badge.
   assert.match(row, /<StarRating compact label=\{t\("v33\.rating"\)\} onChange=\{onRate\}/);
-  assert.match(row, /state\.problem && <span className="chip chip-problem">/);
+  assert.match(row, /problem !== "review" && <span className="chip chip-problem">/);
   assert.match(app, /onSetSourceRating\(item\.row\.source, rating\)/);
   // The library on/off switch moved to the drawer (在所有 AI 工具中停用这个技能包).
   assert.doesNotMatch(row, /ToggleSwitch/);
@@ -66,7 +66,7 @@ test("primary library row omits maintenance-only evidence and revision hashes", 
 test("descriptions localize locally with original metadata left untouched", () => {
   assert.match(app, /localizedSkillDescription\(skill, getLang\(\)\)/);
   assert.match(localized, /if \(lang === "en"\) return original/);
-  assert.match(localized, /用于科研论文的写作、润色与结构优化/);
+  assert.match(localized, /zh: "论文撰写与润色"/);
   assert.match(localized, /父 Skill“\$\{collection\}”的统一入口/);
   assert.doesNotMatch(localized, /fetch\(|invoke\(|writeFile/);
 });

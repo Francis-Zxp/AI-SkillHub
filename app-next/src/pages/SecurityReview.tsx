@@ -4,12 +4,12 @@ import { t } from "../i18n";
 import { Icon } from "../icons";
 import * as skillApi from "../skillApi";
 import { normalizeSkillHubError, skillHubErrorText } from "../skillErrors";
-import type { SecurityFinding, SecurityReviewItem } from "../types";
+import type { SecurityFinding, SecurityReviewItem, SkillHubError } from "../types";
 import "./security-review.css";
 
 /* The safety check's findings in words: which file, which line, and why it was noted. */
 
-function findingReason(finding: SecurityFinding): string {
+export function findingReason(finding: Pick<SecurityFinding, "ruleId" | "summary">): string {
   const key = `sec.rule.${finding.ruleId}`;
   const text = t(key);
   return text === key ? finding.summary : text;
@@ -43,7 +43,8 @@ export function SecurityFindingList({ findings, total }: { findings: SecurityFin
   );
 }
 
-function reviewSummary(item: SecurityReviewItem): string {
+export function reviewSummary(item: SecurityReviewItem): string {
+  if (item.status === "passed") return t("v33.securityPassed", { n: item.scannedFiles });
   if (item.status === "scan-failed") return t("sec.summaryFailed");
   if (item.status === "blocked") return t("sec.summaryBlocked");
   const count = item.highFindings + item.mediumFindings;
@@ -65,7 +66,7 @@ function PackRow({
   onRescan: (item: SecurityReviewItem) => void;
 }) {
   return (
-    <details className="sec-pack" data-testid={`security-pack-${item.name}`}>
+    <details className="sec-pack" data-testid={`security-pack-${item.name}`} id={`sec-pack-${item.sourceId}`}>
       <summary>
         <Icon name="chevron" />
         <span className="sec-pack-name">{item.name}</span>
@@ -103,16 +104,21 @@ function PackRow({
 
 function PackGroup({
   busy,
+  confirmAll,
   hint,
   items,
   onConfirm,
+  onConfirmAll,
   onRescan,
   title
 }: {
   busy: boolean;
+  /** What confirming the whole group does; groups settled one by one have none. */
+  confirmAll?: string;
   hint: string;
   items: SecurityReviewItem[];
   onConfirm: (item: SecurityReviewItem) => void;
+  onConfirmAll?: (items: SecurityReviewItem[]) => void;
   onRescan: (item: SecurityReviewItem) => void;
   title: string;
 }) {
@@ -122,6 +128,9 @@ function PackGroup({
       <header>
         <strong>{title}</strong>
         <span>{hint}</span>
+        {confirmAll && onConfirmAll && items.length > 1 && (
+          <button className="secondary-action small" data-testid="security-confirm-group" disabled={busy} onClick={() => onConfirmAll(items)} type="button">{confirmAll}</button>
+        )}
       </header>
       {items.map(item => (
         <PackRow busy={busy} item={item} key={item.sourceId} onConfirm={onConfirm} onRescan={onRescan} />
@@ -132,15 +141,17 @@ function PackGroup({
 
 /** One page for everything the safety check wants looked at, confirmed in one go. */
 export function SecurityReviewCenter({
-  initial,
+  focusId,
+  items,
   onChanged,
   onClose
 }: {
-  initial: SecurityReviewItem[];
+  /** Opened from one pack's row: that pack is unfolded and in view. */
+  focusId: string;
+  items: SecurityReviewItem[];
   onChanged: (items: SecurityReviewItem[]) => void;
   onClose: () => void;
 }) {
-  const [items, setItems] = useState(initial);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const groups = useMemo(
@@ -153,13 +164,13 @@ export function SecurityReviewCenter({
     }),
     [items]
   );
-  // A rollback also pins the old version, so it keeps its own button.
-  const confirmable = [...groups.updates, ...groups.held, ...groups.working];
-
-  function update(next: SecurityReviewItem[]) {
-    setItems(next);
-    onChanged(next);
-  }
+  useEffect(() => {
+    const pack = document.getElementById(`sec-pack-${focusId}`);
+    if (!(pack instanceof HTMLDetailsElement)) return;
+    pack.open = true;
+    pack.scrollIntoView({ block: "start" });
+    pack.querySelector("summary")?.focus();
+  }, [focusId]);
 
   async function confirm(targets: SecurityReviewItem[]) {
     setBusy(true);
@@ -167,11 +178,11 @@ export function SecurityReviewCenter({
     try {
       const result = await skillApi.confirmSecurityReviews(targets.map(item => item.sourceId),
         Object.fromEntries(targets.filter(item => item.reviewToken).map(item => [item.sourceId, item.reviewToken])));
-      update(result.reviews);
+      onChanged(result.reviews);
     } catch (failure) {
       setError(skillHubErrorText(normalizeSkillHubError(failure), t));
       // An update can replace a report while this page is open: show what there is now.
-      await skillApi.listSecurityReviews().then(update, () => undefined);
+      await skillApi.listSecurityReviews().then(onChanged, () => undefined);
     } finally {
       setBusy(false);
     }
@@ -182,7 +193,7 @@ export function SecurityReviewCenter({
     setError("");
     try {
       await skillApi.rescanSourceSecurity(item.sourceId);
-      update(await skillApi.listSecurityReviews());
+      onChanged(await skillApi.listSecurityReviews());
     } catch (failure) {
       setError(skillHubErrorText(normalizeSkillHubError(failure), t));
     } finally {
@@ -194,20 +205,7 @@ export function SecurityReviewCenter({
     <Dialog
       className="sec-center"
       footer={
-        <>
-          <button className="secondary-action" onClick={onClose} type="button">{t("common.close")}</button>
-          {confirmable.length > 0 && (
-            <button
-              className="primary-action"
-              data-testid="security-confirm-all"
-              disabled={busy}
-              onClick={() => void confirm(confirmable)}
-              type="button"
-            >
-              {t("sec.confirmAll", { count: confirmable.length })}
-            </button>
-          )}
-        </>
+        <button className="secondary-action" onClick={onClose} type="button">{t("common.close")}</button>
       }
       onClose={onClose}
       testId="security-center"
@@ -222,8 +220,10 @@ export function SecurityReviewCenter({
       <PackGroup
         busy={busy}
         hint={t("sec.groupUpdatesHint")}
+        confirmAll={t("sec.updateAll", { count: groups.updates.length })}
         items={groups.updates}
         onConfirm={item => void confirm([item])}
+        onConfirmAll={all => void confirm(all)}
         onRescan={item => void rescan(item)}
         title={t("sec.groupUpdates", { count: groups.updates.length })}
       />
@@ -238,8 +238,10 @@ export function SecurityReviewCenter({
       <PackGroup
         busy={busy}
         hint={t("sec.groupHeldHint")}
+        confirmAll={t("sec.useAll", { count: groups.held.length })}
         items={groups.held}
         onConfirm={item => void confirm([item])}
+        onConfirmAll={all => void confirm(all)}
         onRescan={item => void rescan(item)}
         title={t("sec.groupHeld", { count: groups.held.length })}
       />
@@ -254,8 +256,10 @@ export function SecurityReviewCenter({
       <PackGroup
         busy={busy}
         hint={t("sec.groupWorkingHint")}
+        confirmAll={t("sec.seenAll", { count: groups.working.length })}
         items={groups.working}
         onConfirm={item => void confirm([item])}
+        onConfirmAll={all => void confirm(all)}
         onRescan={item => void rescan(item)}
         title={t("sec.groupWorking", { count: groups.working.length })}
       />
@@ -263,26 +267,36 @@ export function SecurityReviewCenter({
   );
 }
 
-/** What the safety check found in one pack; `null` while it is loading or unreadable. */
+/** What the safety check found in one pack: the installed version, and whether another one waits. */
 export function useSecurityReview(sourceId: string): {
+  error: SkillHubError | null;
   item: SecurityReviewItem | null;
+  loading: boolean;
+  otherVersionWaits: boolean;
   reload: () => void;
 } {
-  const [item, setItem] = useState<SecurityReviewItem | null>(null);
+  const [loaded, setLoaded] = useState<{ error: SkillHubError | null; items: SecurityReviewItem[] } | null>(null);
   const [version, setVersion] = useState(0);
   useEffect(() => {
     let live = true;
+    setLoaded(null);
     skillApi
       .listSecurityReviews(sourceId)
       .then(items => {
-        if (live) setItem(items[0] ?? null);
+        if (live) setLoaded({ error: null, items });
       })
-      .catch(() => {
-        if (live) setItem(null);
+      .catch(reason => {
+        if (live) setLoaded({ error: normalizeSkillHubError(reason), items: [] });
       });
     return () => {
       live = false;
     };
   }, [sourceId, version]);
-  return { item, reload: () => setVersion(current => current + 1) };
+  return {
+    error: loaded?.error ?? null,
+    item: loaded?.items.find(item => !item.pendingUpdate) ?? null,
+    loading: loaded === null,
+    otherVersionWaits: loaded?.items.some(item => item.pendingUpdate) ?? false,
+    reload: () => setVersion(current => current + 1)
+  };
 }

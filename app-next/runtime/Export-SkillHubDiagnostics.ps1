@@ -236,8 +236,13 @@ function Test-ClaudeCodePresent([string]$ConfigRoot) {
 
 function Get-ClaudeDesktopCodeExecutable([string]$RoamingRoot, [string]$LocalRoot = '') {
   if ([string]::IsNullOrWhiteSpace($RoamingRoot)) { return '' }
-  $runtimeRoot = Join-Path $RoamingRoot 'Claude\claude-code'
-  foreach ($version in @(Get-ChildItem -LiteralPath $runtimeRoot -Directory -ErrorAction SilentlyContinue | Select-Object -First 128)) {
+  $runtimeRoots = @(Join-Path $RoamingRoot 'Claude\claude-code')
+  if (-not [string]::IsNullOrWhiteSpace($LocalRoot)) {
+    # Where Desktop keeps its data now, and where Store versions kept it before.
+    $runtimeRoots = @(Join-Path $LocalRoot 'Claude-Data\claude_pzs8sxrjxfjjc\claude-code') + $runtimeRoots +
+      @(Join-Path $LocalRoot 'Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude\claude-code')
+  }
+  foreach ($version in @($runtimeRoots | ForEach-Object { Get-ChildItem -LiteralPath $_ -Directory -ErrorAction SilentlyContinue | Select-Object -First 128 })) {
     if ($version.Name -notmatch '^\d+\.\d+\.\d+' -or ($version.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
     $direct = Join-Path $version.FullName 'claude.exe'
     if (Test-Path -LiteralPath $direct -PathType Leaf) { return $direct }
@@ -246,10 +251,6 @@ function Get-ClaudeDesktopCodeExecutable([string]$RoamingRoot, [string]$LocalRoo
       $binary = Join-Path $build.FullName 'claude.exe'
       if (Test-Path -LiteralPath $binary -PathType Leaf) { return $binary }
     }
-  }
-  if (-not [string]::IsNullOrWhiteSpace($LocalRoot)) {
-    # Store MSIX redirects Desktop's Roaming data into its package cache.
-    return Get-ClaudeDesktopCodeExecutable (Join-Path $LocalRoot 'Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming')
   }
   return ''
 }
@@ -531,7 +532,7 @@ $otherTools = @(
   @{ Id = 'github-copilot'; Name = 'GitHub Copilot'; Command = 'copilot'; Folder = '.copilot' },
   @{ Id = 'opencode'; Name = 'OpenCode'; Command = 'opencode'; Folder = '.config\opencode' },
   @{ Id = 'kiro'; Name = 'Kiro CLI'; Command = 'kiro-cli'; Folder = '.kiro' },
-  @{ Id = 'hermes'; Name = 'Hermes Agent'; Command = 'hermes'; Folder = '.hermes' },
+  @{ Id = 'hermes'; Name = 'Hermes Agent'; Command = 'hermes'; Folder = 'AppData\Local\hermes' },
   @{ Id = 'openclaw'; Name = 'OpenClaw'; Command = 'openclaw'; Folder = '.openclaw' },
   @{ Id = 'amp'; Name = 'Amp'; Command = 'amp'; Folder = '.config\agents' }
 )

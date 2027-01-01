@@ -12,12 +12,12 @@ function section(start, end) {
   return backend.slice(startIndex, endIndex);
 }
 
-test("public snapshot scans share the fail-fast background write guard", () => {
+test("public snapshot scans share the write guard and wait for it", () => {
   const wrapper = section(
     "fn scan_legacy_snapshot_blocking()",
     "fn scan_legacy_snapshot_under_write_guard()"
   );
-  assert.match(wrapper, /acquire_background_write_guard\("本地索引刷新"\)/);
+  assert.match(wrapper, /acquire_user_write_guard\("本地索引刷新"\)/);
   assert.match(wrapper, /scan_legacy_snapshot_under_write_guard\(\)/);
 });
 

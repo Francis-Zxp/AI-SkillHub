@@ -79,6 +79,11 @@ test("rowFilterState follows the §4.6 truth table", () => {
   assert.equal(rowFilterState(row([], { unit: unit("invalid-manifest") })).problem, true);
   assert.equal(rowFilterState(row([], { governance: { relation: "up-to-date", status: "fetch-failed" } })).problem, true);
   assert.equal(rowFilterState(row([], { governance: { relation: "update-available", status: "ready" } })).update, true);
+  // A version held for a look is a newer version too; a rollback that waits is not.
+  const held = kind => rowFilterState(row([], { governance: { relation: "up-to-date", status: "ready" }, heldVersion: kind })).update;
+  assert.deepEqual([held("git"), held("rollback"), held("")], [true, false, false]);
+  const waiting = { ...library(), heldVersions: new Map([["pack", "git"]]) };
+  assert.equal(countSkills(waiting).updateRows, 1);
   assert.equal(rowFilterState(row([], { unit: unit("prompt-only") })).unsynced, false);
   assert.equal(rowFilterState(row([], { unit: null })).unsynced, false);
 });

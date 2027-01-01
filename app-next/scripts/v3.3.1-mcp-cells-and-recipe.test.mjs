@@ -116,7 +116,8 @@ test("#16 a missing-key cell opens the key editor, and a write that cannot happe
   assert.match(setCell, /pushToast\(\{ tone: "info", text: previewSuffix\(t\("mcp\.toast\.noop\.cell", \{ client \}\)\), actions: \[\] \}\);/);
   assert.match(page, /void setCell\(target\.row\.id, target\.clientId, true, true\);/);
   // An open drawer moves focus to the key again on every request.
-  assert.match(page, /setEditing\(\{ serverId, focus: "secret", focusKey: keyFocus\.current \}\)/);
+  assert.match(page, /function openKeyEditor\(serverId: string, focus: EditFocus = "secret"\)/);
+  assert.match(page, /setEditing\(\{ serverId, focus, focusKey: keyFocus\.current \}\)/);
   assert.match(page, /focusKey=\{editing\.focusKey\}/);
   assert.match(drawer, /\}, \[focus, focusKey, detail\]\);/);
   for (const lang of LANGS) {
@@ -134,9 +135,9 @@ test("#17 saving a key keeps unsaved edits in the edit drawer", () => {
   assert.doesNotMatch(saveSecret, /await load\(\);/);
   const load = drawer.slice(drawer.indexOf("async function load("), drawer.indexOf("useEffect(", drawer.indexOf("async function load(")));
   // Decided on the edit state when the reload resolves; the inputs stay editable meanwhile.
-  assert.match(drawer, /editState\.current = \{ form, initialKey, newSecrets \};/);
+  assert.match(drawer, /editState\.current = \{ form, initialKey, newSecrets, removed \};/);
   assert.match(load, /const current = editState\.current;/);
-  assert.match(load, /const editing = Boolean\(current\.form && \(formKey\(current\.form\) !== current\.initialKey \|\| current\.newSecrets\.length > 0\)\);/);
+  assert.match(load, /const editing = Boolean\(current\.form && \(formKey\(current\.form\) !== current\.initialKey \|\| current\.newSecrets\.length > 0 \|\| current\.removed\.length > 0\)\);/);
   assert.match(load, /if \(keepEdits && editing && nextKey === current\.initialKey\) \{/);
   // Key status and revision always refresh, so the next 保存 is not a false revision conflict.
   assert.ok(load.indexOf("setDetail(next);") >= 0 && load.indexOf("setDetail(next);") < load.indexOf("if (keepEdits && editing"));

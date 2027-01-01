@@ -32,7 +32,13 @@ test("review findings keep an added source library-only and never sync it (I-5)"
 test("turning a flagged pack on requires the explicit review confirmation", () => {
   assert.match(types, /securityReviewConfirmed: boolean;/);
   assert.ok(app.includes('if (normalized.code === "SECURITY_REVIEW_REQUIRED" || normalized.code === "SECURITY_BLOCKED") {'));
-  assert.ok(app.includes("const ok = await setSourceLibraryEnabled(reviewSource, true, true);"));
+  // What is approved is what was shown: nothing before it has loaded, and its token goes along.
+  assert.ok(app.includes("const ok = await setSourceLibraryEnabled(reviewSource, true, reviewToken);"));
+  const dialog = app.slice(app.indexOf("export function ReviewSecurityDialog"));
+  assert.match(dialog, /const canConfirm = item !== null && !refused;/);
+  assert.match(dialog, /disabled=\{busy \|\| !canConfirm\}/);
+  assert.match(dialog, /await onConfirm\(item\.reviewToken\)/);
+  assert.match(backend, /confirmed = source_governance::review_still_current\([\s\S]*?check_security_review\(&connection, &source_id, confirmed\)/);
   assert.ok(app.includes("enabled: source.enabled,"), "metadata saves never flip the library switch");
   assert.match(backend, /fn promote_staged_source_import\([\s\S]*?security_review_confirmed: bool/);
   assert.match(backend, /content_review_required[\s\S]*?security_review_confirmed[\s\S]*?security_review_confirmed = true/);
@@ -65,13 +71,15 @@ test("the review page shows what was found and never offers to confirm a refused
   assert.ok(page.includes('{item.status === "review" || item.status === "noted" ? ('));
   assert.ok(page.includes('held: items.filter(item => !item.pendingUpdate && item.status === "review" && !item.inGrace)'));
   assert.ok(page.includes('refused: items.filter(item => item.status !== "review" && item.status !== "noted")'));
-  // "Confirm all" never rolls a pack back: that also pins the old version.
-  assert.ok(page.includes('const confirmable = [...groups.updates, ...groups.held, ...groups.working];'));
+  // A whole group is confirmed only where that does one thing: updates, packs not in use yet, packs in
+  // use. Never rolls packs back (that also pins the old version) and never touches refused ones.
+  assert.deepEqual([...page.matchAll(/confirmAll=\{t\("([^"]+)", \{ count: groups\.(\w+)\.length/g)].map(hit => hit.slice(1)),
+    [["sec.updateAll", "updates"], ["sec.useAll", "held"], ["sec.seenAll", "working"]]);
   assert.ok(page.includes("updates: items.filter(item => item.pendingUpdate && item.pendingKind !== \"rollback\")"));
   assert.ok(page.includes("[item.sourceId, item.reviewToken]"));
   // Every confirmation names the report it is about, and a refused one shows the current report.
   assert.ok(page.includes("targets.filter(item => item.reviewToken)"));
-  assert.ok(page.includes("await skillApi.listSecurityReviews().then(update, () => undefined);"));
+  assert.ok(page.includes("await skillApi.listSecurityReviews().then(onChanged, () => undefined);"));
   // A noted pack is already in use, so its button only says it was seen, never "confirm and use".
   assert.ok(page.includes('{item.pendingUpdate ? t(item.pendingKind === "rollback" ? "sec.applyRollback" : "sec.applyUpdate") : item.inGrace || item.status === "noted" ? t("sec.confirmSeen") : t("sec.confirmUse")}'));
   assert.ok(drawer.includes('const refused = item !== null && !["review", "noted", "passed"].includes(item.status);'));
@@ -80,7 +88,7 @@ test("the review page shows what was found and never offers to confirm a refused
   assert.match(backend, /if status != "review" \{\s*return Err\(SkillHubError::code\("SECURITY_BLOCKED"\)/);
   // The first-scan list appears once on its own. What is only noted waits on the page.
   assert.ok(app.includes('items.some(item => item.inGrace && item.status === "review") && !firstScanListShown()'));
-  for (const key of ["sec.applyUpdate", "sec.groupUpdatesHint", "sec.pendingUpdate", "sec.centerTitle", "sec.confirmAll", "sec.groupWorkingHint", "sec.rule.remote-pipe-bash", "sec.rule.unscanned-executable", "sec.level.note"]) {
+  for (const key of ["sec.applyUpdate", "sec.groupUpdatesHint", "sec.pendingUpdate", "sec.centerTitle", "sec.updateAll", "sec.useAll", "sec.seenAll", "sec.groupWorkingHint", "sec.rule.remote-pipe-bash", "sec.rule.unscanned-executable", "sec.level.note"]) {
     assert.equal((i18nV33.match(new RegExp(`"${key.replace(".", "\\.")}":`, "g")) ?? []).length, 3, `${key} in en/zh/ko`);
   }
 });

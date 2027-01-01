@@ -35,6 +35,7 @@ import { copyText, isDesktop, mcpApi, openExternalUrl, toMcpError } from "./mcpA
 import {
   cellFor,
   cellIntent,
+  changedVariant,
   clientLabel,
   clientNames,
   errorText,
@@ -42,16 +43,18 @@ import {
   issueText,
   outcomeToast,
   rememberAck,
-  sameConfirmation,
   sortIssues,
-  testAckKey,
   testFailureText,
-  testText
+  testFixes,
+  testHint,
+  testText,
+  testTone
 } from "./mcpLogic";
 import { McpMatrix, pendingKey } from "./McpMatrix";
 import { McpAddSheet } from "./McpAddSheet";
 import type { AddSubmitResult } from "./McpAddSheet";
 import { McpEditDrawer } from "./McpEditDrawer";
+import type { EditFocus } from "./McpEditDrawer";
 import { McpHistoryDrawer } from "./McpHistoryDrawer";
 import { McpConfirmDialog } from "./McpConfirmDialog";
 import type { ConfirmAnswer } from "./McpConfirmDialog";
@@ -149,9 +152,9 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
   const [query, setQuery] = useState("");
   const [addSheet, setAddSheet] = useState<AddSheetState | null>(null);
   // `focusKey` changes on every "fill in the key" request, so an open drawer moves focus to the key again.
-  const [editing, setEditing] = useState<{ serverId: string; focus?: "secret"; focusKey?: number } | null>(null);
+  const [editing, setEditing] = useState<{ serverId: string; focus?: EditFocus; focusKey?: number } | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [confirm, setConfirm] = useState<{ confirmation: McpConfirmation; resolve: (answer: ConfirmAnswer | null) => void } | null>(null);
+  const [confirm, setConfirm] = useState<{ confirmation: McpConfirmation; again: boolean; resolve: (answer: ConfirmAnswer | null) => void } | null>(null);
   const [consent, setConsent] = useState<{ row: McpServerRow; clientId: McpClientId } | null>(null);
   const [resolveChange, setResolveChange] = useState<{ row: McpServerRow; clientId: McpClientId } | null>(null);
   const [testDialog, setTestDialog] = useState<{ preview: McpTestPreview; serverName: string } | null>(null);
@@ -250,7 +253,12 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
         void refresh();
       }
     }
+    // Coming back from a terminal, an editor or the Windows settings: show what changed there.
+    function onFocus() {
+      if (!document.hidden) void refresh();
+    }
     document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", onFocus);
 
     return () => {
       disposed = true;
@@ -258,6 +266,7 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
       unlistenChanged?.();
       unlistenProgress?.();
       document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", onFocus);
       // Leaving the page cancels an open confirmation so the write queue never waits forever.
       pendingConfirm.current?.(null);
       pendingConfirm.current = null;
@@ -310,7 +319,7 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
 
   function pushError(error: McpError, actions: McpToastAction[] = []) {
     const extra = [...actions];
-    if (["config-jsonc", "config-parse-failed", "config-too-large", "codex-structured-env", "undo-conflict"].includes(error.code) && error.clientId) {
+    if (["config-jsonc", "config-parse-failed", "config-too-large", "codex-structured-env", "undo-conflict", "undo-moved"].includes(error.code) && error.clientId) {
       const clientId = error.clientId;
       extra.push({ label: t("mcp.col.openLocation"), run: () => void openLocation(clientId) });
     }
@@ -335,10 +344,10 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
     }
   }
 
-  function askConfirm(confirmation: McpConfirmation): Promise<ConfirmAnswer | null> {
+  function askConfirm(confirmation: McpConfirmation, again: boolean): Promise<ConfirmAnswer | null> {
     return new Promise(resolve => {
       pendingConfirm.current = resolve;
-      setConfirm({ confirmation, resolve });
+      setConfirm({ confirmation, again, resolve });
     });
   }
 
@@ -361,21 +370,14 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
     return enqueue(async (): Promise<WriteResult> => {
       try {
         let answer: ConfirmAnswer | undefined;
-        let approved: McpConfirmation | null = null;
         for (let round = 0; round < 4; round += 1) {
           const outcome = await withBusyRetry(() => attempt(answer));
           if (outcome.kind === "needs-confirmation") {
-            // The token also binds choices made inside the dialog (deleteEnvVars), so the confirmed
-            // call can come back with a fresh token for the same question: accept it, do not ask twice.
-            if (approved && answer && sameConfirmation(approved, outcome.confirmation)) {
-              answer = { ...answer, token: outcome.confirmation.confirmToken };
-              approved = null;
-              continue;
-            }
-            const next = await askConfirm(outcome.confirmation);
+            // Asked again after an answer: an entry it was about has changed since. Only the user
+            // can agree to that; the page never answers for them.
+            const next = await askConfirm(outcome.confirmation, answer !== undefined);
             if (!next) return { status: "cancelled" };
             answer = next;
-            approved = outcome.confirmation;
             continue;
           }
           await refresh();
@@ -426,7 +428,8 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
           }
         : { label: `${clientLabel(clientId, clients)} · ${t("mcp.col.openLocation")}`, run: () => void openLocation(clientId) });
     }
-    const changedSomething = outcome.results.some(item => item.status === "written" || item.status === "undone") || outcome.results.length === 0;
+    // A new key changes no file where the file only names the variable; such a tool needs a restart.
+    const changedSomething = outcome.results.some(item => item.status === "written" || item.status === "undone" || item.restartHint) || outcome.results.length === 0;
     if (outcome.undoToken && changedSomething && summary.kind !== "undo" && summary.kind !== "rollback" && summary.kind !== "import") {
       const token = outcome.undoToken;
       actions.push({ label: t("mcp.toast.undoAction"), primary: actions.length === 0, run: () => void undo(token) });
@@ -452,9 +455,9 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
   latestSnapshot.current = snapshot;
 
   // ---------- actions ----------
-  function openKeyEditor(serverId: string) {
+  function openKeyEditor(serverId: string, focus: EditFocus = "secret") {
     keyFocus.current += 1;
-    setEditing({ serverId, focus: "secret", focusKey: keyFocus.current });
+    setEditing({ serverId, focus, focusKey: keyFocus.current });
   }
 
   async function setCell(serverId: string, clientId: McpClientId, enabled: boolean, allowInline?: boolean, placement?: McpAddRequest["placement"]) {
@@ -586,7 +589,7 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
     if (!row || testingRef.current.has(serverId)) return;
     try {
       const testPreview = await mcpApi.testPreview(serverId);
-      const acknowledged = readAcks().includes(testAckKey(serverId, testPreview.specRevision));
+      const acknowledged = readAcks().includes(testPreview.previewToken);
       const blocked = (testPreview.runner !== null && !testPreview.runner.found) || testPreview.missingSecrets.length > 0;
       if (!acknowledged || blocked) {
         setTestDialog({ preview: testPreview, serverName: row.name });
@@ -600,7 +603,7 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
 
   async function runTest(testPreview: McpTestPreview, serverName: string) {
     const serverId = testPreview.serverId;
-    writeAcks(rememberAck(readAcks(), testAckKey(serverId, testPreview.specRevision)));
+    writeAcks(rememberAck(readAcks(), testPreview.previewToken));
     setTesting(current => new Map(current).set(serverId, "resolving"));
     try {
       const result = await mcpApi.testServer({ serverId, previewToken: testPreview.previewToken });
@@ -612,12 +615,17 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
       const summary = { status: result.status, toolsCount: result.toolsCount, testedAt: result.testedAt, stale: false, messageCode: result.messageCode };
       const runner = testPreview.runner?.name ?? null;
       const text = result.status === "failed" ? testFailureText(result.messageCode, t, runner) : testText(summary, t, 0, runner);
-      const actions: McpToastAction[] = [];
-      if (result.status === "needs-secret") actions.push({ label: t("mcp.row.fill"), run: () => setEditing({ serverId, focus: "secret" }) });
+      const tone = testTone(summary);
       pushToast({
-        tone: result.status === "ok" ? "ok" : result.status === "needs-secret" || result.status === "unsupported" ? "warn" : "error",
+        tone: tone === "ok" ? "ok" : tone === "failed" ? "error" : "warn",
         text: t("mcp.test.toast", { name: serverName, result: text }),
-        actions
+        detail: testHint(result, t, runner),
+        actions: testFixes(result.messageCode).map(fix => fix === "retry"
+          ? { label: t("mcp.test.fix.retry"), run: () => void startTest(serverId) }
+          : {
+              label: t(fix === "key" ? "mcp.test.fix.key" : testPreview.kind === "http" ? "mcp.test.fix.address" : "mcp.test.fix.command"),
+              run: () => openKeyEditor(serverId, fix === "key" ? "secret" : "target")
+            })
       });
     } catch (raw) {
       pushError(toMcpError(raw));
@@ -759,9 +767,8 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
   const resolveCopy = (() => {
     if (!resolveChange) return null;
     const live = snapshot?.servers.find(row => row.id === resolveChange.row.id) ?? resolveChange.row;
-    const reason = cellFor(live, resolveChange.clientId)?.reason;
     const client = clientLabel(resolveChange.clientId, snapshot?.clients);
-    const variant = reason === "entry-removed-outside" ? ".removed" : reason === "entry-added-outside" ? ".added" : "";
+    const variant = changedVariant(cellFor(live, resolveChange.clientId)?.reason);
     return { client, variant, title: t(`mcp.resolve.title${variant}`, { server: live.name, client }) };
   })();
 
@@ -773,6 +780,11 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
 
   const consentRow = consent ? snapshot?.servers.find(row => row.id === consent.row.id) ?? consent.row : null;
   const consentNames = consentRow ? consentRow.secrets.map(secret => secret.envVar ?? secret.name).join(t("mcp.list.sep")) : "";
+  // Only Claude Desktop cannot read a variable. For the others the key can become one, unless it
+  // sits where no variable fits (inside the arguments or the address).
+  const consentReads = snapshot?.clients.find(client => client.id === consent?.clientId)?.secretReference !== "none";
+  const consentStored = consentReads && Boolean(consentRow?.secrets.some(secret => secret.storage === "library"));
+  const consentCopy = consentStored ? ".stored" : consentReads ? ".plain" : "";
 
   return (
     <div aria-busy={!snapshot && !loadError} className={`view mcp-page${narrow ? " is-narrow" : ""}`} ref={rootRef}>
@@ -972,6 +984,7 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
           pending={pending}
           serverId={editing.serverId}
           snapshot={snapshot}
+          testing={testing.has(editing.serverId)}
         />
       )}
 
@@ -985,19 +998,25 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
       )}
 
       {consent && consentRow && (
-        <Overlay label={t("mcp.consent.title", { client: clientLabel(consent.clientId, snapshot?.clients) })} onClose={() => setConsent(null)} variant="dialog">
+        <Overlay label={t(`mcp.consent.title${consentStored ? ".stored" : ""}`, { client: clientLabel(consent.clientId, snapshot?.clients) })} onClose={() => setConsent(null)} variant="dialog">
           <div className="mcp-dialog-body">
             <div aria-hidden="true" className="mcp-dialog-icon warn"><Glyph name="unlock" /></div>
-            <h2>{t("mcp.consent.title", { client: clientLabel(consent.clientId, snapshot?.clients) })}</h2>
-            <p>{t("mcp.consent.body", { client: clientLabel(consent.clientId, snapshot?.clients), names: consentNames || t("mcp.word.apiKey") })}</p>
+            <h2>{t(`mcp.consent.title${consentStored ? ".stored" : ""}`, { client: clientLabel(consent.clientId, snapshot?.clients) })}</h2>
+            <p>{t(`mcp.consent.body${consentCopy}`, { client: clientLabel(consent.clientId, snapshot?.clients), names: consentNames || t("mcp.word.apiKey") })}</p>
           </div>
           <footer className="mcp-dialog-foot">
             <button className="mcp-btn quiet" onClick={() => setConsent(null)} type="button">{t("mcp.common.cancel")}</button>
-            <button className="mcp-btn solid" onClick={() => {
+            <button className={consentStored ? "mcp-btn quiet" : "mcp-btn solid"} onClick={() => {
               const target = consent;
               setConsent(null);
               void setCell(target.row.id, target.clientId, true, true);
-            }} type="button">{t("mcp.confirm.verb.write")}</button>
+            }} type="button">{t(consentStored ? "mcp.consent.writePlain" : "mcp.confirm.verb.write")}</button>
+            {consentStored && (
+              <button className="mcp-btn solid" onClick={() => {
+                setConsent(null);
+                openKeyEditor(consent.row.id, "variable");
+              }} type="button">{t("mcp.consent.useVariable")}</button>
+            )}
           </footer>
         </Overlay>
       )}
@@ -1062,6 +1081,7 @@ export function McpPage({ runtimeAvailable = isDesktop(), initialPaste, takePend
         <McpConfirmDialog
           clients={snapshot?.clients ?? []}
           confirmation={confirm.confirmation}
+          again={confirm.again}
           onAnswer={answer => {
             const current = confirm;
             setConfirm(null);
